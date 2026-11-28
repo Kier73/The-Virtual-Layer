@@ -1,0 +1,23 @@
+# Local research reference repositories (excluded from tracking)
+E-CPU-main/
+VL-K-main/
+VL-I-main/
+VL-64-main/
+Virtual-Ground-Interpreter-main/
+In-Formation-Space-main/
+Navigable-Compute-main/
+Virtual-Layer-Dynamics-main/
+P-NP-main/
+
+# Dedicated local development documentation and agent communication
+dev-docs/
+
+# Standard build, cache, environment, and temporary artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.benchmarks/
+.venv/
+target/
+.DS_Store
+*.tmp
