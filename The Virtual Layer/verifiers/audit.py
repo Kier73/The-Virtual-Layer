@@ -135,7 +135,7 @@ def verify_ed25519(public_key_hex: str, message: bytes, signature_hex: str) -> b
         return ((lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _ED_P == 0) and (
             (lhs[1] * rhs[2] - rhs[1] * lhs[2]) % _ED_P == 0
         )
-    except Exception:
+    except (AuditError, TypeError, ValueError):
         return False
 
 

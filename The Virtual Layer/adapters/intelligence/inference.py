@@ -118,7 +118,7 @@ class _KeepAliveHttpsPool:
                 return
         try:
             conn.close()
-        except Exception:
+        except (http.client.HTTPException, OSError):
             pass
 
     def close(self) -> None:
@@ -129,7 +129,7 @@ class _KeepAliveHttpsPool:
         for conn in all_conns:
             try:
                 conn.close()
-            except Exception:
+            except (http.client.HTTPException, OSError):
                 pass
 
     def _single_request(
@@ -158,7 +158,7 @@ class _KeepAliveHttpsPool:
                 if conn_hdr == "close" or getattr(resp, "will_close", False):
                     try:
                         conn.close()
-                    except Exception:
+                    except (http.client.HTTPException, OSError):
                         pass
                 else:
                     self._release(host, port, conn)
@@ -167,7 +167,7 @@ class _KeepAliveHttpsPool:
                 last_exc = exc
                 try:
                     conn.close()
-                except Exception:
+                except (http.client.HTTPException, OSError):
                     pass
         assert last_exc is not None
         raise IntelligenceError(f"HTTPS keep-alive request failed for {url!r}: {last_exc}") from last_exc
@@ -267,7 +267,7 @@ class ShardedSafetensorsRangeMemory:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (AttributeError, http.client.HTTPException, OSError):
             pass
 
     def _file_url(self, filename: str) -> str:
@@ -285,7 +285,7 @@ class ShardedSafetensorsRangeMemory:
                 self.cas_hits += 1
                 return self._meta_cache[filename]
         url = self._file_url(filename)
-        url_dg = sha256_hex(f"file:{url}".encode("utf-8"))
+        url_dg = sha256_hex(f"file:{url}".encode())
         if isinstance(self.page_space, DiskPageSpace):
             entries, _ = self.page_space.load_range_index(url_dg)
             if (0, -1) in entries:
@@ -346,9 +346,33 @@ class ShardedSafetensorsRangeMemory:
         if not isinstance(self.page_space, DiskPageSpace):
             return False
         url = self._file_url(filename)
-        url_dg = sha256_hex(f"file:{url}".encode("utf-8"))
+        url_dg = sha256_hex(f"file:{url}".encode())
         entries, _ = self.page_space.load_range_index(url_dg)
         return (0, -1) in entries
+
+    def _is_repo_file_cached_missing(self, filename: str) -> bool:
+        if not isinstance(self.page_space, DiskPageSpace):
+            return False
+        url = self._file_url(filename)
+        url_dg = sha256_hex(f"file:{url}".encode())
+        entries, _ = self.page_space.load_range_index(url_dg)
+        return (0, -2) in entries
+
+    def _mark_repo_file_missing(self, filename: str) -> None:
+        if not isinstance(self.page_space, DiskPageSpace):
+            return
+        url = self._file_url(filename)
+        url_dg = sha256_hex(f"file:{url}".encode())
+        self.page_space.record_range_entry(
+            url_dg,
+            lo=0,
+            hi=-2,
+            page_digests=(),
+            byte_len=0,
+            raw_sha256=sha256_hex(b""),
+            total_shard_bytes=0,
+            storage_mode="pages",
+        )
 
     def _has_cached_single_shard(self) -> bool:
         if not isinstance(self.page_space, DiskPageSpace):
@@ -790,13 +814,25 @@ class SimpleBpeTokenizer:
 
     @classmethod
     def from_range_memory(cls, mem: ShardedSafetensorsRangeMemory) -> SimpleBpeTokenizer:
+        if mem._is_repo_file_cached_missing("tokenizer.json") and not mem._has_cached_repo_file("tokenizer.json"):
+            return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
         try:
             from tokenizers import Tokenizer
 
             raw = mem.fetch_repo_file("tokenizer.json")
-            tok = Tokenizer.from_str(raw.decode("utf-8"))
+            text = raw.decode("utf-8")
+            json.loads(text)
+        except AuthorityRefusedError:
+            raise
+        except FileNotFoundError:
+            mem._mark_repo_file_missing("tokenizer.json")
+            return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
+        except (ImportError, IntelligenceError, UnicodeDecodeError, ValueError, OSError):
+            return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
+        try:
+            tok = Tokenizer.from_str(text)
             return cls(hf_tokenizer=tok, vocab_size=tok.get_vocab_size())
-        except Exception:
+        except Exception:  # noqa: BLE001  # PyO3 tokenizers.Tokenizer.from_str raises bare Exception on invalid schema
             return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
 
     def encode(self, text: str) -> list[int]:
@@ -858,7 +894,7 @@ class _LinearWeightSlot:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (AttributeError, OSError, RuntimeError, ValueError):
             pass
 
     @property

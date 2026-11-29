@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,23 @@ from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 _ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_auth_token(auth_token: str | None) -> str | None:
+    if auth_token is None:
+        return None
+    if type(auth_token) is not str or not auth_token.strip() or any(ch in auth_token for ch in ("\r", "\n")):
+        raise ValueError("auth_token must be a non-empty single-line string when provided.")
+    return auth_token
+
+
+def _is_loopback_host(host: str) -> bool:
+    return isinstance(host, str) and host.strip().lower() in _LOOPBACK_HOSTS
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def _ensure_workspace_root() -> None:
@@ -225,29 +244,78 @@ class VLDaemonRuntime:
 # ============================================================================
 
 class VLDaemonHTTPServer:
-    """Threaded local HTTP JSON server exposing `VLDaemonRuntime` over `127.0.0.1`."""
+    """Threaded local HTTP JSON server exposing `VLDaemonRuntime` (loopback-only unless `auth_token` is set)."""
 
-    def __init__(self, runtime: VLDaemonRuntime, *, host: str = "127.0.0.1", port: int = 7331) -> None:
+    def __init__(
+        self,
+        runtime: VLDaemonRuntime,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 7331,
+        auth_token: str | None = None,
+    ) -> None:
         self.runtime = runtime
-        self.host = host
+        self.host = host.strip()
         self.port = port
+        self.auth_token: str | None = _validate_auth_token(auth_token)
+        self._validate_bind_policy()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    def _validate_bind_policy(self) -> None:
+        token = _validate_auth_token(self.auth_token)
+        if not _is_loopback_host(self.host) and token is None:
+            raise AuthorityRefusedError(
+                f"Refusing to bind VLDaemonHTTPServer on non-loopback host {self.host!r} without auth_token. "
+                "Configure auth_token (--auth-token / VL_DAEMON_TOKEN) or bind to a loopback host "
+                "(127.0.0.1, localhost, ::1)."
+            )
+
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         rt = self.runtime
+        expected_token = self.auth_token
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return  # Keep stdout/stderr clean during daemon & MCP operation
 
-            def _send_json(self, status_code: int, payload: Mapping[str, Any]) -> None:
-                raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+            def _send_json(
+                self,
+                status_code: int,
+                payload: Mapping[str, Any],
+                *,
+                extra_headers: Mapping[str, str] | None = None,
+            ) -> None:
+                raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode()
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                if extra_headers is not None:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                if expected_token is None:
+                    return True
+                auth_hdr = self.headers.get("Authorization")
+                if not isinstance(auth_hdr, str) or not auth_hdr.startswith("Bearer "):
+                    self._send_json(
+                        401,
+                        {"error": "Missing or malformed Authorization: Bearer token."},
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+                supplied = auth_hdr[len("Bearer "):]
+                if not hmac.compare_digest(supplied.encode(), expected_token.encode()):
+                    self._send_json(
+                        401,
+                        {"error": "Invalid Authorization: Bearer token."},
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+                return True
 
             def _read_json_body(self) -> dict[str, Any]:
                 if self.headers.get("Transfer-Encoding"):
@@ -272,6 +340,8 @@ class VLDaemonHTTPServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 try:
+                    if not self._check_auth():
+                        return
                     path = self.path.split("?", 1)[0]
                     if path in ("/health", "/status", "/v1/status"):
                         self._send_json(200, rt.status())
@@ -291,11 +361,13 @@ class VLDaemonHTTPServer:
                     self._send_json(403, {"error": str(exc)})
                 except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
-                except Exception as exc:  # pragma: no cover
+                except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
 
             def do_POST(self) -> None:  # noqa: N802
                 try:
+                    if not self._check_auth():
+                        return
                     path = self.path.split("?", 1)[0]
                     body = self._read_json_body()
                     if path == "/v1/route":
@@ -318,7 +390,7 @@ class VLDaemonHTTPServer:
                     self._send_json(403, {"error": str(exc)})
                 except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
-                except Exception as exc:  # pragma: no cover
+                except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
 
         return _Handler
@@ -331,11 +403,14 @@ class VLDaemonHTTPServer:
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.bound_port}"
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host_fmt}:{self.bound_port}"
 
     def bind(self) -> str:
+        self._validate_bind_policy()
         if self._httpd is None:
-            self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+            server_cls = _IPv6ThreadingHTTPServer if ":" in self.host else ThreadingHTTPServer
+            self._httpd = server_cls((self.host, self.port), self._build_handler())
         return self.base_url
 
     def start_background(self) -> str:
@@ -373,13 +448,22 @@ class VLDaemonHTTPServer:
 class VLDaemonClient:
     """Zero-dependency HTTP client for talking to a running `VL-Daemon`."""
 
-    def __init__(self, base_url: str, *, timeout_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_seconds: float = 60.0,
+        auth_token: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.auth_token: str | None = _validate_auth_token(auth_token)
 
     def _req(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        data = None if body is None else json.dumps(body).encode("utf-8")
+        data = None if body is None else json.dumps(body).encode()
         headers = {"User-Agent": "VLDaemonClient/0.1"}
+        if self.auth_token is not None:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
@@ -389,9 +473,12 @@ class VLDaemonClient:
         except urllib.error.HTTPError as exc:
             raw_err = exc.read().decode("utf-8", errors="replace")
             try:
-                msg = json.loads(raw_err).get("error", raw_err)
-            except Exception:
+                parsed_err = json.loads(raw_err)
+                msg = parsed_err.get("error", raw_err) if isinstance(parsed_err, dict) else raw_err
+            except (json.JSONDecodeError, TypeError, ValueError):
                 msg = raw_err
+            if exc.code == 401:
+                raise AuthorityRefusedError(f"HTTP 401: {msg}") from exc
             if exc.code == 403:
                 raise AuthorityRefusedError(str(msg)) from exc
             raise VLRouterError(f"HTTP {exc.code}: {msg}") from exc

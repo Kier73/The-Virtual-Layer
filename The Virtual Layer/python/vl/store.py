@@ -29,6 +29,7 @@ from vl.authority import (
     AuthorityRefusedError,
     CasQuantumRegister,
     PageSpace,
+    advisory_file_lock,
 )
 from vl.canonical import (
     GENESIS_DIGEST,
@@ -52,12 +53,12 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     # Brief retry loop for transient Windows file-replace contention (antivirus / concurrent readers)
-    for attempt in range(5):
+    for attempt in range(10):
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == 4:
+            if attempt == 9:
                 tmp.unlink(missing_ok=True)
                 raise
             time.sleep(0.005 * (attempt + 1))
@@ -94,6 +95,7 @@ class DiskPageSpace(PageSpace):
         self.packs_dir.mkdir(parents=True, exist_ok=True)
         self.ranges_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._lock_path = self.root_dir / ".pagespace.lock"
         self._max_cache_pages = int(max_cache_pages)
         self._lru: OrderedDict[str, bytes] = OrderedDict()
         self.disk_writes: int = 0
@@ -131,7 +133,7 @@ class DiskPageSpace(PageSpace):
             raise AuthorityRefusedError(f"M1 page must be bytes of length <= {PAGE_SIZE_BYTES}.")
         dg = _compute_m1_page_digest(data)
         target = self._page_path(dg)
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
             if target.is_file():
                 # Verify existing page wasn't corrupted or collided
                 existing = self._read_and_verify_disk_locked(dg, target)
@@ -182,10 +184,11 @@ class DiskPageSpace(PageSpace):
         """Chunk an arbitrary byte blob into immutable 4 KiB M1 pages, returning `(sha256, page_digests)`."""
         if type(data) is not bytes:
             raise AuthorityRefusedError("put_blob expects raw bytes.")
-        digests = tuple(
-            self.put_page(data[off:off + PAGE_SIZE_BYTES])
-            for off in range(0, max(1, len(data)), PAGE_SIZE_BYTES)
-        ) if data else ()
+        with self._lock, advisory_file_lock(self._lock_path):
+            digests = tuple(
+                self.put_page(data[off:off + PAGE_SIZE_BYTES])
+                for off in range(0, max(1, len(data)), PAGE_SIZE_BYTES)
+            ) if data else ()
         return sha256_hex(data), digests
 
     def get_blob(self, page_digests: Sequence[str], *, expected_sha256: str | None = None) -> bytes:
@@ -217,7 +220,7 @@ class DiskPageSpace(PageSpace):
         blob_sha = sha256_hex(data)
         target = self._pack_path(blob_sha)
         n_pages = (len(data) + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES if data else 0
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
             if target.is_file():
                 existing = target.read_bytes()
                 if len(existing) != len(data) or sha256_hex(existing) != blob_sha:
@@ -244,7 +247,7 @@ class DiskPageSpace(PageSpace):
     def corrupt_for_adversarial_test(self, page_digest: str, bad_bytes: bytes) -> None:
         dg = _validate_hex64(page_digest, "page_digest")
         target = self._page_path(dg)
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
             self._lru.pop(dg, None)
             if target.is_file():
                 _atomic_write_bytes(target, struct.pack("<I", len(bad_bytes)) + bad_bytes)
@@ -300,11 +303,11 @@ class DiskPageSpace(PageSpace):
             "total_shard_bytes": None if total_shard_bytes is None else int(total_shard_bytes),
         }
         entry["entry_digest"] = domain_digest("vl.range-index-entry.v1", entry)
-        line = canonical_bytes(entry).decode("utf-8") + "\n"
-        with self._lock:
+        raw_line = canonical_bytes(entry) + b"\n"
+        with self._lock, advisory_file_lock(self._lock_path):
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+            with path.open("ab") as fh:
+                fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
 
@@ -313,7 +316,7 @@ class DiskPageSpace(PageSpace):
         path = self._range_index_path(url_digest)
         ranges: dict[tuple[int, int], tuple[tuple[str, ...], int, str, str]] = {}
         total_sz: int | None = None
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
             if not path.is_file():
                 return ranges, total_sz
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -390,48 +393,87 @@ class PersistentStructuralMemory(StructuralMemory):
         self.stats_path = self.root_dir / "memory_stats.json"
         self.page_space = page_space
         self._lock = threading.RLock()
+        self._lock_path = self.root_dir / ".memory.lock"
+        self._ledger_offset: int = 0
         self._by_signature: dict[str, str] = {}  # signature_key -> record_id
         self._session_count: int = 0
         self._lifetime_hits: int = 0
         self._lifetime_ops_saved: float = 0.0
         self._reload_from_disk()
 
-    def _reload_from_disk(self) -> None:
-        with self._lock:
-            if self.ledger_path.is_file():
-                for line in self.ledger_path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = parse_strict_json(line)
-                    status = EpistemicStatus(str(rec["status"]))
-                    status.require_certified("PersistentStructuralMemory replay")
-                    law_family = str(rec["law_family"])
-                    if law_family in ("tape", "fitted", "raw_tape"):
-                        raise EpistemicAdmissionError(
-                            f"Refused uncertified family {law_family!r} during disk replay."
-                        )
-                    record_id = str(rec["record_id"])
-                    spec = dict(rec["spec"])
-                    expected_dg = domain_digest(
-                        "vl.structural-memory.v1",
-                        {"law_family": law_family, "record_id": record_id, "spec": spec, "status": status.value},
-                    )
-                    if rec.get("digest") != expected_dg:
-                        raise AuthorityRefusedError(
-                            f"Tampered StructuralMemory ledger entry for record_id={record_id!r}!"
-                        )
-                    self._records[record_id] = {
+    def _sync_ledger_locked(self) -> None:
+        if not self.ledger_path.is_file():
+            if self._ledger_offset > 0:
+                self._records.clear()
+                self._by_signature.clear()
+                self._ledger_offset = 0
+            return
+        size = self.ledger_path.stat().st_size
+        if size == self._ledger_offset:
+            return
+        if size < self._ledger_offset:
+            self._records.clear()
+            self._by_signature.clear()
+            self._ledger_offset = 0
+        with self.ledger_path.open("rb") as fh:
+            fh.seek(self._ledger_offset)
+            chunk = fh.read()
+            new_end = fh.tell()
+        parsed_records: list[tuple[str, dict[str, Any], str | None]] = []
+        for line in chunk.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = parse_strict_json(line)
+            status = EpistemicStatus(str(rec["status"]))
+            status.require_certified("PersistentStructuralMemory replay")
+            law_family = str(rec["law_family"])
+            if law_family in ("tape", "fitted", "raw_tape"):
+                raise EpistemicAdmissionError(
+                    f"Refused uncertified family {law_family!r} during disk replay."
+                )
+            record_id = str(rec["record_id"])
+            spec = dict(rec["spec"])
+            expected_dg = domain_digest(
+                "vl.structural-memory.v1",
+                {"law_family": law_family, "record_id": record_id, "spec": spec, "status": status.value},
+            )
+            if rec.get("digest") != expected_dg:
+                raise AuthorityRefusedError(
+                    f"Tampered StructuralMemory ledger entry for record_id={record_id!r}!"
+                )
+            sig = rec.get("signature_key")
+            parsed_records.append(
+                (
+                    record_id,
+                    {
                         "digest": expected_dg,
                         "law_family": law_family,
                         "page_digests": list(rec.get("page_digests", [])),
-                        "signature_key": rec.get("signature_key"),
+                        "signature_key": sig,
                         "spec": spec,
                         "status": status.value,
-                    }
-                    sig = rec.get("signature_key")
-                    if isinstance(sig, str) and sig:
-                        self._by_signature[sig] = record_id
+                    },
+                    sig if isinstance(sig, str) and sig else None,
+                )
+            )
+        for record_id, entry, sig_str in parsed_records:
+            self._records[record_id] = entry
+            if sig_str is not None:
+                self._by_signature[sig_str] = record_id
+        self._ledger_offset = new_end
 
+    def _sync_stats_from_disk_locked(self) -> bool:
+        if not self.stats_path.is_file():
+            return False
+        st = parse_strict_json(self.stats_path.read_bytes())
+        self._session_count = max(self._session_count, int(st.get("session_count", 0)))
+        self._lifetime_hits = max(self._lifetime_hits, int(st.get("lifetime_hits", 0)))
+        self._lifetime_ops_saved = max(self._lifetime_ops_saved, float(st.get("lifetime_ops_saved", 0.0)))
+        return True
+
+    def _reload_from_disk(self) -> None:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
             if self.stats_path.is_file():
                 st = parse_strict_json(self.stats_path.read_bytes())
                 self._session_count = int(st.get("session_count", 0)) + 1
@@ -459,8 +501,20 @@ class PersistentStructuralMemory(StructuralMemory):
         spec: Mapping[str, Any],
         signature_key: str | None = None,
     ) -> str:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
+            prev_rec = self._records.get(record_id)
             dg = super().admit(record_id, law_family=law_family, status=status, spec=spec)
+            if (
+                prev_rec is not None
+                and prev_rec.get("digest") == dg
+                and prev_rec.get("signature_key") == signature_key
+            ):
+                self._records[record_id] = prev_rec
+                if signature_key:
+                    self._by_signature[signature_key] = record_id
+                return dg
+
             page_digests: list[str] = []
             if self.page_space is not None:
                 raw_entry = canonical_bytes(
@@ -495,37 +549,45 @@ class PersistentStructuralMemory(StructuralMemory):
             if signature_key:
                 self._by_signature[signature_key] = record_id
 
-            line = canonical_bytes(full_rec).decode("utf-8") + "\n"
-            with self.ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+            raw_line = canonical_bytes(full_rec) + b"\n"
+            with self.ledger_path.open("ab") as fh:
+                fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
+                self._ledger_offset = os.fstat(fh.fileno()).st_size
+            self._sync_stats_from_disk_locked()
             self._persist_stats_locked()
             return dg
 
     def find_by_signature(self, signature_key: str) -> tuple[str, dict[str, Any]] | None:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
             rid = self._by_signature.get(signature_key)
             if rid is None or rid not in self._records:
                 return None
             return rid, dict(self._records[rid])
 
     def record_cache_hit(self, *, ops_saved: float = 0.0) -> None:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
+            self._sync_stats_from_disk_locked()
             self._lifetime_hits += 1
             if ops_saved > 0.0:
                 self._lifetime_ops_saved += float(ops_saved)
             self._persist_stats_locked()
 
     def list_records(self) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
             return [
                 {"record_id": rid, **dict(rec)}
                 for rid, rec in sorted(self._records.items())
             ]
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
+            self._sync_stats_from_disk_locked()
             return {
                 "grounds_admitted": len(self._records),
                 "lifetime_hits": self._lifetime_hits,
@@ -541,26 +603,53 @@ class PersistentCasRegister(CasQuantumRegister):
         super().__init__(initial_state_digest=initial_state_digest)
         self.state_path = Path(state_path)
         self._lock = threading.RLock()
-        if self.state_path.is_file():
-            doc = parse_strict_json(self.state_path.read_bytes())
-            expected_dg = domain_digest(
-                "vl.cas-register.v1",
-                {"epoch": int(doc["epoch"]), "state_digest": str(doc["state_digest"])},
-            )
-            if doc.get("record_digest") != expected_dg:
-                raise AuthorityRefusedError("Corrupted PersistentCasRegister file on disk!")
-            self._epoch = int(doc["epoch"])
-            self._state_digest = str(doc["state_digest"])
-        else:
-            self._persist_locked()
+        self._lock_path = self.state_path.with_name(f".{self.state_path.name}.lock")
+        self._last_raw: bytes | None = None
+        with self._lock, advisory_file_lock(self._lock_path):
+            if self.state_path.is_file():
+                self._sync_from_disk_locked()
+            else:
+                self._persist_locked()
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self.state_path.is_file():
+            return
+        raw = self.state_path.read_bytes()
+        if raw == self._last_raw:
+            return
+        doc = parse_strict_json(raw)
+        expected_dg = domain_digest(
+            "vl.cas-register.v1",
+            {"epoch": int(doc["epoch"]), "state_digest": str(doc["state_digest"])},
+        )
+        if doc.get("record_digest") != expected_dg:
+            raise AuthorityRefusedError("Corrupted PersistentCasRegister file on disk!")
+        self._epoch = int(doc["epoch"])
+        self._state_digest = str(doc["state_digest"])
+        self._last_raw = raw
 
     def _persist_locked(self) -> None:
         body = {"epoch": self._epoch, "state_digest": self._state_digest}
         rec = {**body, "record_digest": domain_digest("vl.cas-register.v1", body)}
-        _atomic_write_bytes(self.state_path, canonical_bytes(rec) + b"\n")
+        payload = canonical_bytes(rec) + b"\n"
+        _atomic_write_bytes(self.state_path, payload)
+        self._last_raw = payload
+
+    @property
+    def epoch(self) -> int:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
+            return self._epoch
+
+    @property
+    def state_digest(self) -> str:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
+            return self._state_digest
 
     def cas_advance(self, *, expected_epoch: int, expected_state_digest: str, new_state_digest: str) -> int:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             nxt = super().cas_advance(
                 expected_epoch=expected_epoch,
                 expected_state_digest=expected_state_digest,
@@ -570,5 +659,6 @@ class PersistentCasRegister(CasQuantumRegister):
             return nxt
 
     def snapshot(self) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             return {"epoch": self._epoch, "state_digest": self._state_digest}

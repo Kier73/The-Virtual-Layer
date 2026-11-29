@@ -9,11 +9,14 @@ Non-negotiable invariants:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from vl.canonical import (
@@ -33,6 +36,131 @@ PAGE_SIZE_BYTES: int = 4096
 
 class AuthorityRefusedError(PermissionError):
     """Raised when ReceiverHypervisor, CAS register, Quorum, or Continuity Lineage refuses an action."""
+
+
+# ============================================================================
+# 0. Cross-Platform Advisory File Lock (Windows `msvcrt` / POSIX `fcntl`)
+# ============================================================================
+
+class _PathLockEntry:
+    __slots__ = ("depth", "fh", "refs", "rlock")
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.refs: int = 0
+        self.depth: int = 0
+        self.fh: Any = None
+
+
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_LOCK_REGISTRY: dict[str, _PathLockEntry] = {}
+
+
+def _acquire_os_lock(fh: Any, lock_path: Path, timeout_seconds: float | None) -> None:
+    deadline = None if timeout_seconds is None else (time.monotonic() + float(timeout_seconds))
+    sleep_s = 0.001
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring advisory file lock {lock_path!r}.") from exc
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.02)
+    else:
+        import fcntl
+
+        if deadline is None:
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    return
+                except InterruptedError:
+                    continue
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring advisory file lock {lock_path!r}.") from exc
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.02)
+
+
+def _release_os_lock(fh: Any) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+@contextmanager
+def advisory_file_lock(lock_path: Path | str, *, timeout_seconds: float | None = 30.0) -> Iterator[None]:
+    """Cross-platform re-entrant thread + cross-process exclusive advisory file lock.
+
+    Uses `msvcrt.locking` on Windows and `fcntl.flock` on POSIX, paired with a per-path
+    process-local `threading.RLock` so threads serialize cleanly and nested acquisitions
+    on the same thread do not self-deadlock.
+    """
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = os.path.realpath(os.fspath(path))
+    if os.name == "nt":
+        key = os.path.normcase(key)
+
+    with _LOCK_REGISTRY_GUARD:
+        entry = _LOCK_REGISTRY.get(key)
+        if entry is None:
+            entry = _PathLockEntry()
+            _LOCK_REGISTRY[key] = entry
+        entry.refs += 1
+
+    entry.rlock.acquire()
+    try:
+        if entry.depth == 0:
+            fh = path.open("a+b")
+            try:
+                _acquire_os_lock(fh, path, timeout_seconds)
+            except BaseException:
+                fh.close()
+                raise
+            entry.fh = fh
+        entry.depth += 1
+        try:
+            yield
+        finally:
+            entry.depth -= 1
+            if entry.depth == 0:
+                fh_to_close = entry.fh
+                entry.fh = None
+                if fh_to_close is not None:
+                    _release_os_lock(fh_to_close)
+    finally:
+        entry.rlock.release()
+        with _LOCK_REGISTRY_GUARD:
+            entry.refs -= 1
+            if entry.refs == 0 and _LOCK_REGISTRY.get(key) is entry:
+                del _LOCK_REGISTRY[key]
 
 
 # ============================================================================
@@ -109,46 +237,80 @@ class EffectLedger:
         self.wal_path = Path(wal_path)
         self.wal_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._lock_path = self.wal_path.with_name(f".{self.wal_path.name}.lock")
+        self._synced_offset: int = 0
         self._intents: dict[str, dict[str, Any]] = {}
         self._committed: dict[str, dict[str, Any]] = {}
         if self.wal_path.is_file():
             self._replay_from_disk()
 
+    def _file_lock(self) -> Any:
+        return advisory_file_lock(self._lock_path)
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self.wal_path.is_file():
+            if self._synced_offset > 0:
+                self._intents.clear()
+                self._committed.clear()
+                self._synced_offset = 0
+            return
+        size = self.wal_path.stat().st_size
+        if size == self._synced_offset:
+            return
+        if size < self._synced_offset:
+            self._intents.clear()
+            self._committed.clear()
+            self._synced_offset = 0
+        with self.wal_path.open("rb") as fh:
+            fh.seek(self._synced_offset)
+            chunk = fh.read()
+            new_end = fh.tell()
+        new_intents: dict[str, dict[str, Any]] = {}
+        new_committed: dict[str, dict[str, Any]] = {}
+        for line in chunk.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = parse_strict_json(line)
+            op_id = str(rec["op_id"])
+            phase = rec["phase"]
+            if phase == "INTENT":
+                new_intents[op_id] = rec
+            elif phase == "COMMIT":
+                if op_id not in self._intents and op_id not in new_intents:
+                    raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
+                new_committed[op_id] = rec
+        self._intents.update(new_intents)
+        self._committed.update(new_committed)
+        self._synced_offset = new_end
+
     def _replay_from_disk(self) -> None:
-        with self._lock:
-            for line in self.wal_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                rec = parse_strict_json(line)
-                op_id = str(rec["op_id"])
-                phase = rec["phase"]
-                if phase == "INTENT":
-                    self._intents[op_id] = rec
-                elif phase == "COMMIT":
-                    if op_id not in self._intents:
-                        raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
-                    self._committed[op_id] = rec
+        with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
 
     def _append_record(self, rec: Mapping[str, Any]) -> None:
-        line = canonical_bytes(rec).decode("utf-8") + "\n"
-        with self._lock:
-            with self.wal_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+        raw_line = canonical_bytes(rec) + b"\n"
+        with self._lock, self._file_lock():
+            with self.wal_path.open("ab") as fh:
+                fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
+                self._synced_offset = os.fstat(fh.fileno()).st_size
 
     def is_committed(self, op_id: str) -> bool:
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
             return op_id in self._committed
 
     def get_committed_result(self, op_id: str) -> Any:
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
             return self._committed[op_id]["result"]
 
     def execute_idempotent(self, op_id: str, intent_payload: Any, effect_fn: Callable[[], Any]) -> tuple[Any, bool]:
         """Execute `effect_fn` at most once per `op_id`. Returns `(result, executed_now)`."""
         intent_dg = domain_digest("vl.wal-intent.v1", {"intent": intent_payload, "op_id": op_id})
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
             if op_id in self._committed:
                 if self._committed[op_id]["intent_digest"] != intent_dg:
                     raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")

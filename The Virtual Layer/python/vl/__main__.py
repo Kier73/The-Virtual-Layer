@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -52,6 +53,13 @@ def _ensure_workspace_root() -> None:
 
 def _print_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _resolve_auth_token(cli_token: str | None) -> str | None:
+    if cli_token is not None:
+        return cli_token
+    env_tok = os.environ.get("VL_DAEMON_TOKEN")
+    return env_tok if env_tok else None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -91,16 +99,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_daemon.add_argument("--host", type=str, default="127.0.0.1")
     p_daemon.add_argument("--port", type=int, default=7331)
     p_daemon.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_daemon.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token required on HTTP requests (falls back to VL_DAEMON_TOKEN). Required for non-loopback --host.",
+    )
 
     p_mcp = sub.add_parser("mcp", help="Start MCP JSON-RPC 2.0 stdio server (standalone or bridged to VL-Daemon).")
     p_mcp.add_argument("--data-dir", type=str, default=default_data_dir)
     p_mcp.add_argument("--daemon-url", type=str, default=None, help="Optional running VL-Daemon URL (e.g. http://127.0.0.1:7331).")
+    p_mcp.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token for --daemon-url (falls back to VL_DAEMON_TOKEN).",
+    )
 
     p_route = sub.add_parser("route", help="Route a VL-IR JSON task through persistent VLRouter.")
     p_route.add_argument("--json", dest="task_json", type=str, default=None, help="Inline VL-IR JSON task object.")
     p_route.add_argument("--file", dest="task_file", type=str, default=None, help="Path to VL-IR JSON task file.")
     p_route.add_argument("--data-dir", type=str, default=default_data_dir)
     p_route.add_argument("--daemon-url", type=str, default=None)
+    p_route.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token for --daemon-url (falls back to VL_DAEMON_TOKEN).",
+    )
 
     p_inf = sub.add_parser("infer", help="Run real multi-layer inference via DiskPageSpace + RTX CUDA + ErrorEnclosureCertificate.")
     p_inf.add_argument("--repo", type=str, default="HuggingFaceTB/SmolLM2-135M-Instruct")
@@ -312,12 +338,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "daemon":
         from vl.daemon import VLDaemonHTTPServer, VLDaemonRuntime
 
+        auth_token = _resolve_auth_token(ns.auth_token)
         rt = VLDaemonRuntime(ns.data_dir)
-        srv = VLDaemonHTTPServer(rt, host=ns.host, port=ns.port)
+        srv = VLDaemonHTTPServer(rt, host=ns.host, port=ns.port, auth_token=auth_token)
         listen_url = srv.bind()
         print(
             json.dumps(
                 {
+                    "auth_enabled": srv.auth_token is not None,
                     "data_dir": str(rt.data_dir),
                     "listen": listen_url,
                     "status": "LISTENING",
@@ -336,7 +364,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         from vl.daemon import VLDaemonClient, VLDaemonRuntime
         from vl.mcp_server import VLMcpServer
 
-        backend: Any = VLDaemonClient(ns.daemon_url) if ns.daemon_url else VLDaemonRuntime(ns.data_dir)
+        auth_token = _resolve_auth_token(ns.auth_token)
+        backend: Any = (
+            VLDaemonClient(ns.daemon_url, auth_token=auth_token)
+            if ns.daemon_url
+            else VLDaemonRuntime(ns.data_dir)
+        )
         return VLMcpServer(backend).serve_stdio()
 
     if cmd == "route":
@@ -348,8 +381,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             req_obj = json.loads(ns.task_json)
         else:
             raise SystemExit("vl route requires --json <str> or --file <path>.")
+        auth_token = _resolve_auth_token(ns.auth_token)
         if ns.daemon_url:
-            res = VLDaemonClient(ns.daemon_url).route_task(req_obj)
+            res = VLDaemonClient(ns.daemon_url, auth_token=auth_token).route_task(req_obj)
         else:
             res = VLDaemonRuntime(ns.data_dir).route_task(req_obj)
         _print_json(res)

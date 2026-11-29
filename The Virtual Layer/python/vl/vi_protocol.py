@@ -43,6 +43,7 @@ from vl.store import (
     PersistentCasRegister,
     PersistentStructuralMemory,
     _atomic_write_bytes,
+    advisory_file_lock,
 )
 from vl.triad import EpistemicStatus
 
@@ -253,7 +254,7 @@ def compare_relational_sketches(
         for trial in range(num_permutations):
             perm = list(range(t_len))
             for i in range(t_len - 1, 0, -1):
-                h = hashlib.sha256(f"vl.cka-perm.v1:{trial}:{i}".encode("utf-8")).digest()
+                h = hashlib.sha256(f"vl.cka-perm.v1:{trial}:{i}".encode()).digest()
                 j = int.from_bytes(h[:4], "big") % (i + 1)
                 perm[i], perm[j] = perm[j], perm[i]
             if perm == list(range(t_len)):
@@ -308,6 +309,8 @@ class CognitiveSubstrate:
         self.cas_register = cas_register
         self.hypervisor = hypervisor
         self._lock = threading.RLock()
+        self._lock_path = self.data_dir / ".vi.lock"
+        self._salt_path = self.data_dir / ".workspace_salt"
 
         self._agents_path = self.data_dir / "vi_agents.json"
         self._claims_path = self.data_dir / "vi_claims.jsonl"
@@ -320,22 +323,67 @@ class CognitiveSubstrate:
         self._claims_by_topic: dict[str, list[dict[str, Any]]] = {}
         self._quarantined: set[str] = set()
         self._consensus_history: list[dict[str, Any]] = []
+        self._agents_raw: bytes | None = None
+        self._quarantine_raw: bytes | None = None
+        self._claims_offset: int = 0
+        self._consensus_offset: int = 0
 
-        # Deterministic validator quorum cluster anchored to data_dir identity
-        seed_base = hashlib.sha256(f"vl.vi-quorum.v1:{self.data_dir.name}".encode("utf-8")).digest()
+        # Per-workspace secret 256-bit salt: deterministic across restarts of the SAME
+        # workspace while cryptographically unique across distinct workspaces.
+        self._workspace_salt: bytes = self._load_or_create_workspace_salt()
+        seed_base = hashlib.sha256(
+            b"vl.vi-quorum.v2:" + self._workspace_salt + b":" + self.data_dir.name.encode()
+        ).digest()
         signers = {
             vid: Ed25519Keypair.from_seed(
-                hashlib.sha256(seed_base + f":{idx}:{vid}".encode("utf-8")).digest()
+                hashlib.sha256(seed_base + f":{idx}:{vid}".encode()).digest()
             )
             for idx, vid in enumerate(validator_ids)
         }
         self.quorum = Ed25519QuorumCluster("vl.vi.cognitive-quorum.v1", signers)
         self._reload_from_disk()
 
-    def _reload_from_disk(self) -> None:
-        with self._lock:
-            if self._agents_path.is_file():
-                doc = parse_strict_json(self._agents_path.read_bytes())
+    def _load_or_create_workspace_salt(self) -> bytes:
+        with self._lock, advisory_file_lock(self._lock_path):
+            if self._salt_path.is_file():
+                salt = self._salt_path.read_bytes()
+                if len(salt) != 32:
+                    raise AuthorityRefusedError(
+                        f"Corrupted workspace salt in {self._salt_path.name}: expected 32 bytes, got {len(salt)}."
+                    )
+                return salt
+            if any(p.is_file() for p in (self._agents_path, self._claims_path, self._consensus_path)):
+                raise AuthorityRefusedError(
+                    f"Missing {self._salt_path.name} in non-empty VI workspace {self.data_dir!r}; "
+                    "refusing to regenerate workspace secret salt."
+                )
+            salt = os.urandom(32)
+            tmp = self._salt_path.with_name(
+                f".{self._salt_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            fd = os.open(os.fspath(tmp), flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(salt)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if os.name != "nt":
+                    os.chmod(tmp, 0o600)
+                os.replace(tmp, self._salt_path)
+                if os.name != "nt":
+                    os.chmod(self._salt_path, 0o600)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return salt
+
+    def _sync_from_disk_locked(self) -> None:
+        if self._agents_path.is_file():
+            raw_agents = self._agents_path.read_bytes()
+            if raw_agents != self._agents_raw:
+                doc = parse_strict_json(raw_agents)
+                loaded_agents: dict[str, VIAgentIdentity] = {}
                 for item in doc.get("agents", []):
                     ident = VIAgentIdentity(
                         agent_id=str(item["agent_id"]),
@@ -344,14 +392,30 @@ class CognitiveSubstrate:
                         capabilities=tuple(item.get("capabilities", [])),
                         metadata=dict(item.get("metadata", {})),
                     )
-                    self._agents[ident.agent_id] = ident
+                    loaded_agents[ident.agent_id] = ident
+                self._agents = loaded_agents
+                self._agents_raw = raw_agents
 
-            if self._quarantine_path.is_file():
-                qdoc = parse_strict_json(self._quarantine_path.read_bytes())
-                self._quarantined = set(str(a) for a in qdoc.get("quarantined_agents", []))
+        if self._quarantine_path.is_file():
+            raw_q = self._quarantine_path.read_bytes()
+            if raw_q != self._quarantine_raw:
+                qdoc = parse_strict_json(raw_q)
+                self._quarantined = {str(a) for a in qdoc.get("quarantined_agents", [])}
+                self._quarantine_raw = raw_q
 
-            if self._claims_path.is_file():
-                for line in self._claims_path.read_text(encoding="utf-8").splitlines():
+        if self._claims_path.is_file():
+            c_size = self._claims_path.stat().st_size
+            if c_size < self._claims_offset:
+                self._claims_by_digest.clear()
+                self._claims_by_topic.clear()
+                self._claims_offset = 0
+            if c_size > self._claims_offset:
+                with self._claims_path.open("rb") as fh:
+                    fh.seek(self._claims_offset)
+                    chunk = fh.read()
+                    new_end = fh.tell()
+                parsed_claims: list[tuple[str, str, dict[str, Any]]] = []
+                for line in chunk.decode("utf-8").splitlines():
                     if not line.strip():
                         continue
                     rec = parse_strict_json(line)
@@ -363,11 +427,25 @@ class CognitiveSubstrate:
                         )
                     exp_pk = self._agents[aid].public_key_hex
                     dg = verify_signed_vi_claim(claim, expected_public_key=exp_pk)
-                    self._claims_by_digest[dg] = rec
-                    self._claims_by_topic.setdefault(str(claim["topic"]), []).append(rec)
+                    parsed_claims.append((dg, str(claim["topic"]), rec))
+                for dg, topic, rec in parsed_claims:
+                    if dg not in self._claims_by_digest:
+                        self._claims_by_digest[dg] = rec
+                        self._claims_by_topic.setdefault(topic, []).append(rec)
+                self._claims_offset = new_end
 
-            if self._consensus_path.is_file():
-                for line in self._consensus_path.read_text(encoding="utf-8").splitlines():
+        if self._consensus_path.is_file():
+            k_size = self._consensus_path.stat().st_size
+            if k_size < self._consensus_offset:
+                self._consensus_history.clear()
+                self._consensus_offset = 0
+            if k_size > self._consensus_offset:
+                with self._consensus_path.open("rb") as fh:
+                    fh.seek(self._consensus_offset)
+                    chunk = fh.read()
+                    new_end = fh.tell()
+                parsed_bundles: list[dict[str, Any]] = []
+                for line in chunk.decode("utf-8").splitlines():
                     if not line.strip():
                         continue
                     bundle = parse_strict_json(line)
@@ -376,15 +454,25 @@ class CognitiveSubstrate:
                     body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
                     if bundle.get("bundle_digest") != domain_digest("vl.vi-consensus.v1", body):
                         raise AuthorityRefusedError("Tampered consensus bundle_digest in vi_consensus.jsonl!")
-                    self._consensus_history.append(bundle)
+                    parsed_bundles.append(bundle)
+                self._consensus_history.extend(parsed_bundles)
+                self._consensus_offset = new_end
+
+    def _reload_from_disk(self) -> None:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
 
     def _persist_agents_locked(self) -> None:
         doc = {"agents": [self._agents[k].to_dict() for k in sorted(self._agents.keys())]}
-        _atomic_write_bytes(self._agents_path, canonical_bytes(doc) + b"\n")
+        payload = canonical_bytes(doc) + b"\n"
+        _atomic_write_bytes(self._agents_path, payload)
+        self._agents_raw = payload
 
     def _persist_quarantine_locked(self) -> None:
         doc = {"quarantined_agents": sorted(self._quarantined)}
-        _atomic_write_bytes(self._quarantine_path, canonical_bytes(doc) + b"\n")
+        payload = canonical_bytes(doc) + b"\n"
+        _atomic_write_bytes(self._quarantine_path, payload)
+        self._quarantine_raw = payload
 
     def register_agent(
         self,
@@ -397,13 +485,16 @@ class CognitiveSubstrate:
         seed_bytes: bytes | None = None,
     ) -> tuple[VIAgentIdentity, Ed25519Keypair | None]:
         """Register a VI agent identity durably. If `public_key_hex` is omitted, derives an Ed25519 keypair."""
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             kp: Ed25519Keypair | None = None
             if public_key_hex is None:
                 seed = (
                     seed_bytes
                     if seed_bytes is not None
-                    else hashlib.sha256(f"vl.agent-key.v1:{agent_id}".encode("utf-8")).digest()
+                    else hashlib.sha256(
+                        b"vl.agent-key.v2:" + self._workspace_salt + b":" + agent_id.encode()
+                    ).digest()
                 )
                 kp = Ed25519Keypair.from_seed(seed)
                 public_key_hex = kp.public_key_hex
@@ -436,7 +527,8 @@ class CognitiveSubstrate:
             return self._local_keypairs.get(agent_id)
 
     def list_agents(self) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             return [
                 {**self._agents[k].to_dict(), "quarantined": k in self._quarantined}
                 for k in sorted(self._agents.keys())
@@ -444,12 +536,14 @@ class CognitiveSubstrate:
 
     @property
     def quarantined_agents(self) -> tuple[str, ...]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             return tuple(sorted(self._quarantined))
 
     def publish_claim(self, claim: Mapping[str, Any]) -> dict[str, Any]:
         """Verify Ed25519 signature, check quarantine & epistemic lane, store in `DiskPageSpace`, and persist."""
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             aid = str(claim.get("agent_id", ""))
             if aid not in self._agents:
                 raise AuthorityRefusedError(f"Unregistered VI agent {aid!r}; call register_agent first.")
@@ -509,18 +603,20 @@ class CognitiveSubstrate:
                 "lane": lane,
                 "memory_digest": memory_digest,
             }
-            line = canonical_bytes(record).decode("utf-8") + "\n"
-            with self._claims_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+            raw_line = canonical_bytes(record) + b"\n"
+            with self._claims_path.open("ab") as fh:
+                fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
+                self._claims_offset = os.fstat(fh.fileno()).st_size
 
             self._claims_by_digest[dg] = record
             self._claims_by_topic.setdefault(str(claim["topic"]), []).append(record)
             return dict(record)
 
     def get_topic_claims(self, topic: str, *, lane: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             recs = list(self._claims_by_topic.get(topic, []))
             if lane is not None:
                 recs = [r for r in recs if r["lane"] == lane]
@@ -544,7 +640,8 @@ class CognitiveSubstrate:
         4. Certifies the consensus decision with the $2q > N$ Ed25519 quorum cluster and advances `CasQuantumRegister`.
         5. Emits a standalone-auditable `vl.vi-consensus.v1` bundle verified by `audit.py` and `audit.mjs`.
         """
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             if claim_digests is not None:
                 recs = [self._claims_by_digest[d] for d in claim_digests if d in self._claims_by_digest]
             else:
@@ -693,16 +790,18 @@ class CognitiveSubstrate:
                 "bundle_digest": domain_digest("vl.vi-consensus.v1", bundle_body),
             }
 
-            line = canonical_bytes(bundle).decode("utf-8") + "\n"
-            with self._consensus_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+            raw_line = canonical_bytes(bundle) + b"\n"
+            with self._consensus_path.open("ab") as fh:
+                fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
+                self._consensus_offset = os.fstat(fh.fileno()).st_size
             self._consensus_history.append(bundle)
             return bundle
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
             return {
                 "cas_epoch": self.cas_register.epoch,
                 "claims_total": len(self._claims_by_digest),

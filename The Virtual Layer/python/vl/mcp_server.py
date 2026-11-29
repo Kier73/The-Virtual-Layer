@@ -314,7 +314,7 @@ class VLMcpServer:
                 "id": req_id,
                 "jsonrpc": "2.0",
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "error": {"code": -32000, "message": str(exc)},
                 "id": req_id,
@@ -340,7 +340,7 @@ class VLMcpServer:
                 continue
             try:
                 msg = parse_strict_json(line)
-            except Exception as exc:
+            except (CanonicalError, ValueError) as exc:
                 resp = {
                     "error": {"code": -32700, "message": f"Strict JSON parse error: {exc}"},
                     "id": None,

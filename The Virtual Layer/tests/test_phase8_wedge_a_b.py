@@ -43,12 +43,12 @@ from adapters.intelligence.inference import (
 )
 from adapters.rv32_boot import rv_enc_b, rv_enc_i, rv_enc_r
 from vl.authority import AuthorityRefusedError, Ed25519QuorumCluster, EffectLedger
-from vl.canonical import CanonicalError, Ed25519Keypair, domain_digest
+from vl.canonical import CanonicalError, Ed25519Keypair, domain_digest, sha256_hex
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.ir import VLRouterError
 from vl.mcp_server import VLMcpServer
 from vl.sheaf import CellularSheaf
-from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
+from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory, advisory_file_lock
 from vl.triad import EpistemicAdmissionError, EpistemicStatus
 from vl.vi_protocol import (
     CenteredGramRelationalSketch,
@@ -1072,3 +1072,313 @@ def test_phase8_hardening_adversarial_concurrency_cuda_and_auditors(tmp_path: Pa
         assert rt_conc_reload.vi.stats()["consensus_rounds"] == 12
     finally:
         srv.stop()
+
+
+def test_workspace_salt_key_isolation_and_persistence(tmp_path: Path) -> None:
+    """Verify per-workspace random 32-byte salt isolates Ed25519 quorum & managed agent keys
+    across distinct workspaces while remaining deterministic across restarts of the SAME workspace."""
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    rt_a = VLDaemonRuntime(ws_a)
+    rt_b = VLDaemonRuntime(ws_b)
+
+    # Both CognitiveSubstrate dirs share identical basename ("vi"), yet salts & keys MUST differ!
+    salt_a_path = ws_a / "vi" / ".workspace_salt"
+    salt_b_path = ws_b / "vi" / ".workspace_salt"
+    assert salt_a_path.is_file() and salt_b_path.is_file()
+    salt_a = salt_a_path.read_bytes()
+    salt_b = salt_b_path.read_bytes()
+    assert len(salt_a) == 32 and len(salt_b) == 32 and salt_a != salt_b
+    if os.name != "nt":
+        assert (salt_a_path.stat().st_mode & 0o777) == 0o600
+        assert (salt_b_path.stat().st_mode & 0o777) == 0o600
+
+    # Validator quorum keys MUST differ across distinct workspaces
+    assert rt_a.vi.quorum.public_keys != rt_b.vi.quorum.public_keys
+    for vid in rt_a.vi.quorum.member_ids:
+        assert rt_a.vi.quorum.public_keys[vid] != rt_b.vi.quorum.public_keys[vid]
+
+    # Daemon-managed agent keys for the SAME agent_id MUST differ across distinct workspaces
+    ident_a, kp_a = rt_a.vi.register_agent("shared-agent")
+    ident_b, kp_b = rt_b.vi.register_agent("shared-agent")
+    assert kp_a is not None and kp_b is not None
+    assert ident_a.public_key_hex != ident_b.public_key_hex
+
+    # Secret salt MUST NOT leak in status or agent listings
+    salt_a_hex = salt_a.hex()
+    assert salt_a_hex not in json.dumps(rt_a.status())
+    assert salt_a_hex not in json.dumps(rt_a.list_vi_agents())
+
+    # Reloading the SAME workspace MUST preserve identical validator & agent keys
+    rt_a.publish_vi_claim({"agent_id": "shared-agent", "topic": "persist.salt", "value": "before-restart"})
+    rt_a_reload = VLDaemonRuntime(ws_a)
+    assert rt_a_reload.vi.quorum.public_keys == rt_a.vi.quorum.public_keys
+    ident_a2, kp_a2 = rt_a_reload.vi.register_agent("shared-agent")
+    assert kp_a2 is not None and ident_a2.public_key_hex == ident_a.public_key_hex
+    rt_a_reload.publish_vi_claim({"agent_id": "shared-agent", "topic": "persist.salt", "value": "after-restart"})
+    assert len(rt_a_reload.vi.get_topic_claims("persist.salt")) == 2
+
+    # Corrupted/truncated or deleted .workspace_salt in an existing workspace MUST fail closed
+    ws_corrupt = tmp_path / "ws_corrupt"
+    rt_corrupt = VLDaemonRuntime(ws_corrupt)
+    rt_corrupt.vi.register_agent("existing-agent")
+    (ws_corrupt / "vi" / ".workspace_salt").write_bytes(b"short-salt")
+    with pytest.raises(AuthorityRefusedError):
+        VLDaemonRuntime(ws_corrupt)
+    (ws_corrupt / "vi" / ".workspace_salt").unlink()
+    with pytest.raises(AuthorityRefusedError):
+        VLDaemonRuntime(ws_corrupt)
+
+
+def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
+    """Verify non-loopback bind refusal without auth_token and constant-time Bearer enforcement."""
+    rt = VLDaemonRuntime(tmp_path / "auth_rt")
+
+    # 1. Non-loopback hosts MUST be refused unless auth_token is configured
+    for bad_host in ("0.0.0.0", "::", "", "192.168.1.50", "10.0.0.1", "example.com"):
+        with pytest.raises(AuthorityRefusedError):
+            VLDaemonHTTPServer(rt, host=bad_host, port=0)
+
+    # Empty, whitespace-only, or header-injecting tokens MUST be rejected
+    for bad_tok in ("", "   ", "tok\r\nX-Inject: 1", "tok\nnext"):
+        with pytest.raises(ValueError):
+            VLDaemonHTTPServer(rt, host="127.0.0.1", port=0, auth_token=bad_tok)
+        with pytest.raises(ValueError):
+            VLDaemonClient("http://127.0.0.1:7331", auth_token=bad_tok)
+
+    # Explicit auth_token permits constructing a non-loopback server, and mutating token away still fails bind()
+    non_lb = VLDaemonHTTPServer(rt, host="0.0.0.0", port=0, auth_token="non-loopback-secret")
+    non_lb.auth_token = None
+    with pytest.raises(AuthorityRefusedError):
+        non_lb.bind()
+
+    # Loopback `localhost` binds cleanly without auth_token
+    lb_srv = VLDaemonHTTPServer(rt, host="localhost", port=0)
+    try:
+        lb_srv.bind()
+    finally:
+        lb_srv.stop()
+
+    # CLI `vl daemon --host 0.0.0.0` without token MUST refuse to start
+    env_no_tok = {k: v for k, v in os.environ.items() if k != "VL_DAEMON_TOKEN"}
+    env_no_tok["PYTHONPATH"] = f"{WORKSPACE_ROOT / 'python'}{os.pathsep}{WORKSPACE_ROOT}"
+    proc_refuse = subprocess.run(
+        [sys.executable, "-m", "vl", "daemon", "--host", "0.0.0.0", "--port", "0", "--data-dir", str(tmp_path / "cli_refuse")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env_no_tok,
+        timeout=15,
+    )
+    assert proc_refuse.returncode != 0
+
+    # 2. Loopback server WITH auth_token enforces Bearer auth on GET & POST before parsing body
+    secret = "vl-bearer-secret-73"
+    srv = VLDaemonHTTPServer(rt, host="127.0.0.1", port=0, auth_token=secret)
+    url = srv.start_background()
+    try:
+        # Missing, malformed, wrong, and non-ASCII Authorization headers -> HTTP 401 + WWW-Authenticate: Bearer
+        for method, route, hdrs in (
+            ("GET", "/v1/status", {}),
+            ("GET", "/health", {"Authorization": "Basic dXNlcjpwYXNz"}),
+            ("GET", "/v1/unknown-route", {"Authorization": "Bearer wrong"}),
+            ("GET", "/v1/status", {"Authorization": "Bearer"}),
+            ("POST", "/v1/route", {"Authorization": "Bearer vl-bearer-secret-74", "Content-Length": "2"}),
+            ("GET", "/v1/status", {"Authorization": "Bearer vl-béarer-secret-73"}),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.bound_port, timeout=5)
+            conn.request(method, route, body=(b"{}" if method == "POST" else None), headers=hdrs)
+            resp = conn.getresponse()
+            _ = resp.read()
+            conn.close()
+            assert resp.status == 401
+            assert resp.getheader("WWW-Authenticate") == "Bearer"
+
+        # VLDaemonClient without token or with wrong token -> AuthorityRefusedError
+        with pytest.raises(AuthorityRefusedError):
+            VLDaemonClient(url).status()
+        with pytest.raises(AuthorityRefusedError):
+            VLDaemonClient(url, auth_token="wrong-token").status()
+
+        # VLDaemonClient with valid token succeeds across GET & POST routes
+        authed = VLDaemonClient(url, auth_token=secret)
+        assert authed.status()["status"] == "OK"
+        put_res = authed.put_page_b64(base64.b64encode(b"authed-page").decode("ascii"))
+        assert base64.b64decode(authed.get_page_b64(put_res["page_digest"])["data_b64"]) == b"authed-page"
+        route_res = authed.route_task({"kind": "auto", "payload": {"cells": 31, "rule": 90, "steps": 8}})
+        assert route_res["lift_applied"] is True
+
+        # CLI `vl route` & `vl mcp` enforce --auth-token and VL_DAEMON_TOKEN
+        task_arg = json.dumps({"kind": "auto", "payload": {"cells": 31, "rule": 90, "steps": 16}})
+        p_fail = subprocess.run(
+            [sys.executable, "-m", "vl", "route", "--daemon-url", url, "--json", task_arg],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env_no_tok,
+            timeout=15,
+        )
+        assert p_fail.returncode != 0
+
+        p_cli_tok = subprocess.run(
+            [sys.executable, "-m", "vl", "route", "--daemon-url", url, "--auth-token", secret, "--json", task_arg],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env_no_tok,
+            timeout=15,
+        )
+        assert json.loads(p_cli_tok.stdout)["lift_applied"] is True
+
+        env_with_tok = {**env_no_tok, "VL_DAEMON_TOKEN": secret}
+        mcp_req = json.dumps({"id": 1, "jsonrpc": "2.0", "method": "resources/read", "params": {"uri": "vl://status"}}) + "\n"
+        p_mcp = subprocess.run(
+            [sys.executable, "-m", "vl", "mcp", "--daemon-url", url],
+            input=mcp_req,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env_with_tok,
+            timeout=15,
+        )
+        mcp_out = json.loads(p_mcp.stdout.strip())
+        assert json.loads(mcp_out["result"]["contents"][0]["text"])["status"] == "OK"
+    finally:
+        srv.stop()
+
+
+def test_multiprocess_shared_data_dir_advisory_locking(tmp_path: Path) -> None:
+    """Verify cross-platform advisory_file_lock mutual exclusion & zero WAL/JSONL/CAS corruption
+    when two independent Python processes concurrently mutate the same --data-dir."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{WORKSPACE_ROOT / 'python'}{os.pathsep}{WORKSPACE_ROOT}"
+
+    # 1. Re-entrancy + cross-process lock contention timeout verification
+    lock_file = tmp_path / "contention.lock"
+    with advisory_file_lock(lock_file), advisory_file_lock(lock_file):
+        pass
+
+    holder_code = (
+        "import sys, time\n"
+        "from vl.store import advisory_file_lock\n"
+        "with advisory_file_lock(sys.argv[1]):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    time.sleep(0.35)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(lock_file)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert holder.stdout is not None
+        ready = holder.stdout.readline().strip()
+        assert ready == "LOCKED"
+        with pytest.raises(TimeoutError):
+            with advisory_file_lock(lock_file, timeout_seconds=0.05):
+                pass
+        with advisory_file_lock(lock_file, timeout_seconds=5.0):
+            pass
+    finally:
+        _, err = holder.communicate(timeout=10)
+        assert holder.returncode == 0, err
+
+    # 2. Two independent Python processes hammering the SAME --data-dir concurrently across all 5 stores
+    shared_dir = tmp_path / "shared_mp_data"
+    n_iters = 8
+    worker_code = (
+        "import hashlib, json, sys\n"
+        "from vl.canonical import domain_digest, sha256_hex\n"
+        "from vl.daemon import VLDaemonRuntime\n"
+        "from vl.triad import EpistemicStatus\n"
+        "data_dir, wid, n_iters = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
+        "rt = VLDaemonRuntime(data_dir)\n"
+        "url_dg = sha256_hex(b'shared-multiprocess-range-url')\n"
+        "for k in range(n_iters):\n"
+        "    payload = f'mp-page-{wid}-{k}'.encode()\n"
+        "    pg = rt.page_space.put_page(payload)\n"
+        "    rt.page_space.record_range_entry(\n"
+        "        url_dg, lo=wid * 1000 + k * 10, hi=wid * 1000 + k * 10 + len(payload),\n"
+        "        page_digests=(pg,), byte_len=len(payload), raw_sha256=sha256_hex(payload),\n"
+        "        total_shard_bytes=100000, storage_mode='pages',\n"
+        "    )\n"
+        "    rt.memory.admit(\n"
+        "        f'mp.ground.{wid}.{k}', law_family='lcg', status=EpistemicStatus.CERTIFIED_GROUND,\n"
+        "        spec={'a': 17, 'c': 29, 'k': k, 'modulus': 257, 'wid': wid}, signature_key=f'sig-{wid}-{k}',\n"
+        "    )\n"
+        "    rt.memory.record_cache_hit(ops_saved=10.0)\n"
+        "    rt.effect_ledger.execute_idempotent(f'mp-op-{wid}-{k}', {'wid': wid, 'k': k}, lambda w=wid, i=k: {'w': w, 'i': i})\n"
+        "    rt.effect_ledger.execute_idempotent(f'mp-shared-op-{k}', {'shared': k}, lambda i=k: {'shared': i})\n"
+        "    topic = f'mp-topic-{wid}-{k}'\n"
+        "    rt.publish_vi_claim({'agent_id': f'mp-a-{wid}-{k}', 'topic': topic, 'value': f'v-{wid}-{k}'})\n"
+        "    rt.publish_vi_claim({'agent_id': f'mp-b-{wid}-{k}', 'topic': topic, 'value': f'v-{wid}-{k}'})\n"
+        "    rt.vi.audit_consensus_round(topic)\n"
+        "print(json.dumps({'quorum_keys': rt.vi.quorum.public_keys}), flush=True)\n"
+    )
+    p0 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(shared_dir), "0", str(n_iters)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(shared_dir), "1", str(n_iters)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    out0, err0 = p0.communicate(timeout=60)
+    out1, err1 = p1.communicate(timeout=60)
+    assert p0.returncode == 0, f"Worker 0 failed:\n{err0}"
+    assert p1.returncode == 0, f"Worker 1 failed:\n{err1}"
+
+    # Both processes racing on fresh --data-dir MUST agree on identical .workspace_salt & quorum public keys!
+    qk0 = json.loads(out0.strip())["quorum_keys"]
+    qk1 = json.loads(out1.strip())["quorum_keys"]
+    assert qk0 == qk1
+
+    # Fresh third process reload MUST succeed with zero WAL/JSONL/CAS corruption and full merged state!
+    rt_check = VLDaemonRuntime(shared_dir)
+    assert rt_check.vi.quorum.public_keys == qk0
+    assert rt_check.page_space.verify_all_pages()["status"] == "PASS"
+
+    ranges, _ = rt_check.page_space.load_range_index(sha256_hex(b"shared-multiprocess-range-url"))
+    assert len(ranges) == 2 * n_iters
+
+    mem_stats = rt_check.memory.stats()
+    assert mem_stats["session_count"] == 3
+    assert mem_stats["lifetime_hits"] == 2 * n_iters
+    # 2*n_iters direct admits + 2*n_iters consensus admits
+    assert mem_stats["grounds_admitted"] == 4 * n_iters
+
+    # EffectLedger has all 2*n_iters distinct ops + n_iters shared ops with zero WAL invariant violations
+    assert len(rt_check.effect_ledger._committed) == 3 * n_iters
+
+    # CAS register monotonically advanced across every consensus round of both processes
+    assert rt_check.cas_register.epoch == 2 * n_iters
+    # Cross-instance M4 CAS linearizability: stale advance from a second handle MUST be refused
+    cas_a = PersistentCasRegister(tmp_path / "mp_cas.json")
+    cas_b = PersistentCasRegister(tmp_path / "mp_cas.json")
+    s0 = cas_a.state_digest
+    s1 = domain_digest("vl.mp-cas", 1)
+    assert cas_a.cas_advance(expected_epoch=0, expected_state_digest=s0, new_state_digest=s1) == 1
+    with pytest.raises(AuthorityRefusedError):
+        cas_b.cas_advance(expected_epoch=0, expected_state_digest=s0, new_state_digest=domain_digest("vl.mp-cas", 2))
+    assert cas_b.epoch == 1 and cas_b.state_digest == s1
+    vi_stats = rt_check.vi.stats()
+    assert vi_stats["registered_agents"] == 4 * n_iters
+    assert vi_stats["claims_total"] == 4 * n_iters
+    assert vi_stats["consensus_rounds"] == 2 * n_iters
+
+    # Verify consensus epochs form an unbroken permutation of 1..2*n_iters and audit sample bundles cross-language
+    consensus_lines = (shared_dir / "vi" / "vi_consensus.jsonl").read_text(encoding="utf-8").splitlines()
+    bundles = [json.loads(ln) for ln in consensus_lines if ln.strip()]
+    assert [b["cas_epoch"] for b in bundles] == list(range(1, 2 * n_iters + 1))
+    py_a, js_a = _audit_both_languages(bundles[0], tmp_path, "mp_cons_first")
+    py_b, js_b = _audit_both_languages(bundles[-1], tmp_path, "mp_cons_last")
+    assert py_a["status"] == "PASS" and js_a["status"] == "PASS"
+    assert py_b["status"] == "PASS" and js_b["status"] == "PASS"
