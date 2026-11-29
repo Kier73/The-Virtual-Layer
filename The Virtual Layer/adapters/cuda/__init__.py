@@ -71,13 +71,14 @@ def _ensure_cuda_cdll() -> ctypes.CDLL | None:
                     f'"{nvcc_exe}" --allow-unsupported-compiler -O3 --shared "{_CU_SRC}" -o "{out_lib}"\r\n',
                     encoding="utf-8",
                 )
-                res = subprocess.run([str(bat_file)], capture_output=True, text=True, timeout=90)
+                res = subprocess.run([str(bat_file)], capture_output=True, text=True, timeout=90, cwd=str(_BUILD_DIR))
             else:
                 res = subprocess.run(
                     [nvcc_exe, "--allow-unsupported-compiler", "-O3", "--shared", str(_CU_SRC), "-o", str(out_lib)],
                     capture_output=True,
                     text=True,
                     timeout=90,
+                    cwd=str(_BUILD_DIR),
                 )
         else:
             res = subprocess.run(
@@ -85,6 +86,7 @@ def _ensure_cuda_cdll() -> ctypes.CDLL | None:
                 capture_output=True,
                 text=True,
                 timeout=90,
+                cwd=str(_BUILD_DIR),
             )
         if res.returncode != 0 or not out_lib.is_file():
             return None

@@ -298,11 +298,49 @@ def test_zero_copy_rms_norm_crossover_beats_numpy() -> None:
         speedup = dt_np / dt_vl
         assert speedup >= 1.0, f"Expected vl-core zero-copy RMSNorm >= 1.0x NumPy, got {speedup:.2f}x ({dt_vl*1e3:.3f}ms vs {dt_np*1e3:.3f}ms)"
 
-    # NaN negative control
+    # NaN, aliasing, short-buffer, extreme-magnitude, and pure-Python fallback parity controls
     x_bad = x.copy()
     x_bad[3, 17] = np.nan
     with pytest.raises(ValueError):
         BRIDGE.rms_norm_f32(x_bad, w, eps)
+    with pytest.raises(ValueError):
+        BRIDGE.rms_norm_f32(x, w, eps, out=x)
+    with pytest.raises(ValueError):
+        BRIDGE.rms_norm_f32(x[0], w, eps, out=w)
+
+    from array import array
+    with pytest.raises(ValueError):
+        BRIDGE.rms_norm_f32(array("f", [1.0, 2.0, 3.0, 4.0]), array("f", [1.0, 1.0, 1.0, 1.0]), eps, out=array("f", [0.0]))
+
+    # Extreme finite f32 magnitudes (1e20 overflow & 1e-23/1e-40 underflow in naive f32 squaring, plus zero eps=0.0)
+    w16 = np.ones(16, dtype=np.float32)
+    for mag, e_val, expected in ((1e20, 1e-6, 1.0), (1e-23, 0.0, 1.0), (1e-40, 0.0, 1.0), (0.0, 0.0, 0.0)):
+        xm = np.full((2, 16), mag, dtype=np.float32)
+        ym = BRIDGE.rms_norm_f32(xm, w16, e_val)
+        assert float(np.max(np.abs(ym - expected))) <= 1e-5
+
+    # Pure-Python fallback parity under -W error::RuntimeWarning (large negative Sinkhorn, NaN rejection, F8 overflow)
+    from vl.accel import NativeCoreBridge
+    fb = NativeCoreBridge()
+    fb._lib = None
+    pre_fb, post_fb, comb_fb = fb.sinkhorn_birkhoff_f32(
+        np.full((1, 24), -1000.0, dtype=np.float32),
+        np.ones(3, dtype=np.float32),
+        np.zeros(24, dtype=np.float32),
+        hc=4,
+    )
+    assert np.isfinite(pre_fb).all() and np.isfinite(post_fb).all() and np.isfinite(comb_fb).all()
+    with pytest.raises(ValueError):
+        fb.sinkhorn_birkhoff_f32(
+            np.full((1, 24), np.nan, dtype=np.float32),
+            np.ones(3, dtype=np.float32),
+            np.zeros(24, dtype=np.float32),
+            hc=4,
+        )
+    with pytest.raises(ValueError):
+        fb.dequant_f8_e4m3_ue8m0_f32(np.array([[0x7E]], dtype=np.uint8), np.array([[254]], dtype=np.uint8), 1, 1)
+    assert float(np.max(np.abs(fb.rms_norm_f32(np.zeros((2, 16), dtype=np.float32), w16, 0.0)))) == 0.0
+    assert float(np.max(np.abs(fb.centered_rms_norm_f32(np.full((2, 16), 5.0, dtype=np.float32), w16, 0.0)))) == 0.0
 
     # 3D batch tensor parity on both rms_norm_f32 and centered_rms_norm_f32 (regression for 3D row-count bug!)
     x3 = rng.standard_normal((3, 5, 64)).astype(np.float32)
@@ -320,9 +358,18 @@ def test_zero_copy_rms_norm_crossover_beats_numpy() -> None:
     assert float(np.max(np.abs(out3_crms - ref3_crms))) <= 1e-6
 
     # Negative steps on gf2_affine_pow_u64 must raise ValueError (never wrap -1 to 2^64-1!)
-    from array import array
     with pytest.raises(ValueError):
         BRIDGE.gf2_affine_pow_u64(array("Q", [1] + [0] * 63), array("Q", [1]), array("Q", [0]), 1, -1)
+
+    # OnlineFlashStreamState.merge shape-mismatch and NaN/malformed-identity rejection
+    from vl.transit import OnlineFlashStreamState, TransitSubstrateError
+    st_a = OnlineFlashStreamState.identity(2, 4)
+    st_mismatch = OnlineFlashStreamState.identity(1, 4)
+    with pytest.raises(TransitSubstrateError):
+        st_a.merge(st_mismatch)
+    st_bad_o = OnlineFlashStreamState(np.array([0.0, 0.0]), np.array([1.0, 1.0]), np.full((2, 4), np.nan))
+    with pytest.raises(TransitSubstrateError):
+        st_a.merge(st_bad_o)
 
     # Supplementary Unicode key code-point sort parity between Python and Node (U+FF00 < U+10000)
     from vl.canonical import domain_digest

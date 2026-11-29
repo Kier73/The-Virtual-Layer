@@ -320,7 +320,18 @@ class OnlineFlashStreamState:
 
     def merge(self, other: "OnlineFlashStreamState") -> "OnlineFlashStreamState":
         import numpy as np
+        if self.o.ndim != 2 or other.o.ndim != 2 or self.o.shape != other.o.shape:
+            raise TransitSubstrateError("Mismatched out_acc shapes in OnlineFlashStreamState.merge.")
         n_q, d_v = int(self.o.shape[0]), int(self.o.shape[1])
+        if d_v == 0:
+            raise TransitSubstrateError("d_val must be >= 1 in OnlineFlashStreamState.merge.")
+        if (
+            self.m.shape != (n_q,)
+            or self.l.shape != (n_q,)
+            or other.m.shape != (n_q,)
+            or other.l.shape != (n_q,)
+        ):
+            raise TransitSubstrateError("Mismatched m/l shapes in OnlineFlashStreamState.merge.")
         m_out = self.m.copy()
         l_out = self.l.copy()
         o_out = self.o.copy()
@@ -329,26 +340,42 @@ class OnlineFlashStreamState:
             rc = BRIDGE._lib.vl_online_flash_merge_f64(
                 n_q,
                 d_v,
-                ctypes.cast(m_out.ctypes.data, c_f64_p),
-                ctypes.cast(l_out.ctypes.data, c_f64_p),
-                ctypes.cast(o_out.ctypes.data, c_f64_p),
-                ctypes.cast(other.m.ctypes.data, c_f64_p),
-                ctypes.cast(other.l.ctypes.data, c_f64_p),
-                ctypes.cast(other.o.ctypes.data, c_f64_p),
+                ctypes.cast(m_out.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
+                ctypes.cast(l_out.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
+                ctypes.cast(o_out.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
+                ctypes.cast(other.m.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
+                ctypes.cast(other.l.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
+                ctypes.cast(other.o.ctypes.data, c_f64_p) if n_q > 0 else ctypes.cast(0, c_f64_p),
             )
             if rc != 0:
                 raise TransitSubstrateError(f"vl_online_flash_merge_f64 failed (rc={rc}).")
             return OnlineFlashStreamState(m_out, l_out, o_out)
 
+        if (
+            not np.isfinite(o_out).all()
+            or not np.isfinite(other.o).all()
+            or np.isnan(m_out).any()
+            or np.isnan(other.m).any()
+            or np.isposinf(m_out).any()
+            or np.isposinf(other.m).any()
+            or not np.isfinite(l_out).all()
+            or not np.isfinite(other.l).all()
+            or (l_out < 0.0).any()
+            or (other.l < 0.0).any()
+            or not (np.isneginf(m_out) == (l_out == 0.0)).all()
+            or not (np.isneginf(other.m) == (other.l == 0.0)).all()
+        ):
+            raise TransitSubstrateError("Invalid non-finite or malformed identity state in OnlineFlashStreamState.merge.")
+
         m_new = np.maximum(m_out, other.m)
         safe_m_new = np.where(np.isneginf(m_new), 0.0, m_new)
         wa = np.where(np.isneginf(m_out), 0.0, np.exp(m_out - safe_m_new))
         wb = np.where(np.isneginf(other.m), 0.0, np.exp(other.m - safe_m_new))
-        return OnlineFlashStreamState(
-            m_new,
-            wa * l_out + wb * other.l,
-            wa[:, None] * o_out + wb[:, None] * other.o,
-        )
+        l_merged = wa * l_out + wb * other.l
+        o_merged = wa[:, None] * o_out + wb[:, None] * other.o
+        if not np.isfinite(l_merged).all() or not np.isfinite(o_merged).all():
+            raise TransitSubstrateError("Merged OnlineFlashStreamState overflowed float64.")
+        return OnlineFlashStreamState(m_new, l_merged, o_merged)
 
     def normalize(self) -> Any:
         import numpy as np

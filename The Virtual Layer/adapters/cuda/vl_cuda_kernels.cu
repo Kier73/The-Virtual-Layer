@@ -96,10 +96,10 @@ __global__ void kernel_rms_norm_f32(
             __syncthreads();
         }
 
-        double scale = rsqrt(s_sum[0] / (double)cols + (double)eps);
-        float fscale = (float)scale;
+        double denom_sq = s_sum[0] / (double)cols + (double)eps;
+        double scale = (denom_sq > 0.0) ? rsqrt(denom_sq) : 0.0;
         for (size_t c = tid; c < cols; c += blockDim.x) {
-            row_out[c] = (row_in[c] * fscale) * w[c];
+            row_out[c] = (float)(((double)row_in[c] * scale) * (double)w[c]);
         }
         __syncthreads();
     }
@@ -220,6 +220,14 @@ static unsigned int clamp_grid_dim(size_t blocks) {
     return (blocks > (size_t)MAX_GRID_DIM_2D) ? MAX_GRID_DIM_2D : (unsigned int)blocks;
 }
 
+static bool host_ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    uintptr_t a0 = (uintptr_t)a;
+    uintptr_t b0 = (uintptr_t)b;
+    if (a0 > UINTPTR_MAX - a_bytes || b0 > UINTPTR_MAX - b_bytes) return true;
+    return (a0 < b0 + b_bytes) && (b0 < a0 + a_bytes);
+}
+
 // Persistent 256-byte-aligned device scratch arena avoiding repeated micro-call cudaMalloc/cudaFree overhead.
 // Guarded by g_arena_mutex across arena sizing, H2D transfer, kernel execution, sync, and D2H copy
 // so concurrent multi-threaded callers into CUDA_BRIDGE cannot race or corrupt shared device memory.
@@ -317,38 +325,44 @@ VL_CUDA_EXPORT int32_t vl_cuda_tiled_matmul_f32(
         !checked_add_size(alignA, alignB, &offC) || !checked_add_size(offC, alignC, &total_arena)) {
         return -1;
     }
+    if (host_ranges_overlap(h_C, bytesC, h_A, bytesA) || host_ranges_overlap(h_C, bytesC, h_B, bytesB)) {
+        return -1;
+    }
     if (has_nonfinite_f32(h_A, elemsA) || has_nonfinite_f32(h_B, elemsB)) return -2;
 
-    std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) {
+    {
+        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -3;
+        }
         (void)cudaGetLastError();
-        return -3;
-    }
-    (void)cudaGetLastError();
-    uint8_t* base = ensure_device_arena_locked(total_arena);
-    if (!base) return -3;
+        uint8_t* base = ensure_device_arena_locked(total_arena);
+        if (!base) return -3;
 
-    float* d_A = (float*)base;
-    float* d_B = (float*)(base + alignA);
-    float* d_C = (float*)(base + offC);
+        float* d_A = (float*)base;
+        float* d_B = (float*)(base + alignA);
+        float* d_C = (float*)(base + offC);
 
-    if (cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -4;
+        if (cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -4;
+        }
+        dim3 block(TILE_DIM, TILE_DIM);
+        dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
+                  clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
+        kernel_tiled_matmul_f32<<<grid, block>>>(M, K, N, d_A, d_B, d_C);
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -5;
+        }
+        if (cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -6;
+        }
     }
-    dim3 block(TILE_DIM, TILE_DIM);
-    dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
-              clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
-    kernel_tiled_matmul_f32<<<grid, block>>>(M, K, N, d_A, d_B, d_C);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -5;
-    }
-    if (cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -6;
-    }
+    if (has_nonfinite_f32(h_C, elemsC)) return -2;
     return 0;
 }
 
@@ -372,37 +386,43 @@ VL_CUDA_EXPORT int32_t vl_cuda_rms_norm_f32(
         !checked_add_size(off_out, off_w, &total_arena)) {
         return -1;
     }
+    if (host_ranges_overlap(h_out, bytes_x, h_x, bytes_x) || host_ranges_overlap(h_out, bytes_x, h_w, bytes_w)) {
+        return -1;
+    }
     if (!isfinite(eps) || eps < 0.0f || has_nonfinite_f32(h_x, elems_x) || has_nonfinite_f32(h_w, cols)) {
         return -2;
     }
 
-    std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) {
+    {
+        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -3;
+        }
         (void)cudaGetLastError();
-        return -3;
-    }
-    (void)cudaGetLastError();
-    uint8_t* base = ensure_device_arena_locked(total_arena);
-    if (!base) return -3;
+        uint8_t* base = ensure_device_arena_locked(total_arena);
+        if (!base) return -3;
 
-    float* d_x = (float*)base;
-    float* d_w = (float*)(base + off_w);
-    float* d_out = (float*)(base + off_out);
+        float* d_x = (float*)base;
+        float* d_w = (float*)(base + off_w);
+        float* d_out = (float*)(base + off_out);
 
-    if (cudaMemcpy(d_x, h_x, bytes_x, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_w, h_w, bytes_w, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -4;
+        if (cudaMemcpy(d_x, h_x, bytes_x, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_w, h_w, bytes_w, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -4;
+        }
+        kernel_rms_norm_f32<<<clamp_grid_dim(rows), 256>>>(rows, cols, d_x, d_w, eps, d_out);
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -5;
+        }
+        if (cudaMemcpy(h_out, d_out, bytes_x, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -6;
+        }
     }
-    kernel_rms_norm_f32<<<clamp_grid_dim(rows), 256>>>(rows, cols, d_x, d_w, eps, d_out);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -5;
-    }
-    if (cudaMemcpy(h_out, d_out, bytes_x, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -6;
-    }
+    if (has_nonfinite_f32(h_out, elems_x)) return -2;
     return 0;
 }
 
@@ -431,35 +451,41 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
         !checked_add_size(off_out, align_out, &total_arena)) {
         return -1;
     }
+    if (host_ranges_overlap(h_out, b_out, h_scores, b_sc) || host_ranges_overlap(h_out, b_out, h_values, b_val)) {
+        return -1;
+    }
     if (has_nan_or_posinf_f32(h_scores, elems_sc) || has_nonfinite_f32(h_values, elems_val)) return -2;
 
-    std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) {
+    {
+        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -3;
+        }
         (void)cudaGetLastError();
-        return -3;
-    }
-    (void)cudaGetLastError();
-    uint8_t* base = ensure_device_arena_locked(total_arena);
-    if (!base) return -3;
+        uint8_t* base = ensure_device_arena_locked(total_arena);
+        if (!base) return -3;
 
-    float* d_sc = (float*)base;
-    float* d_val = (float*)(base + off_val);
-    float* d_out = (float*)(base + off_out);
+        float* d_sc = (float*)base;
+        float* d_val = (float*)(base + off_val);
+        float* d_out = (float*)(base + off_out);
 
-    if (cudaMemcpy(d_sc, h_scores, b_sc, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_val, h_values, b_val, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -4;
+        if (cudaMemcpy(d_sc, h_scores, b_sc, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_val, h_values, b_val, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -4;
+        }
+        dim3 grid(clamp_grid_dim(Q), clamp_grid_dim((D + 255u) / 256u));
+        kernel_online_flash_reduce_f32<<<grid, 256>>>(Q, K_len, D, d_sc, d_val, d_out);
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -5;
+        }
+        if (cudaMemcpy(h_out, d_out, b_out, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -6;
+        }
     }
-    dim3 grid(clamp_grid_dim(Q), clamp_grid_dim((D + 255u) / 256u));
-    kernel_online_flash_reduce_f32<<<grid, 256>>>(Q, K_len, D, d_sc, d_val, d_out);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -5;
-    }
-    if (cudaMemcpy(h_out, d_out, b_out, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -6;
-    }
+    if (has_nonfinite_f32(h_out, elems_out)) return -2;
     return 0;
 }

@@ -443,11 +443,18 @@ def test_cuda_rtx_tiled_matmul_rmsnorm_and_flash_stream() -> None:
     assert np.isfinite(fl_causal).all()
     assert np.all(fl_causal[1] == 0.0)
 
-    # 4. Negative control: NaN matrix rejected deterministically
+    # 4. Negative controls: NaN input, FP32 output overflow (+Inf), and zero-row eps=0.0 parity
     a_nan = a.copy()
     a_nan[5, 7] = np.nan
     with pytest.raises(ValueError):
         CUDA_BRIDGE.tiled_matmul_f32(a_nan, b)
+    a_ov = np.full((2, 2), 1e25, dtype=np.float32)
+    with pytest.raises(ValueError):
+        CUDA_BRIDGE.tiled_matmul_f32(a_ov, a_ov)
+    for mag, e_val, expected in ((1e20, 1e-6, 1.0), (1e-23, 0.0, 1.0), (1e-40, 0.0, 1.0), (0.0, 0.0, 0.0)):
+        xm = np.full((2, 16), mag, dtype=np.float32)
+        w16 = np.ones(16, dtype=np.float32)
+        assert float(np.max(np.abs(CUDA_BRIDGE.rms_norm_f32(xm, w16, e_val) - expected))) <= 1e-5
 
     # 5. Multi-threaded concurrency parity under shared scratch-arena contention + arena growth/release
     CUDA_BRIDGE.release_arena()

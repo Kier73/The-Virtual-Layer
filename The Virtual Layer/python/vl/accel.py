@@ -67,6 +67,9 @@ class NativeCoreBridge:
         lib.vl_sha256.argtypes = [c_u8_p, ctypes.c_size_t, c_u8_p]
         lib.vl_sha256.restype = ctypes.c_int32
 
+        lib.vl_domain_sha256.argtypes = [c_u8_p, ctypes.c_size_t, c_u8_p, ctypes.c_size_t, c_u8_p]
+        lib.vl_domain_sha256.restype = ctypes.c_int32
+
         lib.vl_k3_eval.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8]
         lib.vl_k3_eval.restype = ctypes.c_uint8
 
@@ -215,6 +218,8 @@ class NativeCoreBridge:
             else:
                 if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and out.flags["C_CONTIGUOUS"] and out.shape == x_arr.shape):
                     raise ValueError("out must be C-contiguous float32 ndarray matching x shape.")
+                if np.shares_memory(out, x_arr) or np.shares_memory(out, w_arr):
+                    raise ValueError("out must not alias x or weight in rms_norm_f32.")
                 out_arr = out
             if self._lib is not None:
                 rc = self._lib.vl_rms_norm_f32(
@@ -232,9 +237,14 @@ class NativeCoreBridge:
             if not np.isfinite(x_arr).all() or not np.isfinite(w_arr).all():
                 raise ValueError("Non-finite float in rms_norm_f32.")
             x64 = x_arr.astype(np.float64)
-            scale = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + float(eps))
-            res = (x64 * scale * w_arr.astype(np.float64)).astype(np.float32)
-            out_arr[...] = res
+            denom = np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + float(eps))
+            safe_denom = np.where(denom > 0.0, denom, 1.0)
+            scale = np.where(denom > 0.0, 1.0 / safe_denom, 0.0)
+            prod = x64 * scale * w_arr.astype(np.float64)
+            f32_max = float(np.finfo(np.float32).max)
+            if not np.isfinite(prod).all() or float(np.max(np.abs(prod), initial=0.0)) > f32_max:
+                raise ValueError("Output overflow in rms_norm_f32.")
+            out_arr[...] = prod.astype(np.float32)
             return out_arr
 
         # Fast path 2: Python stdlib `array('f')` / `memoryview` buffer protocol
@@ -244,24 +254,46 @@ class NativeCoreBridge:
         if cols == 0 or len(x_buf) % cols != 0:
             raise ValueError("Invalid buffer dimensions for rms_norm_f32.")
         rows = len(x_buf) // cols
-        out_buf = array("f", [0.0]) * len(x_buf) if out is None else out
+        if out is None:
+            out_buf = array("f", [0.0]) * len(x_buf)
+        else:
+            if not (isinstance(out, array) and out.typecode == "f" and len(out) == len(x_buf)):
+                raise ValueError("out must be array('f') matching len(x) in rms_norm_f32.")
+            if out is x_buf or out is w_buf:
+                raise ValueError("out must not alias x or weight in rms_norm_f32.")
+            out_buf = out
         if self._lib is not None:
-            x_ptr = ctypes.addressof((ctypes.c_float * len(x_buf)).from_buffer(x_buf))
+            x_ptr = (
+                ctypes.addressof((ctypes.c_float * len(x_buf)).from_buffer(x_buf))
+                if len(x_buf) > 0
+                else 0
+            )
             w_ptr = ctypes.addressof((ctypes.c_float * len(w_buf)).from_buffer(w_buf))
-            o_ptr = ctypes.addressof((ctypes.c_float * len(out_buf)).from_buffer(out_buf))
+            o_ptr = (
+                ctypes.addressof((ctypes.c_float * len(out_buf)).from_buffer(out_buf))
+                if len(out_buf) > 0
+                else 0
+            )
             rc = self._lib.vl_rms_norm_f32(rows, cols, x_ptr, w_ptr, eps, o_ptr)
             if rc != 0:
                 raise ValueError(f"vl_rms_norm_f32 rejected buffer (rc={rc}).")
             return out_buf
 
+        if any(not math.isfinite(v) for v in w_buf):
+            raise ValueError("Non-finite float in rms_norm_f32.")
+        f32_max = 3.4028234663852886e38
         for r in range(rows):
             row = x_buf[r * cols:(r + 1) * cols]
-            if any(not math.isfinite(v) for v in row) or any(not math.isfinite(v) for v in w_buf):
+            if any(not math.isfinite(v) for v in row):
                 raise ValueError("Non-finite float in rms_norm_f32.")
             mean_sq = math.fsum(float(v) * float(v) for v in row) / cols
-            sc = 1.0 / math.sqrt(mean_sq + float(eps))
+            denom = math.sqrt(mean_sq + float(eps))
+            sc = (1.0 / denom) if denom > 0.0 else 0.0
             for c in range(cols):
-                out_buf[r * cols + c] = float(row[c]) * sc * float(w_buf[c])
+                y = float(row[c]) * sc * float(w_buf[c])
+                if not math.isfinite(y) or abs(y) > f32_max:
+                    raise ValueError("Output overflow in rms_norm_f32.")
+                out_buf[r * cols + c] = y
         return out_buf
 
     def centered_rms_norm_f32(self, x: Any, weight: Any, eps: float = 1e-6, unit_offset: bool = True) -> Any:
@@ -295,9 +327,15 @@ class NativeCoreBridge:
             raise ValueError("Non-finite float in centered_rms_norm_f32.")
         x64 = x_arr.astype(np.float64)
         centered = x64 - np.mean(x64, axis=-1, keepdims=True)
-        scale = 1.0 / np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + float(eps))
+        denom = np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + float(eps))
+        safe_denom = np.where(denom > 0.0, denom, 1.0)
+        scale = np.where(denom > 0.0, 1.0 / safe_denom, 0.0)
         off = 1.0 if unit_offset else 0.0
-        return (centered * scale * (off + w_arr.astype(np.float64))).astype(np.float32)
+        prod = centered * scale * (off + w_arr.astype(np.float64))
+        f32_max = float(np.finfo(np.float32).max)
+        if not np.isfinite(prod).all() or float(np.max(np.abs(prod), initial=0.0)) > f32_max:
+            raise ValueError("Output overflow in centered_rms_norm_f32.")
+        return prod.astype(np.float32)
 
     def gf2_operator_pow_u64(
         self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, n_words: int, steps: int
@@ -520,6 +558,7 @@ class NativeCoreBridge:
             return out_arr
 
         # Pure-Python fallback
+        f32_max = float(np.finfo(np.float32).max)
         for r in range(rows):
             for c in range(cols):
                 b = int(w_arr[r, c])
@@ -533,13 +572,18 @@ class NativeCoreBridge:
                 man = float(b & 0x07)
                 val_e4m3 = sign * man * (2.0 ** -9) if exp == 0 else sign * (1.0 + man * 0.125) * (2.0 ** (exp - 7))
                 scale = 2.0 ** (sb - 127)
-                out_arr[r, c] = np.float32(val_e4m3 * scale)
+                prod = val_e4m3 * scale
+                if not math.isfinite(prod) or abs(prod) > f32_max:
+                    raise ValueError("Dequantized F8_E4M3 * UE8M0 value overflows float32.")
+                out_arr[r, c] = np.float32(prod)
         return out_arr
 
     def sinkhorn_birkhoff_f32(
         self, mixes: Any, scale: Any, base: Any, hc: int, sinkhorn_iters: int = 8, eps: float = 1e-6
     ) -> tuple[Any, Any, Any]:
         """Zero-copy Manifold-Constrained Hyper-Connections (`mHC`) Birkhoff Sinkhorn-Knopp projection."""
+        if not math.isfinite(eps) or eps < 0.0:
+            raise ValueError("eps must be finite and >= 0.")
         import numpy as np
         m_arr = np.ascontiguousarray(mixes, dtype=np.float32)
         s_arr = np.ascontiguousarray(scale, dtype=np.float32)
@@ -557,31 +601,45 @@ class NativeCoreBridge:
             c_f32_p = ctypes.POINTER(ctypes.c_float)
             rc = self._lib.vl_sinkhorn_birkhoff_f32(
                 n_tokens, hc, sinkhorn_iters, eps,
-                ctypes.cast(m_arr.ctypes.data, c_f32_p),
+                ctypes.cast(m_arr.ctypes.data, c_f32_p) if n_tokens > 0 else ctypes.cast(0, c_f32_p),
                 ctypes.cast(s_arr.ctypes.data, c_f32_p),
                 ctypes.cast(b_arr.ctypes.data, c_f32_p),
-                ctypes.cast(pre_out.ctypes.data, c_f32_p),
-                ctypes.cast(post_out.ctypes.data, c_f32_p),
-                ctypes.cast(comb_out.ctypes.data, c_f32_p),
+                ctypes.cast(pre_out.ctypes.data, c_f32_p) if n_tokens > 0 else ctypes.cast(0, c_f32_p),
+                ctypes.cast(post_out.ctypes.data, c_f32_p) if n_tokens > 0 else ctypes.cast(0, c_f32_p),
+                ctypes.cast(comb_out.ctypes.data, c_f32_p) if n_tokens > 0 else ctypes.cast(0, c_f32_p),
             )
             if rc != 0:
                 raise ValueError(f"vl_sinkhorn_birkhoff_f32 failed (rc={rc}).")
             return pre_out, post_out, comb_out
 
-        # Fallback
+        # Fallback (branch-free overflow-safe sigmoid + strict finiteness parity with vl-core)
+        if not np.isfinite(s_arr).all() or not np.isfinite(b_arr).all() or not np.isfinite(m_arr).all():
+            raise ValueError("Non-finite float in sinkhorn_birkhoff_f32.")
+        f32_max = float(np.finfo(np.float32).max)
+        if float(eps) > f32_max - 1.0:
+            raise ValueError("eps overflows float32 in sinkhorn_birkhoff_f32.")
         s0, s1, s2 = float(s_arr[0]), float(s_arr[1]), float(s_arr[2])
+        b64 = b_arr.astype(np.float64)
         for i in range(n_tokens):
             row = m_arr[i].astype(np.float64)
-            z0 = row[:hc] * s0 + b_arr[:hc].astype(np.float64)
-            pre_out[i] = (1.0 / (1.0 + np.exp(-z0)) + eps).astype(np.float32)
-            z1 = row[hc:2 * hc] * s1 + b_arr[hc:2 * hc].astype(np.float64)
-            post_out[i] = (2.0 / (1.0 + np.exp(-z1))).astype(np.float32)
-            z2 = (row[2 * hc:] * s2 + b_arr[2 * hc:].astype(np.float64)).reshape(hc, hc)
+            z0 = row[:hc] * s0 + b64[:hc]
+            ez0 = np.exp(-np.abs(z0))
+            sig0 = np.where(z0 >= 0.0, 1.0 / (1.0 + ez0), ez0 / (1.0 + ez0))
+            pre_out[i] = (sig0 + float(eps)).astype(np.float32)
+
+            z1 = row[hc:2 * hc] * s1 + b64[hc:2 * hc]
+            ez1 = np.exp(-np.abs(z1))
+            sig1 = np.where(z1 >= 0.0, 1.0 / (1.0 + ez1), ez1 / (1.0 + ez1))
+            post_out[i] = (2.0 * sig1).astype(np.float32)
+
+            z2 = (row[2 * hc:] * s2 + b64[2 * hc:]).reshape(hc, hc)
             z2 = np.exp(z2 - np.max(z2, axis=-1, keepdims=True))
-            z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + eps)
+            z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + float(eps))
             for _ in range(sinkhorn_iters):
-                z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + eps)
-                z2 = z2 / (np.sum(z2, axis=-2, keepdims=True) + eps)
+                z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + float(eps))
+                z2 = z2 / (np.sum(z2, axis=-2, keepdims=True) + float(eps))
+            if not np.isfinite(z2).all() or float(np.max(np.abs(z2), initial=0.0)) > f32_max:
+                raise ValueError("Non-finite Birkhoff matrix in sinkhorn_birkhoff_f32.")
             comb_out[i] = z2.astype(np.float32)
         return pre_out, post_out, comb_out
 

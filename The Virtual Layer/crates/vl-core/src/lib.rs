@@ -8,6 +8,31 @@
 
 use std::slice;
 
+#[inline]
+fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
+    if a_bytes == 0 || b_bytes == 0 {
+        return false;
+    }
+    a_addr < b_addr.saturating_add(b_bytes) && b_addr < a_addr.saturating_add(a_bytes)
+}
+
+#[inline]
+fn valid_slice_span<T>(ptr: *const T, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return Some((0, 0));
+    }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return None;
+    }
+    let bytes = len.checked_mul(core::mem::size_of::<T>())?;
+    if bytes > (isize::MAX as usize) {
+        return None;
+    }
+    let addr = ptr as usize;
+    addr.checked_add(bytes)?;
+    Some((addr, bytes))
+}
+
 // ============================================================================
 // 1. FIPS 180-4 SHA-256 & Domain-Separated Canonical Digests
 // ============================================================================
@@ -188,7 +213,13 @@ pub fn domain_sha256_bytes(domain: &[u8], payload: &[u8]) -> Result<[u8; 32], i3
 /// must be non-null, valid for `len` readable bytes, and disjoint from `out32_ptr..out32_ptr+32`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_sha256(data_ptr: *const u8, len: usize, out32_ptr: *mut u8) -> i32 {
-    if out32_ptr.is_null() || (len > 0 && data_ptr.is_null()) {
+    let (Some((d_addr, d_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(data_ptr, len),
+        valid_slice_span(out32_ptr as *const u8, 32),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(d_addr, d_bytes, o_addr, o_bytes) {
         return -1;
     }
     let data = if len > 0 {
@@ -216,10 +247,26 @@ pub unsafe extern "C" fn vl_domain_sha256(
     payload_len: usize,
     out32_ptr: *mut u8,
 ) -> i32 {
-    if out32_ptr.is_null() || domain_ptr.is_null() || (payload_len > 0 && payload_ptr.is_null()) {
+    if domain_ptr.is_null() {
         return -1;
     }
-    let domain = slice::from_raw_parts(domain_ptr, domain_len);
+    let (Some((dom_addr, dom_bytes)), Some((pay_addr, pay_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(domain_ptr, domain_len),
+        valid_slice_span(payload_ptr, payload_len),
+        valid_slice_span(out32_ptr as *const u8, 32),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(dom_addr, dom_bytes, o_addr, o_bytes)
+        || ranges_overlap(pay_addr, pay_bytes, o_addr, o_bytes)
+    {
+        return -1;
+    }
+    let domain = if domain_len > 0 {
+        slice::from_raw_parts(domain_ptr, domain_len)
+    } else {
+        &[]
+    };
     let payload = if payload_len > 0 {
         slice::from_raw_parts(payload_ptr, payload_len)
     } else {
@@ -376,7 +423,7 @@ pub unsafe extern "C" fn vl_lcg_jump_dual_u64(
     steps: u64,
     out_ptr: *mut u64,
 ) -> i32 {
-    if out_ptr.is_null() {
+    if out_ptr.is_null() || !out_ptr.is_aligned() {
         return -1;
     }
     if modulus < 2 {
@@ -421,7 +468,7 @@ pub unsafe extern "C" fn vl_reversible_shear_jump_u32(
     steps: i64,
     out_ptr: *mut u32,
 ) -> i32 {
-    if out_ptr.is_null() {
+    if out_ptr.is_null() || !out_ptr.is_aligned() {
         return -1;
     }
     match reversible_shear_jump_u32(x, k, steps) {
@@ -842,6 +889,28 @@ pub unsafe extern "C" fn vl_gf2_operator_pow_u64(
         return -2;
     }
     let mat_len = 64 * n_words * n_words;
+    let (
+        Some((a_addr, a_bytes)),
+        Some((b_addr, b_bytes)),
+        Some((oc_addr, oc_bytes)),
+        Some((ob_addr, ob_bytes)),
+    ) = (
+        valid_slice_span(a_cols_ptr, mat_len),
+        valid_slice_span(b_ptr, n_words),
+        valid_slice_span(out_cols_ptr as *const u64, mat_len),
+        valid_slice_span(out_b_ptr as *const u64, n_words),
+    )
+    else {
+        return -1;
+    };
+    if ranges_overlap(oc_addr, oc_bytes, a_addr, a_bytes)
+        || ranges_overlap(oc_addr, oc_bytes, b_addr, b_bytes)
+        || ranges_overlap(ob_addr, ob_bytes, a_addr, a_bytes)
+        || ranges_overlap(ob_addr, ob_bytes, b_addr, b_bytes)
+        || ranges_overlap(oc_addr, oc_bytes, ob_addr, ob_bytes)
+    {
+        return -1;
+    }
     gf2_operator_pow_col_major(
         slice::from_raw_parts(a_cols_ptr, mat_len),
         slice::from_raw_parts(b_ptr, n_words),
@@ -1031,6 +1100,18 @@ pub unsafe extern "C" fn vl_gf2_byte_program_exec(
     if size_bytes == 0 || size_bytes > 128 {
         return -2;
     }
+    let (Some((op_addr, op_bytes)), Some((in_addr, in_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(ops_ptr, n_ops),
+        valid_slice_span(initial_ptr, size_bytes),
+        valid_slice_span(out_ptr as *const u8, size_bytes),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, op_addr, op_bytes)
+        || ranges_overlap(o_addr, o_bytes, in_addr, in_bytes)
+    {
+        return -1;
+    }
     let ops = if n_ops > 0 {
         slice::from_raw_parts(ops_ptr, n_ops)
     } else {
@@ -1060,6 +1141,15 @@ pub unsafe extern "C" fn vl_gf2_transpose_u64(
         return -2;
     }
     let len = 64 * n_words * n_words;
+    let (Some((s_addr, s_bytes)), Some((d_addr, d_bytes))) = (
+        valid_slice_span(src_ptr, len),
+        valid_slice_span(dst_ptr as *const u64, len),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(s_addr, s_bytes, d_addr, d_bytes) {
+        return -1;
+    }
     gf2_transpose_u64(
         slice::from_raw_parts(src_ptr, len),
         n_words,
@@ -1090,6 +1180,26 @@ pub unsafe extern "C" fn vl_gf2_affine_steps_u64(
         return -2;
     }
     let mat_len = 64 * n_words * n_words;
+    let (
+        Some((a_addr, a_bytes)),
+        Some((b_addr, b_bytes)),
+        Some((x_addr, x_bytes)),
+        Some((o_addr, o_bytes)),
+    ) = (
+        valid_slice_span(a_cols_ptr, mat_len),
+        valid_slice_span(b_ptr, n_words),
+        valid_slice_span(x0_ptr, n_words),
+        valid_slice_span(out_ptr as *const u64, n_words),
+    )
+    else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, a_addr, a_bytes)
+        || ranges_overlap(o_addr, o_bytes, b_addr, b_bytes)
+        || ranges_overlap(o_addr, o_bytes, x_addr, x_bytes)
+    {
+        return -1;
+    }
     gf2_affine_steps_col_major(
         slice::from_raw_parts(a_cols_ptr, mat_len),
         slice::from_raw_parts(b_ptr, n_words),
@@ -1123,6 +1233,26 @@ pub unsafe extern "C" fn vl_gf2_affine_pow_u64(
         return -2;
     }
     let mat_len = 64 * n_words * n_words;
+    let (
+        Some((a_addr, a_bytes)),
+        Some((b_addr, b_bytes)),
+        Some((x_addr, x_bytes)),
+        Some((o_addr, o_bytes)),
+    ) = (
+        valid_slice_span(a_cols_ptr, mat_len),
+        valid_slice_span(b_ptr, n_words),
+        valid_slice_span(x0_ptr, n_words),
+        valid_slice_span(out_ptr as *const u64, n_words),
+    )
+    else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, a_addr, a_bytes)
+        || ranges_overlap(o_addr, o_bytes, b_addr, b_bytes)
+        || ranges_overlap(o_addr, o_bytes, x_addr, x_bytes)
+    {
+        return -1;
+    }
     gf2_affine_pow_col_major(
         slice::from_raw_parts(a_cols_ptr, mat_len),
         slice::from_raw_parts(b_ptr, n_words),
@@ -1159,27 +1289,33 @@ fn rms_norm_f32_scalar(
         let row_in = &x[r * cols..(r + 1) * cols];
         let row_out = &mut out[r * cols..(r + 1) * cols];
         let mut sum_sq = 0.0_f64;
-        for chunk in row_in.chunks(64) {
-            let mut block_sq = 0.0_f32;
-            for &v in chunk {
-                block_sq += v * v;
-            }
-            sum_sq += block_sq as f64;
+        for &v in row_in {
+            let vd = v as f64;
+            sum_sq += vd * vd;
         }
         if !sum_sq.is_finite() {
             return -2;
         }
         let denom = (sum_sq * inv_cols + eps64).sqrt();
-        let scale = if denom > 0.0 {
-            (1.0_f64 / denom) as f32
+        let inv_denom = if denom > 0.0 {
+            1.0_f64 / denom
         } else {
-            0.0_f32
+            0.0_f64
         };
         let mut out_check = 0.0_f32;
-        for c in 0..cols {
-            let y = (row_in[c] * scale) * w[c];
-            row_out[c] = y;
-            out_check += y * 0.0_f32;
+        if (1e-30_f64..=1e30_f64).contains(&denom) {
+            let scale = inv_denom as f32;
+            for ((&xi, &wi), dst) in row_in.iter().zip(w.iter()).zip(row_out.iter_mut()) {
+                let y = (xi * scale) * wi;
+                *dst = y;
+                out_check += y * 0.0_f32;
+            }
+        } else {
+            for ((&xi, &wi), dst) in row_in.iter().zip(w.iter()).zip(row_out.iter_mut()) {
+                let y = (((xi as f64) * inv_denom) * (wi as f64)) as f32;
+                *dst = y;
+                out_check += y * 0.0_f32;
+            }
         }
         if !out_check.is_finite() {
             return -2;
@@ -1225,35 +1361,36 @@ unsafe fn rms_norm_f32_avx2(
         let row_ptr = x.as_ptr().add(r * cols);
         let out_ptr = out.as_mut_ptr().add(r * cols);
 
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        let mut acc0 = _mm256_setzero_pd();
+        let mut acc1 = _mm256_setzero_pd();
+        let mut acc2 = _mm256_setzero_pd();
+        let mut acc3 = _mm256_setzero_pd();
         let mut c = 0usize;
-        while c + 32 <= cols {
+        while c + 16 <= cols {
             let v0 = _mm256_loadu_ps(row_ptr.add(c));
             let v1 = _mm256_loadu_ps(row_ptr.add(c + 8));
-            let v2 = _mm256_loadu_ps(row_ptr.add(c + 16));
-            let v3 = _mm256_loadu_ps(row_ptr.add(c + 24));
-            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-            acc1 = _mm256_fmadd_ps(v1, v1, acc1);
-            acc2 = _mm256_fmadd_ps(v2, v2, acc2);
-            acc3 = _mm256_fmadd_ps(v3, v3, acc3);
-            c += 32;
+            let v0_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v0));
+            let v0_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v0, 1));
+            let v1_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v1));
+            let v1_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v1, 1));
+            acc0 = _mm256_fmadd_pd(v0_lo, v0_lo, acc0);
+            acc1 = _mm256_fmadd_pd(v0_hi, v0_hi, acc1);
+            acc2 = _mm256_fmadd_pd(v1_lo, v1_lo, acc2);
+            acc3 = _mm256_fmadd_pd(v1_hi, v1_hi, acc3);
+            c += 16;
         }
-        let sum01 = _mm256_add_ps(acc0, acc1);
-        let sum23 = _mm256_add_ps(acc2, acc3);
-        let mut sum_vec = _mm256_add_ps(sum01, sum23);
-        while c + 8 <= cols {
-            let v0 = _mm256_loadu_ps(row_ptr.add(c));
-            sum_vec = _mm256_fmadd_ps(v0, v0, sum_vec);
-            c += 8;
+        let sum01 = _mm256_add_pd(acc0, acc1);
+        let sum23 = _mm256_add_pd(acc2, acc3);
+        let mut sum_vec = _mm256_add_pd(sum01, sum23);
+        while c + 4 <= cols {
+            let v = _mm_loadu_ps(row_ptr.add(c));
+            let vd = _mm256_cvtps_pd(v);
+            sum_vec = _mm256_fmadd_pd(vd, vd, sum_vec);
+            c += 4;
         }
-        let mut lanes = [0.0f32; 8];
-        _mm256_storeu_ps(lanes.as_mut_ptr(), sum_vec);
-        let mut sum_sq = ((lanes[0] as f64 + lanes[1] as f64)
-            + (lanes[2] as f64 + lanes[3] as f64))
-            + ((lanes[4] as f64 + lanes[5] as f64) + (lanes[6] as f64 + lanes[7] as f64));
+        let mut lanes = [0.0f64; 4];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), sum_vec);
+        let mut sum_sq = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
         while c < cols {
             let v = *row_ptr.add(c) as f64;
             sum_sq += v * v;
@@ -1264,16 +1401,31 @@ unsafe fn rms_norm_f32_avx2(
         }
 
         let denom = (sum_sq * inv_cols + eps64).sqrt();
-        let scale = if denom > 0.0 {
-            (1.0_f64 / denom) as f32
+        let inv_denom = if denom > 0.0 {
+            1.0_f64 / denom
         } else {
-            0.0_f32
+            0.0_f64
         };
+        let w_ptr = w.as_ptr();
+
+        if !(1e-30_f64..=1e30_f64).contains(&denom) {
+            let mut out_chk = 0.0_f32;
+            for k in 0..cols {
+                let y = (((*row_ptr.add(k) as f64) * inv_denom) * (*w_ptr.add(k) as f64)) as f32;
+                *out_ptr.add(k) = y;
+                out_chk += y * 0.0_f32;
+            }
+            if !out_chk.is_finite() {
+                return -2;
+            }
+            continue;
+        }
+
+        let scale = inv_denom as f32;
         let vscale = _mm256_set1_ps(scale);
         let mut out_nan_acc = _mm256_setzero_ps();
 
         let mut k = 0usize;
-        let w_ptr = w.as_ptr();
         while k + 16 <= cols {
             let x0 = _mm256_loadu_ps(row_ptr.add(k));
             let x1 = _mm256_loadu_ps(row_ptr.add(k + 8));
@@ -1303,7 +1455,7 @@ unsafe fn rms_norm_f32_avx2(
     0
 }
 
-/// Contiguous row-wise FP32 RMSNorm with AVX2+FMA dispatch and zero-branch inner loops.
+/// Contiguous row-wise FP32 RMSNorm with FP64-widened AVX2+FMA dispatch and zero-branch inner loops.
 ///
 /// # Safety
 ///
@@ -1321,17 +1473,32 @@ pub unsafe extern "C" fn vl_rms_norm_f32(
     if cols == 0 || (rows > 0 && (x_ptr.is_null() || out_ptr.is_null())) || w_ptr.is_null() {
         return -1;
     }
+    let Some(elems) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    let (Some((x_addr, x_bytes)), Some((w_addr, w_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(x_ptr, elems),
+        valid_slice_span(w_ptr, cols),
+        valid_slice_span(out_ptr as *const f32, elems),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, x_addr, x_bytes)
+        || ranges_overlap(o_addr, o_bytes, w_addr, w_bytes)
+    {
+        return -1;
+    }
     if !eps.is_finite() || eps < 0.0 {
         return -2;
     }
-    let x = if rows > 0 {
-        slice::from_raw_parts(x_ptr, rows * cols)
+    let x = if elems > 0 {
+        slice::from_raw_parts(x_ptr, elems)
     } else {
         &[]
     };
     let w = slice::from_raw_parts(w_ptr, cols);
-    let out = if rows > 0 {
-        slice::from_raw_parts_mut(out_ptr, rows * cols)
+    let out = if elems > 0 {
+        slice::from_raw_parts_mut(out_ptr, elems)
     } else {
         &mut []
     };
@@ -1365,11 +1532,26 @@ pub unsafe extern "C" fn vl_centered_rms_norm_f32(
     if cols == 0 || (rows > 0 && (x_ptr.is_null() || out_ptr.is_null())) || w_ptr.is_null() {
         return -1;
     }
+    let Some(elems) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    let (Some((x_addr, x_bytes)), Some((w_addr, w_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(x_ptr, elems),
+        valid_slice_span(w_ptr, cols),
+        valid_slice_span(out_ptr as *const f32, elems),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, x_addr, x_bytes)
+        || ranges_overlap(o_addr, o_bytes, w_addr, w_bytes)
+    {
+        return -1;
+    }
     if !eps.is_finite() || eps < 0.0 {
         return -2;
     }
-    let x = if rows > 0 {
-        slice::from_raw_parts(x_ptr, rows * cols)
+    let x = if elems > 0 {
+        slice::from_raw_parts(x_ptr, elems)
     } else {
         &[]
     };
@@ -1377,8 +1559,8 @@ pub unsafe extern "C" fn vl_centered_rms_norm_f32(
     if w.iter().any(|v| !v.is_finite()) {
         return -2;
     }
-    let out = if rows > 0 {
-        slice::from_raw_parts_mut(out_ptr, rows * cols)
+    let out = if elems > 0 {
+        slice::from_raw_parts_mut(out_ptr, elems)
     } else {
         &mut []
     };
@@ -1402,13 +1584,18 @@ pub unsafe extern "C" fn vl_centered_rms_norm_f32(
             let d = (v as f64) - mean;
             sum_sq += d * d;
         }
-        let scale = 1.0_f64 / (sum_sq * inv_cols + eps64).sqrt();
-        for c in 0..cols {
-            let y = (((row_in[c] as f64) - mean) * scale * (offset + (w[c] as f64))) as f32;
+        let denom = (sum_sq * inv_cols + eps64).sqrt();
+        let scale = if denom > 0.0 {
+            1.0_f64 / denom
+        } else {
+            0.0_f64
+        };
+        for ((&xi, &wi), dst) in row_in.iter().zip(w.iter()).zip(row_out.iter_mut()) {
+            let y = (((xi as f64) - mean) * scale * (offset + (wi as f64))) as f32;
             if !y.is_finite() {
                 return -2;
             }
-            row_out[c] = y;
+            *dst = y;
         }
     }
     0
@@ -1441,6 +1628,21 @@ pub unsafe extern "C" fn vl_bilinear_periodic_matvec_f64(
     if period > 0 && orbit_ptr.is_null() {
         return -2;
     }
+    let (Some((orb_addr, orb_bytes)), Some((x_addr, x_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(orbit_ptr, period),
+        valid_slice_span(x_ptr, cols),
+        valid_slice_span(out_ptr as *const f64, rows),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, orb_addr, orb_bytes)
+        || ranges_overlap(o_addr, o_bytes, x_addr, x_bytes)
+    {
+        return -1;
+    }
+    if !alpha.is_finite() || !beta.is_finite() || !gamma.is_finite() || !delta.is_finite() {
+        return -2;
+    }
     let x = if cols > 0 {
         slice::from_raw_parts(x_ptr, cols)
     } else {
@@ -1456,6 +1658,9 @@ pub unsafe extern "C" fn vl_bilinear_periodic_matvec_f64(
     } else {
         &[]
     };
+    if orbit.iter().any(|v| !v.is_finite()) {
+        return -2;
+    }
 
     let mut s0: f64 = 0.0;
     let mut s1: f64 = 0.0;
@@ -1543,9 +1748,32 @@ pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
     if scale_cols != req_scale_cols {
         return -1;
     }
-    let w = slice::from_raw_parts(w_ptr, rows * cols);
-    let s = slice::from_raw_parts(s_ptr, scale_rows * scale_cols);
-    let out = slice::from_raw_parts_mut(out_ptr, rows * cols);
+    let (Some(elems), Some(scale_elems)) =
+        (rows.checked_mul(cols), scale_rows.checked_mul(scale_cols))
+    else {
+        return -1;
+    };
+    if scale_elems
+        .checked_mul(core::mem::size_of::<f64>())
+        .is_none_or(|b| b > isize::MAX as usize)
+    {
+        return -1;
+    }
+    let (Some((w_addr, w_bytes)), Some((s_addr, s_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(w_ptr, elems),
+        valid_slice_span(s_ptr, scale_elems),
+        valid_slice_span(out_ptr as *const f32, elems),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, w_addr, w_bytes)
+        || ranges_overlap(o_addr, o_bytes, s_addr, s_bytes)
+    {
+        return -1;
+    }
+    let w = slice::from_raw_parts(w_ptr, elems);
+    let s = slice::from_raw_parts(s_ptr, scale_elems);
+    let out = slice::from_raw_parts_mut(out_ptr, elems);
 
     let mut lut_e4m3 = [0.0_f64; 256];
     for (idx, slot) in lut_e4m3.iter_mut().enumerate() {
@@ -1554,7 +1782,7 @@ pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
         }
     }
 
-    let mut scales_f64 = vec![0.0_f64; scale_rows * scale_cols];
+    let mut scales_f64 = vec![0.0_f64; scale_elems];
     for (idx, &sb) in s.iter().enumerate() {
         match decode_ue8m0_byte(sb) {
             Some(sv) => scales_f64[idx] = sv,
@@ -1614,12 +1842,67 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
     {
         return -1;
     }
+    let Some(hc_sq) = hc.checked_mul(hc) else {
+        return -1;
+    };
+    let Some(mix_hc) = hc.checked_add(2).and_then(|v| v.checked_mul(hc)) else {
+        return -1;
+    };
+    if hc_sq
+        .checked_mul(core::mem::size_of::<f64>())
+        .is_none_or(|b| b > isize::MAX as usize)
+    {
+        return -1;
+    }
+    let (Some(mix_elems), Some(vec_elems), Some(comb_elems)) = (
+        n_tokens.checked_mul(mix_hc),
+        n_tokens.checked_mul(hc),
+        n_tokens.checked_mul(hc_sq),
+    ) else {
+        return -1;
+    };
+    let (
+        Some((m_addr, m_bytes)),
+        Some((s_addr, s_bytes)),
+        Some((b_addr, b_bytes)),
+        Some((pre_addr, pre_bytes)),
+        Some((post_addr, post_bytes)),
+        Some((cb_addr, cb_bytes)),
+    ) = (
+        valid_slice_span(mixes_ptr, mix_elems),
+        valid_slice_span(scale_ptr, 3),
+        valid_slice_span(base_ptr, mix_hc),
+        valid_slice_span(pre_out_ptr as *const f32, vec_elems),
+        valid_slice_span(post_out_ptr as *const f32, vec_elems),
+        valid_slice_span(comb_out_ptr as *const f32, comb_elems),
+    )
+    else {
+        return -1;
+    };
+    let inputs = [(m_addr, m_bytes), (s_addr, s_bytes), (b_addr, b_bytes)];
+    let outputs = [
+        (pre_addr, pre_bytes),
+        (post_addr, post_bytes),
+        (cb_addr, cb_bytes),
+    ];
+    for &(oa, ob) in &outputs {
+        for &(ia, ib) in &inputs {
+            if ranges_overlap(oa, ob, ia, ib) {
+                return -1;
+            }
+        }
+    }
+    if ranges_overlap(pre_addr, pre_bytes, post_addr, post_bytes)
+        || ranges_overlap(pre_addr, pre_bytes, cb_addr, cb_bytes)
+        || ranges_overlap(post_addr, post_bytes, cb_addr, cb_bytes)
+    {
+        return -1;
+    }
     if !eps.is_finite() || eps < 0.0 {
         return -2;
     }
-    let mix_hc = (2 + hc) * hc;
-    let mixes = if n_tokens > 0 {
-        slice::from_raw_parts(mixes_ptr, n_tokens * mix_hc)
+    let mixes = if mix_elems > 0 {
+        slice::from_raw_parts(mixes_ptr, mix_elems)
     } else {
         &[]
     };
@@ -1628,18 +1911,18 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
     if scale.iter().any(|v| !v.is_finite()) || base.iter().any(|v| !v.is_finite()) {
         return -2;
     }
-    let pre_out = if n_tokens > 0 {
-        slice::from_raw_parts_mut(pre_out_ptr, n_tokens * hc)
+    let pre_out = if vec_elems > 0 {
+        slice::from_raw_parts_mut(pre_out_ptr, vec_elems)
     } else {
         &mut []
     };
-    let post_out = if n_tokens > 0 {
-        slice::from_raw_parts_mut(post_out_ptr, n_tokens * hc)
+    let post_out = if vec_elems > 0 {
+        slice::from_raw_parts_mut(post_out_ptr, vec_elems)
     } else {
         &mut []
     };
-    let comb_out = if n_tokens > 0 {
-        slice::from_raw_parts_mut(comb_out_ptr, n_tokens * hc * hc)
+    let comb_out = if comb_elems > 0 {
+        slice::from_raw_parts_mut(comb_out_ptr, comb_elems)
     } else {
         &mut []
     };
@@ -1648,7 +1931,7 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
     let s1 = scale[1] as f64;
     let s2 = scale[2] as f64;
     let eps64 = eps as f64;
-    let mut comb = vec![0.0_f64; hc * hc];
+    let mut comb = vec![0.0_f64; hc_sq];
     let mut col_sum = vec![0.0_f64; hc];
 
     for i in 0..n_tokens {
@@ -1664,7 +1947,11 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
             } else {
                 ez0 / (1.0_f64 + ez0)
             };
-            pre_out[i * hc + j] = (sig0 + eps64) as f32;
+            let pre_v = (sig0 + eps64) as f32;
+            if !pre_v.is_finite() {
+                return -2;
+            }
+            pre_out[i * hc + j] = pre_v;
 
             let z1 = (m_row[hc + j] as f64) * s1 + (base[hc + j] as f64);
             let ez1 = (-z1.abs()).exp();
@@ -1673,7 +1960,11 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
             } else {
                 ez1 / (1.0_f64 + ez1)
             };
-            post_out[i * hc + j] = (2.0_f64 * sig1) as f32;
+            let post_v = (2.0_f64 * sig1) as f32;
+            if !post_v.is_finite() {
+                return -2;
+            }
+            post_out[i * hc + j] = post_v;
         }
 
         for j in 0..hc {
@@ -1722,12 +2013,12 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
             }
         }
 
-        for idx in 0..(hc * hc) {
-            let val = comb[idx] as f32;
+        for (idx, &cv) in comb.iter().enumerate() {
+            let val = cv as f32;
             if !val.is_finite() {
                 return -2;
             }
-            comb_out[i * hc * hc + idx] = val;
+            comb_out[i * hc_sq + idx] = val;
         }
     }
     0
@@ -1768,13 +2059,62 @@ pub unsafe extern "C" fn vl_online_flash_merge_f64(
     if n_queries == 0 {
         return 0;
     }
+    let Some(o_elems) = n_queries.checked_mul(d_val) else {
+        return -1;
+    };
+    let (
+        Some((ma_addr, ma_bytes)),
+        Some((la_addr, la_bytes)),
+        Some((oa_addr, oa_bytes)),
+        Some((mb_addr, mb_bytes)),
+        Some((lb_addr, lb_bytes)),
+        Some((ob_addr, ob_bytes)),
+    ) = (
+        valid_slice_span(m_a_ptr as *const f64, n_queries),
+        valid_slice_span(l_a_ptr as *const f64, n_queries),
+        valid_slice_span(o_a_ptr as *const f64, o_elems),
+        valid_slice_span(m_b_ptr, n_queries),
+        valid_slice_span(l_b_ptr, n_queries),
+        valid_slice_span(o_b_ptr, o_elems),
+    )
+    else {
+        return -1;
+    };
+    let mut_spans = [
+        (ma_addr, ma_bytes),
+        (la_addr, la_bytes),
+        (oa_addr, oa_bytes),
+    ];
+    let const_spans = [
+        (mb_addr, mb_bytes),
+        (lb_addr, lb_bytes),
+        (ob_addr, ob_bytes),
+    ];
+    for &(xa, xb) in &mut_spans {
+        for &(ya, yb) in &const_spans {
+            if ranges_overlap(xa, xb, ya, yb) {
+                return -1;
+            }
+        }
+    }
+    if ranges_overlap(ma_addr, ma_bytes, la_addr, la_bytes)
+        || ranges_overlap(ma_addr, ma_bytes, oa_addr, oa_bytes)
+        || ranges_overlap(la_addr, la_bytes, oa_addr, oa_bytes)
+    {
+        return -1;
+    }
+
     let m_a = slice::from_raw_parts_mut(m_a_ptr, n_queries);
     let l_a = slice::from_raw_parts_mut(l_a_ptr, n_queries);
-    let o_a = slice::from_raw_parts_mut(o_a_ptr, n_queries * d_val);
+    let o_a = slice::from_raw_parts_mut(o_a_ptr, o_elems);
     let m_b = slice::from_raw_parts(m_b_ptr, n_queries);
     let l_b = slice::from_raw_parts(l_b_ptr, n_queries);
-    let o_b = slice::from_raw_parts(o_b_ptr, n_queries * d_val);
+    let o_b = slice::from_raw_parts(o_b_ptr, o_elems);
 
+    // Pre-validate all inputs before mutating state so error returns are atomic.
+    if o_a.iter().any(|v| !v.is_finite()) || o_b.iter().any(|v| !v.is_finite()) {
+        return -2;
+    }
     for q in 0..n_queries {
         let ma = m_a[q];
         let mb = m_b[q];
@@ -1791,9 +2131,31 @@ pub unsafe extern "C" fn vl_online_flash_merge_f64(
         {
             return -2;
         }
-        if (ma == f64::NEG_INFINITY && la != 0.0) || (mb == f64::NEG_INFINITY && lb != 0.0) {
+        if (ma == f64::NEG_INFINITY) != (la == 0.0) || (mb == f64::NEG_INFINITY) != (lb == 0.0) {
             return -2;
         }
+        if la > 0.0 && lb > 0.0 {
+            let m_new = if ma >= mb { ma } else { mb };
+            let wa = (ma - m_new).exp();
+            let wb = (mb - m_new).exp();
+            if !(wa * la + wb * lb).is_finite() {
+                return -2;
+            }
+            let row_oa = &o_a[q * d_val..(q + 1) * d_val];
+            let row_ob = &o_b[q * d_val..(q + 1) * d_val];
+            for (&va, &vb) in row_oa.iter().zip(row_ob.iter()) {
+                if !(wa * va + wb * vb).is_finite() {
+                    return -2;
+                }
+            }
+        }
+    }
+
+    for q in 0..n_queries {
+        let ma = m_a[q];
+        let mb = m_b[q];
+        let la = l_a[q];
+        let lb = l_b[q];
         if lb == 0.0 && mb == f64::NEG_INFINITY {
             continue;
         }
@@ -1810,8 +2172,8 @@ pub unsafe extern "C" fn vl_online_flash_merge_f64(
         l_a[q] = wa * la + wb * lb;
         let row_oa = &mut o_a[q * d_val..(q + 1) * d_val];
         let row_ob = &o_b[q * d_val..(q + 1) * d_val];
-        for d in 0..d_val {
-            row_oa[d] = wa * row_oa[d] + wb * row_ob[d];
+        for (oa_slot, &ob_val) in row_oa.iter_mut().zip(row_ob.iter()) {
+            *oa_slot = wa * (*oa_slot) + wb * ob_val;
         }
     }
     0
@@ -1932,10 +2294,130 @@ mod tests {
         let expected0 = (1.0 / (mean_sq + 1e-6_f64).sqrt()) as f32;
         assert!((out[0] - expected0).abs() < 1e-7);
 
+        // Extreme finite f32 magnitudes (1e20 overflow & 1e-23 underflow in naive f32 squaring, plus subnormals)
+        let x_big = [1e20_f32; 16];
+        let w16 = [1.0_f32; 16];
+        let mut out16 = [0.0_f32; 16];
+        assert_eq!(
+            unsafe {
+                vl_rms_norm_f32(
+                    1,
+                    16,
+                    x_big.as_ptr(),
+                    w16.as_ptr(),
+                    1e-6,
+                    out16.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert!((out16[0] - 1.0_f32).abs() <= 1e-6);
+
+        let x_tiny = [1e-23_f32; 16];
+        assert_eq!(
+            unsafe {
+                vl_rms_norm_f32(
+                    1,
+                    16,
+                    x_tiny.as_ptr(),
+                    w16.as_ptr(),
+                    0.0,
+                    out16.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert!((out16[0] - 1.0_f32).abs() <= 1e-6);
+
+        let x_sub = [1e-40_f32; 16];
+        assert_eq!(
+            unsafe {
+                vl_rms_norm_f32(1, 16, x_sub.as_ptr(), w16.as_ptr(), 0.0, out16.as_mut_ptr())
+            },
+            0
+        );
+        assert!((out16[0] - 1.0_f32).abs() <= 1e-5);
+
+        let x_zero = [0.0_f32; 16];
+        assert_eq!(
+            unsafe {
+                vl_rms_norm_f32(
+                    1,
+                    16,
+                    x_zero.as_ptr(),
+                    w16.as_ptr(),
+                    0.0,
+                    out16.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert_eq!(out16[0], 0.0_f32);
+
         // NaN input rejected
         let bad_x = [f32::NAN; 8];
         let rc_bad =
             unsafe { vl_rms_norm_f32(1, 8, bad_x.as_ptr(), w.as_ptr(), 1e-6, out.as_mut_ptr()) };
         assert_eq!(rc_bad, -2);
+    }
+
+    #[test]
+    fn test_ffi_overflow_aliasing_and_flash_nan_rejection() {
+        let mut buf = [1.0_f32; 8];
+        let w = [1.0_f32; 8];
+        let mut out = [0.0_f32; 8];
+
+        // Overflowing rows * cols (2^32 * 2^32 == 0 mod 2^64 on 64-bit) rejected cleanly with -1
+        let big = (1usize << 31).saturating_mul(2);
+        if big > 0 {
+            let rc_ov = unsafe {
+                vl_rms_norm_f32(big, big, buf.as_ptr(), w.as_ptr(), 1e-6, out.as_mut_ptr())
+            };
+            assert_eq!(rc_ov, -1);
+        }
+
+        // Aliasing out_ptr == x_ptr rejected with -1
+        let rc_alias =
+            unsafe { vl_rms_norm_f32(1, 8, buf.as_ptr(), w.as_ptr(), 1e-6, buf.as_mut_ptr()) };
+        assert_eq!(rc_alias, -1);
+
+        // Flash merge rejects NaN in o_b and malformed (m != -inf, l == 0) atomically without mutating o_a
+        let mut ma = [0.0_f64];
+        let mut la = [1.0_f64];
+        let mut oa = [3.0_f64, 4.0_f64];
+        let mb = [0.0_f64];
+        let lb = [1.0_f64];
+        let ob_nan = [f64::NAN, 2.0_f64];
+        let rc_nan = unsafe {
+            vl_online_flash_merge_f64(
+                1,
+                2,
+                ma.as_mut_ptr(),
+                la.as_mut_ptr(),
+                oa.as_mut_ptr(),
+                mb.as_ptr(),
+                lb.as_ptr(),
+                ob_nan.as_ptr(),
+            )
+        };
+        assert_eq!(rc_nan, -2);
+        assert_eq!(oa, [3.0_f64, 4.0_f64]);
+
+        let mb_bad_id = [5.0_f64];
+        let lb_zero = [0.0_f64];
+        let ob_ok = [0.0_f64, 0.0_f64];
+        let rc_bad_id = unsafe {
+            vl_online_flash_merge_f64(
+                1,
+                2,
+                ma.as_mut_ptr(),
+                la.as_mut_ptr(),
+                oa.as_mut_ptr(),
+                mb_bad_id.as_ptr(),
+                lb_zero.as_ptr(),
+                ob_ok.as_ptr(),
+            )
+        };
+        assert_eq!(rc_bad_id, -2);
     }
 }
