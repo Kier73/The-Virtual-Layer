@@ -15,9 +15,26 @@ dev-docs/
 # Standard build, cache, environment, and temporary artifacts
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
+.mypy_cache/
 .benchmarks/
 .venv/
 target/
+build/
+dist/
+*.dll
+*.so
+*.dylib
+*.wasm
+*.exe
+*.pdb
+*.lib
+*.exp
+*.o
+*.a
+*.elf
+*.bin
+*.iso
 .DS_Store
 *.tmp

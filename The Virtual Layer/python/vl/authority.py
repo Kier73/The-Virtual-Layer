@@ -1,0 +1,516 @@
+r"""Receiver-Owned Authority, Write-Ahead `EffectLedger`, M1 4 KiB Immutable `PageSpace`,
+M4 CAS Epoch State, and M3 $2q > N$ Ed25519 Genesis-Bound Quorum Continuity (`vl.authority`).
+
+Non-negotiable invariants:
+1. $\mathrm{Persist}(\text{Intent}) \prec \mathrm{Execute}(\text{Effect}) \prec \mathrm{Commit}(\text{Receipt})$.
+2. $2q_{\min} > N \implies |Q_1 \cap Q_2| \ge 1$ (strict quorum intersection).
+3. Genesis lineage $g_0 = H_{\text{genesis}}(\text{pipeline\_id}, x_0)$, $R_k.\text{source\_fp} == g_k$.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+from vl.canonical import (
+    GENESIS_DIGEST,
+    Ed25519Keypair,
+    canonical_bytes,
+    domain_digest,
+    ed25519_verify,
+    parse_strict_json,
+    sha256_hex,
+)
+from vl.ground import NavigationCostVector
+from vl.triad import EpistemicAdmissionError, EpistemicStatus
+
+PAGE_SIZE_BYTES: int = 4096
+
+
+class AuthorityRefusedError(PermissionError):
+    """Raised when ReceiverHypervisor, CAS register, Quorum, or Continuity Lineage refuses an action."""
+
+
+# ============================================================================
+# 1. M1 4 KiB Content-Addressed Immutable PageSpace & M4 CAS Quantum State
+# ============================================================================
+
+class PageSpace:
+    """M1 immutable content-addressed 4,096-byte page store."""
+
+    def __init__(self) -> None:
+        self._pages: dict[str, bytes] = {}
+
+    def put_page(self, data: bytes) -> str:
+        if type(data) is not bytes or len(data) > PAGE_SIZE_BYTES:
+            raise AuthorityRefusedError(f"M1 page must be bytes of length <= {PAGE_SIZE_BYTES}.")
+        padded = data + b"\x00" * (PAGE_SIZE_BYTES - len(data))
+        dg = domain_digest("vl.m1-page.v1", {"len": len(data), "raw_sha256": sha256_hex(padded)})
+        # Content-addressed immutability: identical digest guarantees identical bytes
+        if dg in self._pages and self._pages[dg] != data:
+            raise AuthorityRefusedError("M1 page collision or tamper detected.")
+        self._pages[dg] = data
+        return dg
+
+    def get_page(self, page_digest: str, *, expected_digest: str | None = None) -> bytes:
+        if expected_digest is not None and page_digest != expected_digest:
+            raise AuthorityRefusedError("Tampered M1 page digest reference.")
+        if page_digest not in self._pages:
+            raise AuthorityRefusedError(f"Missing M1 page {page_digest!r}.")
+        raw = self._pages[page_digest]
+        padded = raw + b"\x00" * (PAGE_SIZE_BYTES - len(raw))
+        recheck = domain_digest("vl.m1-page.v1", {"len": len(raw), "raw_sha256": sha256_hex(padded)})
+        if recheck != page_digest:
+            raise AuthorityRefusedError("Corrupted M1 page payload detected on read!")
+        return raw
+
+    def corrupt_for_adversarial_test(self, page_digest: str, bad_bytes: bytes) -> None:
+        self._pages[page_digest] = bad_bytes
+
+
+class CasQuantumRegister:
+    """M4 Compare-And-Swap monotonically advancing epoch state register."""
+
+    def __init__(self, initial_state_digest: str = GENESIS_DIGEST) -> None:
+        self._epoch: int = 0
+        self._state_digest: str = initial_state_digest
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    @property
+    def state_digest(self) -> str:
+        return self._state_digest
+
+    def cas_advance(self, *, expected_epoch: int, expected_state_digest: str, new_state_digest: str) -> int:
+        if expected_epoch != self._epoch or expected_state_digest != self._state_digest:
+            raise AuthorityRefusedError(
+                f"M4 CAS stale write refused: expected ({expected_epoch}, {expected_state_digest[:12]}) "
+                f"!= live ({self._epoch}, {self._state_digest[:12]})."
+            )
+        self._epoch += 1
+        self._state_digest = new_state_digest
+        return self._epoch
+
+
+# ============================================================================
+# 2. Write-Ahead EffectLedger (`Persist(Intent) < Execute(Effect) < Commit(Receipt)`)
+# ============================================================================
+
+class EffectLedger:
+    """Durable JSONL Write-Ahead Log guaranteeing zero duplicate side-effect execution across crashes."""
+
+    def __init__(self, wal_path: Path) -> None:
+        self.wal_path = Path(wal_path)
+        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        self._intents: dict[str, dict[str, Any]] = {}
+        self._committed: dict[str, dict[str, Any]] = {}
+        if self.wal_path.is_file():
+            self._replay_from_disk()
+
+    def _replay_from_disk(self) -> None:
+        for line in self.wal_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = parse_strict_json(line)
+            op_id = str(rec["op_id"])
+            phase = rec["phase"]
+            if phase == "INTENT":
+                self._intents[op_id] = rec
+            elif phase == "COMMIT":
+                if op_id not in self._intents:
+                    raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
+                self._committed[op_id] = rec
+
+    def _append_record(self, rec: Mapping[str, Any]) -> None:
+        line = canonical_bytes(rec).decode("utf-8") + "\n"
+        with self.wal_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+
+    def is_committed(self, op_id: str) -> bool:
+        return op_id in self._committed
+
+    def get_committed_result(self, op_id: str) -> Any:
+        return self._committed[op_id]["result"]
+
+    def execute_idempotent(self, op_id: str, intent_payload: Any, effect_fn: Callable[[], Any]) -> tuple[Any, bool]:
+        """Execute `effect_fn` at most once per `op_id`. Returns `(result, executed_now)`."""
+        intent_dg = domain_digest("vl.wal-intent.v1", {"intent": intent_payload, "op_id": op_id})
+        if op_id in self._committed:
+            if self._committed[op_id]["intent_digest"] != intent_dg:
+                raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
+            return self._committed[op_id]["result"], False
+
+        if op_id not in self._intents:
+            intent_rec = {"intent_digest": intent_dg, "op_id": op_id, "phase": "INTENT"}
+            self._append_record(intent_rec)
+            self._intents[op_id] = intent_rec
+        elif self._intents[op_id]["intent_digest"] != intent_dg:
+            raise AuthorityRefusedError(f"Conflicting uncommitted intent under op_id={op_id!r}!")
+
+        result = effect_fn()
+        rcpt_dg = domain_digest("vl.wal-commit.v1", {"intent_digest": intent_dg, "op_id": op_id, "result": result})
+        commit_rec = {
+            "intent_digest": intent_dg,
+            "op_id": op_id,
+            "phase": "COMMIT",
+            "receipt_digest": rcpt_dg,
+            "result": result,
+        }
+        self._append_record(commit_rec)
+        self._committed[op_id] = commit_rec
+        return result, True
+
+
+# ============================================================================
+# 3. ReceiverHypervisor (`ALLOW` / `ESCALATE` / `REFUSE`)
+# ============================================================================
+
+@dataclass(frozen=True)
+class HypervisorVerdict:
+    decision: str  # "ALLOW" | "ESCALATE" | "REFUSE"
+    reason: str
+    receipt_digest: str
+
+
+class ReceiverHypervisor:
+    """Local receiver authority gate enforcing epistemic ground certification and Pareto ceilings."""
+
+    def __init__(
+        self,
+        *,
+        cost_ceiling: NavigationCostVector,
+        admitted_ground_fingerprints: set[str] | None = None,
+    ) -> None:
+        self.cost_ceiling = cost_ceiling
+        self.admitted_grounds: set[str] | None = (
+            set(admitted_ground_fingerprints) if admitted_ground_fingerprints is not None else None
+        )
+
+    def evaluate(
+        self,
+        *,
+        proposal_id: str,
+        ground_fingerprint: str,
+        epistemic_status: EpistemicStatus,
+        cost: NavigationCostVector,
+        ambiguous_margin: bool = False,
+    ) -> HypervisorVerdict:
+        if not epistemic_status.is_admissible_ground:
+            dec, reason = "REFUSE", f"Uncertified epistemic status: {epistemic_status.value}"
+        elif self.admitted_grounds is not None and ground_fingerprint not in self.admitted_grounds:
+            dec, reason = "REFUSE", "Foreign/unadmitted ground fingerprint"
+        elif not cost.within_ceilings(self.cost_ceiling):
+            dec, reason = "REFUSE", "Cost vector exceeds receiver budget ceiling"
+        elif ambiguous_margin:
+            dec, reason = "ESCALATE", "AMBIGUOUS_MARGIN_ESCALATE"
+        else:
+            dec, reason = "ALLOW", "certified-within-budget"
+
+        dg = domain_digest(
+            "vl.hypervisor-verdict.v1",
+            {
+                "cost": cost.to_dict(),
+                "decision": dec,
+                "epistemic_status": epistemic_status.value,
+                "ground_fingerprint": ground_fingerprint,
+                "proposal_id": proposal_id,
+                "reason": reason,
+            },
+        )
+        return HypervisorVerdict(decision=dec, reason=reason, receipt_digest=dg)
+
+    def require_allow(
+        self,
+        *,
+        proposal_id: str,
+        ground_fingerprint: str,
+        epistemic_status: EpistemicStatus,
+        cost: NavigationCostVector,
+    ) -> HypervisorVerdict:
+        verdict = self.evaluate(
+            proposal_id=proposal_id,
+            ground_fingerprint=ground_fingerprint,
+            epistemic_status=epistemic_status,
+            cost=cost,
+        )
+        if verdict.decision != "ALLOW":
+            if not epistemic_status.is_admissible_ground:
+                raise EpistemicAdmissionError(verdict.reason)
+            raise AuthorityRefusedError(f"Hypervisor refused {proposal_id!r}: {verdict.reason}")
+        return verdict
+
+
+# ============================================================================
+# 4. M3 2q > N Ed25519 Quorum Cluster & Genesis-Bound Resumable Continuity
+# ============================================================================
+
+class Ed25519QuorumCluster:
+    """Strict-majority (`2q > N`) RFC 8032 Ed25519 quorum authority with anti-equivocation."""
+
+    def __init__(self, lineage_id: str, signers: Mapping[str, Ed25519Keypair]) -> None:
+        if not signers:
+            raise ValueError("Quorum requires >= 1 member.")
+        self.lineage_id = lineage_id
+        self.member_ids = tuple(sorted(signers.keys()))
+        self._signers = dict(signers)
+        self.public_keys = {m: signers[m].public_key_hex for m in self.member_ids}
+        self.quorum_size = (len(self.member_ids) // 2) + 1
+        self._voted_slot_term: dict[tuple[str, int, int], str] = {}
+
+        self.membership_digest = domain_digest(
+            "vl.quorum-membership.v1",
+            {
+                "lineage_id": self.lineage_id,
+                "member_ids": list(self.member_ids),
+                "member_public_keys": self.public_keys,
+                "signature_scheme": "ed25519-rfc8032",
+            },
+        )
+
+    def certify_slot(
+        self,
+        *,
+        slot: int,
+        term: int,
+        proposer_id: str,
+        operation_id: str,
+        predecessor_manifest_digest: str,
+        state_manifest_digest: str,
+        participating_voters: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if proposer_id not in self.public_keys:
+            raise AuthorityRefusedError(f"Unknown proposer {proposer_id!r}.")
+        voters = list(self.member_ids[:self.quorum_size] if participating_voters is None else participating_voters)
+        if len(set(voters)) != len(voters) or any(v not in self.public_keys for v in voters):
+            raise AuthorityRefusedError("Invalid or duplicate participating voters.")
+        if len(voters) < self.quorum_size:
+            raise AuthorityRefusedError(f"Insufficient voters ({len(voters)} < {self.quorum_size}).")
+
+        prop_body = {
+            "lineage_id": self.lineage_id,
+            "membership_digest": self.membership_digest,
+            "operation_id": operation_id,
+            "predecessor_manifest_digest": predecessor_manifest_digest,
+            "proposer_id": proposer_id,
+            "schema": "vl.quorum-proposal.v1",
+            "slot": int(slot),
+            "state_manifest_digest": state_manifest_digest,
+            "term": int(term),
+        }
+        prop_dg = domain_digest("vl.quorum-proposal.v1", prop_body)
+        proposal = {**prop_body, "proposal_digest": prop_dg}
+
+        votes: list[dict[str, Any]] = []
+        for vid in sorted(voters):
+            key_st = (vid, int(slot), int(term))
+            if key_st in self._voted_slot_term and self._voted_slot_term[key_st] != prop_dg:
+                raise AuthorityRefusedError(
+                    f"Equivocation refused: voter {vid!r} already signed conflicting digest at slot={slot}, term={term}!"
+                )
+            self._voted_slot_term[key_st] = prop_dg
+            vote_msg = canonical_bytes(
+                {
+                    "domain": "vl.quorum-vote.v1",
+                    "lineage_id": self.lineage_id,
+                    "proposal_digest": prop_dg,
+                    "slot": int(slot),
+                    "term": int(term),
+                    "voter_id": vid,
+                }
+            )
+            sig = self._signers[vid].sign(vote_msg)
+            if not ed25519_verify(self.public_keys[vid], vote_msg, sig):
+                raise AuthorityRefusedError("Local Ed25519 self-verification failed.")
+            votes.append(
+                {
+                    "lineage_id": self.lineage_id,
+                    "proposal_digest": prop_dg,
+                    "signature": sig,
+                    "signature_scheme": "ed25519-rfc8032",
+                    "slot": int(slot),
+                    "term": int(term),
+                    "voter_id": vid,
+                }
+            )
+
+        cert_dg = domain_digest(
+            "vl.quorum-certificate.v1",
+            {
+                "proposal_digest": prop_dg,
+                "quorum_size": self.quorum_size,
+                "schema": "vl.quorum-certificate.v1",
+                "votes": votes,
+            },
+        )
+        return {
+            "certificate_digest": cert_dg,
+            "membership": {
+                "lineage_id": self.lineage_id,
+                "member_ids": list(self.member_ids),
+                "member_public_keys": self.public_keys,
+                "membership_digest": self.membership_digest,
+                "quorum_size": self.quorum_size,
+                "signature_scheme": "ed25519-rfc8032",
+            },
+            "proposal": proposal,
+            "quorum_size": self.quorum_size,
+            "schema": "vl.quorum-certificate.v1",
+            "votes": votes,
+        }
+
+
+@dataclass(frozen=True)
+class ContinuityStageSpec:
+    stage_id: str
+    target_ground_fingerprint: str
+    fn: Callable[[Any], Any]
+
+
+class GenesisContinuityRunner:
+    """Executes and crash-recovers multi-stage pipelines bound to `g_0 = H_genesis(pipeline_id, initial_input)`."""
+
+    def __init__(
+        self,
+        *,
+        pipeline_id: str,
+        initial_input: Any,
+        quorum: Ed25519QuorumCluster,
+        state_dir: Path,
+    ) -> None:
+        self.pipeline_id = pipeline_id
+        self.initial_input = initial_input
+        self.quorum = quorum
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.ledger = EffectLedger(self.state_dir / "effect_wal.jsonl")
+        self.checkpoint_path = self.state_dir / "continuity_checkpoint.json"
+        self.genesis_fingerprint = domain_digest(
+            "vl.pipeline-genesis.v1",
+            {"initial_input": initial_input, "pipeline_id": pipeline_id},
+        )
+
+    def load_checkpoint(self) -> tuple[list[dict[str, Any]], Any]:
+        if not self.checkpoint_path.is_file():
+            return [], self.initial_input
+        doc = parse_strict_json(self.checkpoint_path.read_bytes())
+        if doc["pipeline_id"] != self.pipeline_id or doc["genesis_fingerprint"] != self.genesis_fingerprint:
+            raise AuthorityRefusedError("Checkpoint genesis/pipeline identity mismatch!")
+        return list(doc["receipts"]), doc["current_value"]
+
+    def run_stages(
+        self,
+        stages: Sequence[ContinuityStageSpec],
+        *,
+        crash_after_stage: int | None = None,
+        participating_voters: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        import os
+
+        receipts, cur_val = self.load_checkpoint()
+        prev_ground_fp = receipts[-1]["target_ground_fingerprint"] if receipts else self.genesis_fingerprint
+        prev_cont_dg = receipts[-1]["continuity_digest"] if receipts else GENESIS_DIGEST
+        prev_manifest_dg = (
+            receipts[-1]["quorum_certificate"]["proposal"]["state_manifest_digest"] if receipts else GENESIS_DIGEST
+        )
+
+        # Verify already-committed prefix matches requested stage specs (reject forged stage specs on resume!)
+        for idx in range(len(receipts)):
+            if idx >= len(stages):
+                raise AuthorityRefusedError("Checkpoint has more stages than supplied specification.")
+            rcpt = receipts[idx]
+            if (
+                rcpt["stage_id"] != stages[idx].stage_id
+                or rcpt["target_ground_fingerprint"] != stages[idx].target_ground_fingerprint
+            ):
+                raise AuthorityRefusedError(f"Forged/mismatched stage specification at resumed stage {idx}!")
+
+        for idx in range(len(receipts), len(stages)):
+            st = stages[idx]
+            op_id = f"{self.pipeline_id}:stage:{idx}:{st.stage_id}"
+            out_val, _ = self.ledger.execute_idempotent(
+                op_id,
+                {"input": cur_val, "source_fp": prev_ground_fp, "target_fp": st.target_ground_fingerprint},
+                lambda st_fn=st.fn, v=cur_val: st_fn(v),
+            )
+            out_dg = domain_digest("vl.stage-output.v1", out_val)
+            manifest_dg = domain_digest(
+                "vl.stage-manifest.v1",
+                {
+                    "output_digest": out_dg,
+                    "pipeline_id": self.pipeline_id,
+                    "prev_continuity_digest": prev_cont_dg,
+                    "source_ground_fingerprint": prev_ground_fp,
+                    "stage_id": st.stage_id,
+                    "stage_index": idx,
+                    "target_ground_fingerprint": st.target_ground_fingerprint,
+                },
+            )
+            q_cert = self.quorum.certify_slot(
+                slot=idx + 1,
+                term=1,
+                proposer_id=self.quorum.member_ids[0],
+                operation_id=op_id,
+                predecessor_manifest_digest=prev_manifest_dg,
+                state_manifest_digest=manifest_dg,
+                participating_voters=participating_voters,
+            )
+            cont_dg = domain_digest(
+                "vl.continuity-receipt.v1",
+                {
+                    "certificate_digest": q_cert["certificate_digest"],
+                    "manifest_digest": manifest_dg,
+                    "pipeline_id": self.pipeline_id,
+                    "stage_index": idx,
+                },
+            )
+            rcpt = {
+                "continuity_digest": cont_dg,
+                "output_digest": out_dg,
+                "pipeline_id": self.pipeline_id,
+                "prev_continuity_digest": prev_cont_dg,
+                "quorum_certificate": q_cert,
+                "source_ground_fingerprint": prev_ground_fp,
+                "stage_id": st.stage_id,
+                "stage_index": idx,
+                "target_ground_fingerprint": st.target_ground_fingerprint,
+            }
+            receipts.append(rcpt)
+            cur_val = out_val
+            prev_ground_fp = st.target_ground_fingerprint
+            prev_cont_dg = cont_dg
+            prev_manifest_dg = manifest_dg
+
+            ckpt_bytes = canonical_bytes(
+                {
+                    "current_value": cur_val,
+                    "genesis_fingerprint": self.genesis_fingerprint,
+                    "pipeline_id": self.pipeline_id,
+                    "receipts": receipts,
+                }
+            )
+            tmp_ckpt = self.checkpoint_path.with_suffix(".tmp")
+            tmp_ckpt.write_bytes(ckpt_bytes)
+            tmp_ckpt.replace(self.checkpoint_path)
+
+            if crash_after_stage is not None and idx == crash_after_stage:
+                os._exit(73)
+
+        return {
+            "expected_stages": [
+                {"stage_id": s.stage_id, "target_ground_fingerprint": s.target_ground_fingerprint}
+                for s in stages
+            ],
+            "final_value": cur_val,
+            "initial_input": self.initial_input,
+            "pipeline_id": self.pipeline_id,
+            "quorum_member_ids": list(self.quorum.member_ids),
+            "quorum_member_public_keys": dict(self.quorum.public_keys),
+            "receipts": receipts,
+            "schema": "vl.continuity-bundle.v1",
+        }

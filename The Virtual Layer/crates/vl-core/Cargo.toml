@@ -1,0 +1,9 @@
+[package]
+name = "vl-core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust native nucleus for The Virtual Layer"
+
+[lib]
+name = "vl_core"
+crate-type = ["cdylib", "rlib"]

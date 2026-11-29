@@ -1,0 +1,563 @@
+r"""Zero-Copy Buffer-Protocol & Raw-Pointer C-ABI Bridge to `vl-core` (`vl.accel`).
+
+Architectural Law (from Stage 1 R2 Exp 4B):
+Native kernels MUST accept contiguous memory pointers (`ndarray.ctypes.data` or `ctypes.from_buffer(memoryview)`)
+and NEVER flatten or unpack Python `list[list[float]]` element-by-element across `ctypes`.
+
+Automatically falls back to deterministic pure-Python / NumPy implementations when `vl-core` CDLL
+is unavailable on a host platform.
+"""
+
+from __future__ import annotations
+
+from array import array
+import ctypes
+import math
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+_WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _find_vl_core_cdll() -> ctypes.CDLL | None:
+    if sys.platform == "win32":
+        names = ("vl_core.dll",)
+    elif sys.platform == "darwin":
+        names = ("libvl_core.dylib",)
+    else:
+        names = ("libvl_core.so",)
+
+    search_dirs = (
+        _WORKSPACE_ROOT / "target" / "release",
+        _WORKSPACE_ROOT / "target" / "debug",
+        Path(__file__).resolve().parent,
+    )
+    for d in search_dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file():
+                try:
+                    return ctypes.CDLL(str(cand))
+                except OSError:
+                    continue
+    return None
+
+
+class NativeCoreBridge:
+    """Zero-copy raw-pointer wrapper around `vl-core` with verified pure-Python/NumPy fallbacks."""
+
+    def __init__(self) -> None:
+        self._lib = _find_vl_core_cdll()
+        if self._lib is not None:
+            self._bind_signatures(self._lib)
+
+    @property
+    def is_native_loaded(self) -> bool:
+        return self._lib is not None
+
+    @staticmethod
+    def _bind_signatures(lib: ctypes.CDLL) -> None:
+        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+        c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+        c_f32_p = ctypes.POINTER(ctypes.c_float)
+        c_f64_p = ctypes.POINTER(ctypes.c_double)
+
+        lib.vl_sha256.argtypes = [c_u8_p, ctypes.c_size_t, c_u8_p]
+        lib.vl_sha256.restype = ctypes.c_int32
+
+        lib.vl_k3_eval.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8]
+        lib.vl_k3_eval.restype = ctypes.c_uint8
+
+        lib.vl_k3_guard_interval_f64.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+        lib.vl_k3_guard_interval_f64.restype = ctypes.c_uint8
+
+        lib.vl_lcg_jump_u64.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64
+        ]
+        lib.vl_lcg_jump_u64.restype = ctypes.c_uint64
+
+        lib.vl_lcg_jump_dual_u64.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, c_u64_p
+        ]
+        lib.vl_lcg_jump_dual_u64.restype = ctypes.c_int32
+
+        lib.vl_reversible_shear_jump_u32.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int64, c_u32_p
+        ]
+        lib.vl_reversible_shear_jump_u32.restype = ctypes.c_int32
+
+        lib.vl_gf2_transpose_u64.argtypes = [c_u64_p, ctypes.c_size_t, c_u64_p]
+        lib.vl_gf2_transpose_u64.restype = ctypes.c_int32
+
+        lib.vl_gf2_affine_steps_u64.argtypes = [
+            c_u64_p, c_u64_p, c_u64_p, ctypes.c_size_t, ctypes.c_uint64, c_u64_p
+        ]
+        lib.vl_gf2_affine_steps_u64.restype = ctypes.c_int32
+
+        lib.vl_gf2_affine_pow_u64.argtypes = [
+            c_u64_p, c_u64_p, c_u64_p, ctypes.c_size_t, ctypes.c_uint64, c_u64_p
+        ]
+        lib.vl_gf2_affine_pow_u64.restype = ctypes.c_int32
+
+        lib.vl_gf2_operator_pow_u64.argtypes = [
+            c_u64_p, c_u64_p, ctypes.c_size_t, ctypes.c_uint64, c_u64_p, c_u64_p
+        ]
+        lib.vl_gf2_operator_pow_u64.restype = ctypes.c_int32
+
+        lib.vl_gf2_byte_program_exec.argtypes = [
+            c_u32_p, ctypes.c_size_t, c_u8_p, ctypes.c_size_t, ctypes.c_uint64, c_u8_p
+        ]
+        lib.vl_gf2_byte_program_exec.restype = ctypes.c_int32
+
+        lib.vl_rms_norm_f32.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p
+        ]
+        lib.vl_rms_norm_f32.restype = ctypes.c_int32
+
+        lib.vl_centered_rms_norm_f32.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_int32, ctypes.c_void_p
+        ]
+        lib.vl_centered_rms_norm_f32.restype = ctypes.c_int32
+
+        lib.vl_bilinear_periodic_matvec_f64.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            c_f64_p, ctypes.c_size_t, ctypes.c_size_t, c_f64_p, c_f64_p,
+        ]
+        lib.vl_bilinear_periodic_matvec_f64.restype = ctypes.c_int32
+
+        lib.vl_dequant_f8_e4m3_ue8m0_block_f32.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            c_u8_p, c_u8_p, ctypes.c_size_t, c_f32_p,
+        ]
+        lib.vl_dequant_f8_e4m3_ue8m0_block_f32.restype = ctypes.c_int32
+
+        lib.vl_sinkhorn_birkhoff_f32.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float,
+            c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p,
+        ]
+        lib.vl_sinkhorn_birkhoff_f32.restype = ctypes.c_int32
+
+        lib.vl_online_flash_merge_f64.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t,
+            c_f64_p, c_f64_p, c_f64_p,
+            c_f64_p, c_f64_p, c_f64_p,
+        ]
+        lib.vl_online_flash_merge_f64.restype = ctypes.c_int32
+
+    def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
+        if modulus < 2:
+            raise ValueError("modulus must be >= 2.")
+        if steps < 0:
+            raise ValueError("steps must be >= 0.")
+        if self._lib is not None and modulus < (1 << 64) and steps < (1 << 64):
+            out = ctypes.c_uint64(0)
+            rc = self._lib.vl_lcg_jump_dual_u64(
+                a % modulus, c % modulus, modulus, x0 % modulus, steps, ctypes.byref(out)
+            )
+            if rc != 0:
+                raise RuntimeError(f"vl_lcg_jump_dual_u64 failed with status {rc}.")
+            return int(out.value)
+        # Pure-Python arbitrary-precision dual-derivation fallback
+        acc_a, acc_b = 1, 0
+        cur_a, cur_b = a % modulus, c % modulus
+        n = steps
+        while n > 0:
+            if n & 1:
+                acc_a = (cur_a * acc_a) % modulus
+                acc_b = (cur_a * acc_b + cur_b) % modulus
+            cur_b = (cur_a * cur_b + cur_b) % modulus
+            cur_a = (cur_a * cur_a) % modulus
+            n >>= 1
+        return (acc_a * (x0 % modulus) + acc_b) % modulus
+
+    def reversible_shear_jump_u32(self, x: int, k: int, steps: int) -> int:
+        if not (0 <= x < (1 << 32)) or not (0 <= k < (1 << 32)):
+            raise ValueError("x and k must be unsigned 32-bit words.")
+        if (k & 0xFFFF) != 0:
+            raise ValueError("Reversible shear requires 65536 | k (low 16 bits zero).")
+        if self._lib is not None and -(1 << 63) <= steps < (1 << 63):
+            out = ctypes.c_uint32(0)
+            rc = self._lib.vl_reversible_shear_jump_u32(x, k, steps, ctypes.byref(out))
+            if rc != 0:
+                raise ValueError(f"vl_reversible_shear_jump_u32 refused with code {rc}.")
+            return int(out.value)
+        low = x & 0xFFFF
+        cube = (low * low * low) & 0xFFFF_FFFF
+        total_k = (k * (steps % (1 << 32))) & 0xFFFF_FFFF
+        return (x + ((total_k * cube) & 0xFFFF_FFFF)) & 0xFFFF_FFFF
+
+    def rms_norm_f32(self, x: Any, weight: Any, eps: float = 1e-6, out: Any | None = None) -> Any:
+        """Zero-copy contiguous FP32 RMSNorm supporting `numpy.ndarray`, `array('f')`, or buffer views."""
+        if not math.isfinite(eps) or eps < 0.0:
+            raise ValueError("eps must be finite and >= 0.")
+        # Fast path 1: NumPy contiguous float32 ndarray (ZERO COPY!)
+        if hasattr(x, "__array_interface__") and hasattr(x, "ctypes"):
+            import numpy as np
+            if not (isinstance(x, np.ndarray) and x.dtype == np.float32 and x.flags["C_CONTIGUOUS"]):
+                x_arr = np.ascontiguousarray(x, dtype=np.float32)
+            else:
+                x_arr = x
+            if x_arr.ndim == 1:
+                rows, cols = 1, int(x_arr.shape[0])
+            elif x_arr.ndim == 2:
+                rows, cols = int(x_arr.shape[0]), int(x_arr.shape[1])
+            else:
+                raise ValueError("rms_norm_f32 expects 1D or 2D contiguous float32 array.")
+            if not (isinstance(weight, np.ndarray) and weight.dtype == np.float32 and weight.flags["C_CONTIGUOUS"]):
+                w_arr = np.ascontiguousarray(weight, dtype=np.float32)
+            else:
+                w_arr = weight
+            if w_arr.ndim != 1 or int(w_arr.shape[0]) != cols:
+                raise ValueError("weight must be 1D float32 array matching cols.")
+            out_arr = np.empty_like(x_arr) if out is None else out
+            if self._lib is not None:
+                rc = self._lib.vl_rms_norm_f32(
+                    rows,
+                    cols,
+                    x_arr.ctypes.data,
+                    w_arr.ctypes.data,
+                    eps,
+                    out_arr.ctypes.data,
+                )
+                if rc != 0:
+                    raise ValueError(f"vl_rms_norm_f32 rejected non-finite/invalid buffer (rc={rc}).")
+                return out_arr
+            # NumPy fallback
+            if not np.isfinite(x_arr).all() or not np.isfinite(w_arr).all():
+                raise ValueError("Non-finite float in rms_norm_f32.")
+            x64 = x_arr.astype(np.float64)
+            scale = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + float(eps))
+            res = (x64 * scale * w_arr.astype(np.float64)).astype(np.float32)
+            out_arr[...] = res
+            return out_arr
+
+        # Fast path 2: Python stdlib `array('f')` / `memoryview` buffer protocol
+        x_buf = x if isinstance(x, array) and x.typecode == "f" else array("f", x)
+        w_buf = weight if isinstance(weight, array) and weight.typecode == "f" else array("f", weight)
+        cols = len(w_buf)
+        if cols == 0 or len(x_buf) % cols != 0:
+            raise ValueError("Invalid buffer dimensions for rms_norm_f32.")
+        rows = len(x_buf) // cols
+        out_buf = array("f", [0.0]) * len(x_buf) if out is None else out
+        if self._lib is not None:
+            x_ptr = ctypes.addressof((ctypes.c_float * len(x_buf)).from_buffer(x_buf))
+            w_ptr = ctypes.addressof((ctypes.c_float * len(w_buf)).from_buffer(w_buf))
+            o_ptr = ctypes.addressof((ctypes.c_float * len(out_buf)).from_buffer(out_buf))
+            rc = self._lib.vl_rms_norm_f32(rows, cols, x_ptr, w_ptr, eps, o_ptr)
+            if rc != 0:
+                raise ValueError(f"vl_rms_norm_f32 rejected buffer (rc={rc}).")
+            return out_buf
+
+        for r in range(rows):
+            row = x_buf[r * cols:(r + 1) * cols]
+            if any(not math.isfinite(v) for v in row) or any(not math.isfinite(v) for v in w_buf):
+                raise ValueError("Non-finite float in rms_norm_f32.")
+            mean_sq = math.fsum(float(v) * float(v) for v in row) / cols
+            sc = 1.0 / math.sqrt(mean_sq + float(eps))
+            for c in range(cols):
+                out_buf[r * cols + c] = float(row[c]) * sc * float(w_buf[c])
+        return out_buf
+
+    def centered_rms_norm_f32(self, x: Any, weight: Any, eps: float = 1e-6, unit_offset: bool = True) -> Any:
+        """Zero-copy contiguous centered RMSNorm (`(x - mean(x)) * rsqrt(var + eps) * (offset + w)`)."""
+        import numpy as np
+        x_arr = np.ascontiguousarray(x, dtype=np.float32)
+        w_arr = np.ascontiguousarray(weight, dtype=np.float32)
+        rows = 1 if x_arr.ndim == 1 else int(x_arr.shape[0])
+        cols = int(x_arr.shape[-1])
+        out_arr = np.empty_like(x_arr)
+        if self._lib is not None:
+            rc = self._lib.vl_centered_rms_norm_f32(
+                rows,
+                cols,
+                x_arr.ctypes.data,
+                w_arr.ctypes.data,
+                eps,
+                1 if unit_offset else 0,
+                out_arr.ctypes.data,
+            )
+            if rc != 0:
+                raise ValueError(f"vl_centered_rms_norm_f32 failed with status {rc}.")
+            return out_arr
+        x64 = x_arr.astype(np.float64)
+        centered = x64 - np.mean(x64, axis=-1, keepdims=True)
+        scale = 1.0 / np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + float(eps))
+        off = 1.0 if unit_offset else 0.0
+        return (centered * scale * (off + w_arr.astype(np.float64))).astype(np.float32)
+
+    def gf2_operator_pow_u64(
+        self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, n_words: int, steps: int
+    ) -> tuple[array, array]:
+        """Compute `(A^{(steps)}, b^{(steps)})` over `F_2^{64 * n_words}` via Four-Russians squaring."""
+        if not (1 <= n_words <= 16) or steps < 0:
+            raise ValueError("Require 1 <= n_words <= 16 and steps >= 0.")
+        w = 64 * n_words
+        mat_len = w * n_words
+        a_buf = a_cols if isinstance(a_cols, array) and a_cols.typecode == "Q" else array("Q", a_cols)
+        b_buf = b_words if isinstance(b_words, array) and b_words.typecode == "Q" else array("Q", b_words)
+        if len(a_buf) != mat_len or len(b_buf) != n_words:
+            raise ValueError("Invalid GF(2) operator buffer lengths.")
+        out_a = array("Q", [0]) * mat_len
+        out_b = array("Q", [0]) * n_words
+        if self._lib is not None and steps < (1 << 64):
+            c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+            rc = self._lib.vl_gf2_operator_pow_u64(
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * mat_len).from_buffer(a_buf)), c_u64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * n_words).from_buffer(b_buf)), c_u64_p),
+                n_words,
+                steps,
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * mat_len).from_buffer(out_a)), c_u64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * n_words).from_buffer(out_b)), c_u64_p),
+            )
+            if rc != 0:
+                raise RuntimeError(f"vl_gf2_operator_pow_u64 failed with status {rc}.")
+            return out_a, out_b
+
+        # Pure-Python 8-bit Four-Russians fallback over arbitrary-precision Python `int` bitsets
+        mask64 = (1 << 64) - 1
+        cols_init = [
+            sum(int(a_buf[j * n_words + u]) << (64 * u) for u in range(n_words))
+            for j in range(w)
+        ]
+        off_init = sum(int(b_buf[u]) << (64 * u) for u in range(n_words))
+
+        if steps == 0:
+            for j in range(w):
+                out_a[j * n_words + (j >> 6)] = 1 << (j & 63)
+            return out_a, out_b
+        if steps == 1:
+            return array("Q", a_buf), array("Q", b_buf)
+
+        def _compose_int(c2: list[int], o2: int, c1: list[int], o1: int) -> tuple[list[int], int]:
+            oc = [0] * w
+            oo = o2
+            for g in range(w >> 3):
+                sh = g << 3
+                base = g << 3
+                lut = [0] * 256
+                for bit in range(8):
+                    st = 1 << bit
+                    cv = c2[base + bit]
+                    for pr in range(st):
+                        lut[st + pr] = lut[pr] ^ cv
+                for k in range(w):
+                    idx = (c1[k] >> sh) & 0xFF
+                    if idx:
+                        oc[k] ^= lut[idx]
+                b_idx = (o1 >> sh) & 0xFF
+                if b_idx:
+                    oo ^= lut[b_idx]
+            return oc, oo
+
+        acc_c = list(cols_init)
+        acc_o = off_init
+        top_bit = steps.bit_length() - 1
+        for bit in range(top_bit - 1, -1, -1):
+            acc_c, acc_o = _compose_int(acc_c, acc_o, acc_c, acc_o)
+            if (steps >> bit) & 1:
+                acc_c, acc_o = _compose_int(cols_init, off_init, acc_c, acc_o)
+
+        for j in range(w):
+            cj = acc_c[j]
+            base_off = j * n_words
+            for u in range(n_words):
+                out_a[base_off + u] = (cj >> (64 * u)) & mask64
+        for u in range(n_words):
+            out_b[u] = (acc_o >> (64 * u)) & mask64
+        return out_a, out_b
+
+    def gf2_affine_pow_u64(
+        self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, x0_words: Sequence[int] | array, n_words: int, steps: int
+    ) -> array:
+        """Advance `x0` by `steps` transitions under `(A, b)` over `F_2^{64 * n_words}`."""
+        w = 64 * n_words
+        mat_len = w * n_words
+        a_buf = a_cols if isinstance(a_cols, array) and a_cols.typecode == "Q" else array("Q", a_cols)
+        b_buf = b_words if isinstance(b_words, array) and b_words.typecode == "Q" else array("Q", b_words)
+        x_buf = x0_words if isinstance(x0_words, array) and x0_words.typecode == "Q" else array("Q", x0_words)
+        out = array("Q", [0]) * n_words
+        if self._lib is not None and steps < (1 << 64):
+            c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+            rc = self._lib.vl_gf2_affine_pow_u64(
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * mat_len).from_buffer(a_buf)), c_u64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * n_words).from_buffer(b_buf)), c_u64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * n_words).from_buffer(x_buf)), c_u64_p),
+                n_words,
+                steps,
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * n_words).from_buffer(out)), c_u64_p),
+            )
+            if rc != 0:
+                raise RuntimeError(f"vl_gf2_affine_pow_u64 failed with status {rc}.")
+            return out
+
+        mask64 = (1 << 64) - 1
+        state_int = sum(int(x_buf[u]) << (64 * u) for u in range(n_words))
+        if steps == 0:
+            return array("Q", x_buf)
+
+        cur_c = [
+            sum(int(a_buf[j * n_words + u]) << (64 * u) for u in range(n_words))
+            for j in range(w)
+        ]
+        cur_o = sum(int(b_buf[u]) << (64 * u) for u in range(n_words))
+
+        def _apply_int(cols: list[int], off: int, vec: int) -> int:
+            res = off
+            bits = vec
+            while bits:
+                lsb = bits & -bits
+                res ^= cols[lsb.bit_length() - 1]
+                bits ^= lsb
+            return res
+
+        def _square_int(cols: list[int], off: int) -> tuple[list[int], int]:
+            oc = [0] * w
+            oo = off
+            for g in range(w >> 3):
+                sh = g << 3
+                base = g << 3
+                lut = [0] * 256
+                for bit in range(8):
+                    st = 1 << bit
+                    cv = cols[base + bit]
+                    for pr in range(st):
+                        lut[st + pr] = lut[pr] ^ cv
+                for k in range(w):
+                    idx = (cols[k] >> sh) & 0xFF
+                    if idx:
+                        oc[k] ^= lut[idx]
+                b_idx = (off >> sh) & 0xFF
+                if b_idx:
+                    oo ^= lut[b_idx]
+            return oc, oo
+
+        n = steps
+        while n > 0:
+            if n & 1:
+                state_int = _apply_int(cur_c, cur_o, state_int)
+            n >>= 1
+            if n > 0:
+                cur_c, cur_o = _square_int(cur_c, cur_o)
+
+        for u in range(n_words):
+            out[u] = (state_int >> (64 * u)) & mask64
+        return out
+
+    def gf2_byte_program_exec(self, packed_ops: Sequence[int] | array, initial: bytes, cycles: int) -> bytes:
+        """Execute packed `ByteOp` u32 words natively in `vl-core` (`O(cycles * len(ops))`) when CDLL is loaded."""
+        if cycles < 0 or not (1 <= len(initial) <= 128):
+            raise ValueError("Invalid byte-program state or cycles.")
+        ops_arr = packed_ops if isinstance(packed_ops, array) and packed_ops.typecode == "I" else array("I", packed_ops)
+        if self._lib is not None and cycles < (1 << 64):
+            c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            in_buf = (ctypes.c_uint8 * len(initial)).from_buffer_copy(initial)
+            out_buf = (ctypes.c_uint8 * len(initial))()
+            ops_ptr = (
+                ctypes.cast(ctypes.addressof((ctypes.c_uint32 * len(ops_arr)).from_buffer(ops_arr)), c_u32_p)
+                if len(ops_arr) > 0
+                else ctypes.cast(0, c_u32_p)
+            )
+            rc = self._lib.vl_gf2_byte_program_exec(
+                ops_ptr,
+                len(ops_arr),
+                ctypes.cast(in_buf, c_u8_p),
+                len(initial),
+                cycles,
+                ctypes.cast(out_buf, c_u8_p),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_gf2_byte_program_exec failed with status {rc}.")
+            return bytes(out_buf)
+        raise RuntimeError("Native vl-core CDLL not loaded for symmetric Rust byte-program execution.")
+
+    def dequant_f8_e4m3_ue8m0_f32(
+        self, weights_u8: Any, scales_u8: Any, block_r: int, block_c: int
+    ) -> Any:
+        """Zero-copy OCP `F8_E4M3` + `UE8M0` block-scaled dequantization."""
+        import numpy as np
+        w_arr = np.ascontiguousarray(weights_u8, dtype=np.uint8)
+        s_arr = np.ascontiguousarray(scales_u8, dtype=np.uint8)
+        rows, cols = int(w_arr.shape[0]), int(w_arr.shape[1])
+        scale_cols = int(s_arr.shape[1])
+        out_arr = np.empty((rows, cols), dtype=np.float32)
+        if self._lib is not None:
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            c_f32_p = ctypes.POINTER(ctypes.c_float)
+            rc = self._lib.vl_dequant_f8_e4m3_ue8m0_block_f32(
+                rows, cols, block_r, block_c,
+                ctypes.cast(w_arr.ctypes.data, c_u8_p),
+                ctypes.cast(s_arr.ctypes.data, c_u8_p),
+                scale_cols,
+                ctypes.cast(out_arr.ctypes.data, c_f32_p),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_dequant_f8_e4m3_ue8m0_block_f32 rejected input (rc={rc}).")
+            return out_arr
+
+        # Pure-Python fallback
+        for r in range(rows):
+            for c in range(cols):
+                b = int(w_arr[r, c])
+                if (b & 0x7F) == 0x7F:
+                    raise ValueError("NaN byte 0x7F/0xFF in F8_E4M3.")
+                sb = int(s_arr[r // block_r, c // block_c])
+                if sb == 255:
+                    raise ValueError("NaN scale 0xFF in UE8M0.")
+                sign = -1.0 if (b & 0x80) else 1.0
+                exp = (b >> 3) & 0x0F
+                man = float(b & 0x07)
+                val_e4m3 = sign * man * (2.0 ** -9) if exp == 0 else sign * (1.0 + man * 0.125) * (2.0 ** (exp - 7))
+                scale = 2.0 ** (sb - 127)
+                out_arr[r, c] = np.float32(val_e4m3 * scale)
+        return out_arr
+
+    def sinkhorn_birkhoff_f32(
+        self, mixes: Any, scale: Any, base: Any, hc: int, sinkhorn_iters: int = 8, eps: float = 1e-6
+    ) -> tuple[Any, Any, Any]:
+        """Zero-copy Manifold-Constrained Hyper-Connections (`mHC`) Birkhoff Sinkhorn-Knopp projection."""
+        import numpy as np
+        m_arr = np.ascontiguousarray(mixes, dtype=np.float32)
+        s_arr = np.ascontiguousarray(scale, dtype=np.float32)
+        b_arr = np.ascontiguousarray(base, dtype=np.float32)
+        n_tokens = int(m_arr.shape[0])
+        pre_out = np.empty((n_tokens, hc), dtype=np.float32)
+        post_out = np.empty((n_tokens, hc), dtype=np.float32)
+        comb_out = np.empty((n_tokens, hc, hc), dtype=np.float32)
+        if self._lib is not None:
+            c_f32_p = ctypes.POINTER(ctypes.c_float)
+            rc = self._lib.vl_sinkhorn_birkhoff_f32(
+                n_tokens, hc, sinkhorn_iters, eps,
+                ctypes.cast(m_arr.ctypes.data, c_f32_p),
+                ctypes.cast(s_arr.ctypes.data, c_f32_p),
+                ctypes.cast(b_arr.ctypes.data, c_f32_p),
+                ctypes.cast(pre_out.ctypes.data, c_f32_p),
+                ctypes.cast(post_out.ctypes.data, c_f32_p),
+                ctypes.cast(comb_out.ctypes.data, c_f32_p),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_sinkhorn_birkhoff_f32 failed (rc={rc}).")
+            return pre_out, post_out, comb_out
+
+        # Fallback
+        s0, s1, s2 = float(s_arr[0]), float(s_arr[1]), float(s_arr[2])
+        for i in range(n_tokens):
+            row = m_arr[i].astype(np.float64)
+            z0 = row[:hc] * s0 + b_arr[:hc].astype(np.float64)
+            pre_out[i] = (1.0 / (1.0 + np.exp(-z0)) + eps).astype(np.float32)
+            z1 = row[hc:2 * hc] * s1 + b_arr[hc:2 * hc].astype(np.float64)
+            post_out[i] = (2.0 / (1.0 + np.exp(-z1))).astype(np.float32)
+            z2 = (row[2 * hc:] * s2 + b_arr[2 * hc:].astype(np.float64)).reshape(hc, hc)
+            z2 = np.exp(z2 - np.max(z2, axis=-1, keepdims=True))
+            z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + eps)
+            for _ in range(sinkhorn_iters):
+                z2 = z2 / (np.sum(z2, axis=-1, keepdims=True) + eps)
+                z2 = z2 / (np.sum(z2, axis=-2, keepdims=True) + eps)
+            comb_out[i] = z2.astype(np.float32)
+        return pre_out, post_out, comb_out
+
+
+BRIDGE = NativeCoreBridge()

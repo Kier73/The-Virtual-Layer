@@ -1,0 +1,8 @@
+[package]
+name = "vl-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust CLI for The Virtual Layer nucleus"
+
+[dependencies]
+vl-core = { path = "../vl-core" }

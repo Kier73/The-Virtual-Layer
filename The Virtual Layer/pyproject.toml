@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "virtual-layer"
+version = "0.1.0"
+description = "The Virtual Layer — Verifiable State-Space, Non-Linear Lift, and Receiver-Governed Computational Substrate"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+numeric = ["numpy>=1.26"]
+intelligence = ["numpy>=1.26", "torch>=2.1", "safetensors>=0.4"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+vl = "vl.__main__:main"
+
+[tool.setuptools]
+package-dir = {"vl" = "python/vl", "adapters" = "adapters"}
+packages = [
+    "vl",
+    "vl.adapters",
+    "adapters",
+    "adapters.linux_net",
+    "adapters.rv32_boot",
+    "adapters.algebra_sat",
+    "adapters.intelligence",
+    "adapters.cuda",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["python", "."]
+filterwarnings = [
+    "error::SyntaxWarning",
+]

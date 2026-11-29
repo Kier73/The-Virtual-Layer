@@ -1,0 +1,9 @@
+[package]
+name = "vl-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Import-free wasm32-unknown-unknown algebraic and cryptographic nucleus for The Virtual Layer"
+
+[lib]
+name = "vl_wasm"
+crate-type = ["cdylib"]
