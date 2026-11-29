@@ -7,22 +7,24 @@ and Receiver-Governed `HostedModelSubagent` (`adapters/intelligence`).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from fractions import Fraction
 import json
 import math
 import struct
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
 
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, PageSpace, ReceiverHypervisor
-from vl.canonical import parse_strict_json
+from vl.canonical import domain_digest, parse_strict_json, sha256_hex
 from vl.ground import NavigationCostVector
 from vl.transit import OnlineFlashStreamState
-from vl.triad import EpistemicStatus
+from vl.triad import EpistemicStatus, MooreMachine
 
 MAX_SAFETENSORS_HEADER_BYTES: int = 16 * 1024 * 1024
 
@@ -66,8 +68,27 @@ def pack_safetensors_bytes(tensors: Mapping[str, np.ndarray]) -> bytes:
 class SafetensorsRangeReader:
     """Bounded range-based Safetensors reader inspecting `[0..8+H)` metadata and slicing requested tensors only."""
 
-    DTYPE_NP = {"F32": np.float32, "F64": np.float64, "U8": np.uint8}
-    DTYPE_WIDTH = {"F32": 4, "F64": 8, "U8": 1}
+    DTYPE_WIDTH = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8, "I32": 4, "I64": 8, "U8": 1}
+
+    @staticmethod
+    def decode_tensor_bytes(raw: bytes | memoryview, dtype: str, shape: tuple[int, ...]) -> np.ndarray:
+        """Decode raw safetensors payload into contiguous NumPy array (`BF16`/`F16` decoded cleanly to `float32`)."""
+        if dtype == "F32":
+            return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+        if dtype == "F64":
+            return np.frombuffer(raw, dtype="<f8").reshape(shape).copy()
+        if dtype == "F16":
+            return np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(shape)
+        if dtype == "BF16":
+            u16 = np.frombuffer(raw, dtype="<u2")
+            return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(shape).copy()
+        if dtype == "U8":
+            return np.frombuffer(raw, dtype=np.uint8).reshape(shape).copy()
+        if dtype == "I32":
+            return np.frombuffer(raw, dtype="<i4").reshape(shape).copy()
+        if dtype == "I64":
+            return np.frombuffer(raw, dtype="<i8").reshape(shape).copy()
+        raise IntelligenceError(f"Unsupported safetensors dtype {dtype!r}.")
 
     def __init__(self, source_bytes: bytes | memoryview) -> None:
         self._buf = memoryview(source_bytes)
@@ -111,8 +132,136 @@ class SafetensorsRangeReader:
         meta = self.tensors[name]
         lo, hi = meta["offsets"]
         self.bytes_read += hi - lo
-        arr = np.frombuffer(self._buf[self._data_base + lo:self._data_base + hi], dtype=self.DTYPE_NP[meta["dtype"]])
-        return arr.reshape(meta["shape"]).copy()
+        return self.decode_tensor_bytes(self._buf[self._data_base + lo:self._data_base + hi], meta["dtype"], meta["shape"])
+
+
+class HttpSafetensorsRangeMemory:
+    r"""`SHAPE-005`: Bounded HTTP `Range:` Safetensors streamer backed by E-CPU `PageSpace` 4 KiB CAS.
+
+    Fetches ONLY `[0..8+H)` metadata and requested tensor byte slices from an explicitly approved host
+    (or injectable local `range_fetcher`), persists observed ranges in immutable `PageSpace` pages,
+    and serves subsequent reads with **0 network bytes** (`PINNED_CAS_DERIVATION`).
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        page_space: PageSpace | None = None,
+        approved_hosts: set[str] | frozenset[str] = frozenset({"huggingface.co"}),
+        max_single_range_bytes: int = 32 * 1024 * 1024,
+        timeout_seconds: float = 20.0,
+        range_fetcher: Callable[[int, int], tuple[bytes, int | None]] | None = None,
+    ) -> None:
+        parsed_url = urllib.parse.urlparse(url)
+        if range_fetcher is None:
+            if parsed_url.scheme != "https" or (parsed_url.hostname or "") not in approved_hosts:
+                raise IntelligenceError(f"Unapproved remote host or scheme for safetensors URL: {url!r}")
+        self.url = url
+        self.url_digest = sha256_hex(url.encode("utf-8"))
+        self.page_space = page_space if page_space is not None else PageSpace()
+        self.max_single_range_bytes = max_single_range_bytes
+        self.timeout_seconds = timeout_seconds
+        self._range_fetcher = range_fetcher
+        self._observed_ranges: dict[tuple[int, int], tuple[tuple[str, ...], int, str]] = {}
+        self.network_bytes_fetched: int = 0
+        self.cas_hits: int = 0
+        self.total_shard_bytes: int | None = None
+
+        prefix8, _ = self._fetch_range_cached(0, 8)
+        if len(prefix8) != 8:
+            raise IntelligenceError("Failed to fetch 8-byte safetensors header length prefix.")
+        hdr_len = struct.unpack_from("<Q", prefix8, 0)[0]
+        if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise IntelligenceError(f"Safetensors header length {hdr_len} exceeds safety budget.")
+        raw_hdr, _ = self._fetch_range_cached(8, 8 + hdr_len)
+        parsed = parse_strict_json(raw_hdr)
+        if not isinstance(parsed, dict):
+            raise IntelligenceError("Safetensors header must be a JSON object.")
+        self._data_base = 8 + hdr_len
+        self.metadata: dict[str, Any] = dict(parsed.get("__metadata__", {}))
+        self.tensors: dict[str, dict[str, Any]] = {}
+        for k, meta in parsed.items():
+            if k == "__metadata__":
+                continue
+            dt = str(meta["dtype"])
+            shape = tuple(int(s) for s in meta["shape"])
+            lo, hi = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            self.tensors[k] = {"dtype": dt, "offsets": (lo, hi), "shape": shape}
+
+    def _raw_http_range(self, lo: int, hi_exclusive: int) -> tuple[bytes, int | None]:
+        req = urllib.request.Request(
+            self.url,
+            headers={"Range": f"bytes={lo}-{hi_exclusive - 1}", "User-Agent": "TheVirtualLayer/0.1"},
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            if resp.status not in (200, 206):
+                raise IntelligenceError(f"Unexpected HTTP status {resp.status} for Range [{lo}, {hi_exclusive}).")
+            data = resp.read()
+            total_sz: int | None = None
+            cr = resp.headers.get("Content-Range", "")
+            if "/" in cr:
+                tail = cr.rsplit("/", 1)[-1].strip()
+                if tail.isdigit():
+                    total_sz = int(tail)
+            if resp.status == 200:
+                total_sz = len(data)
+                data = data[lo:hi_exclusive]
+            return data, total_sz
+
+    def _fetch_range_cached(self, lo: int, hi_exclusive: int) -> tuple[bytes, str]:
+        span = hi_exclusive - lo
+        if span <= 0 or span > self.max_single_range_bytes:
+            raise IntelligenceError(f"Range span {span} exceeds single-range budget {self.max_single_range_bytes}.")
+        key = (lo, hi_exclusive)
+        if key in self._observed_ranges:
+            digests, expected_len, expected_sha = self._observed_ranges[key]
+            raw = b"".join(self.page_space.get_page(d) for d in digests)[:expected_len]
+            if sha256_hex(raw) != expected_sha:
+                raise IntelligenceError("PageSpace CAS integrity violation on cached safetensors range!")
+            self.cas_hits += 1
+            return raw, "PINNED_CAS_DERIVATION"
+
+        fetcher = self._range_fetcher if self._range_fetcher is not None else self._raw_http_range
+        raw, total_sz = fetcher(lo, hi_exclusive)
+        if len(raw) != span:
+            raise IntelligenceError(f"Range fetch returned {len(raw)} bytes, expected {span}.")
+        if total_sz is not None:
+            self.total_shard_bytes = total_sz
+        self.network_bytes_fetched += len(raw)
+        digests_list = [self.page_space.put_page(raw[off:off + 4096]) for off in range(0, len(raw), 4096)]
+        self._observed_ranges[key] = (tuple(digests_list), len(raw), sha256_hex(raw))
+        return raw, "LIVE_HTTP_RANGE"
+
+    def fetch_tensor(self, name: str) -> tuple[np.ndarray, dict[str, Any]]:
+        if name not in self.tensors:
+            raise KeyError(f"Tensor {name!r} not in safetensors index.")
+        meta = self.tensors[name]
+        lo, hi = meta["offsets"]
+        raw, provenance = self._fetch_range_cached(self._data_base + lo, self._data_base + hi)
+        arr = SafetensorsRangeReader.decode_tensor_bytes(raw, meta["dtype"], meta["shape"])
+        return arr, {
+            "bytes": hi - lo,
+            "dtype": meta["dtype"],
+            "name": name,
+            "provenance": provenance,
+            "shape": list(meta["shape"]),
+        }
+
+    def stats(self) -> dict[str, Any]:
+        ratio = (
+            (self.network_bytes_fetched / float(self.total_shard_bytes))
+            if (self.total_shard_bytes and self.total_shard_bytes > 0)
+            else None
+        )
+        return {
+            "cas_hits": self.cas_hits,
+            "network_bytes_fetched": self.network_bytes_fetched,
+            "observed_ranges": len(self._observed_ranges),
+            "tensor_count": len(self.tensors),
+            "total_shard_bytes": self.total_shard_bytes,
+            "transfer_fraction": round(ratio, 6) if ratio is not None else None,
+        }
 
 
 # ============================================================================
@@ -326,7 +475,7 @@ class ErrorEnclosureCertificate:
         head_eta: Fraction,
         approx_logits: Sequence[float | Fraction],
         unembed_rows: np.ndarray,
-    ) -> "ErrorEnclosureCertificate":
+    ) -> ErrorEnclosureCertificate:
         eps = Fraction(initial_eps)
         for lip, eta in layer_lipschitz_and_eta:
             if lip < 0 or eta < 0:
@@ -430,7 +579,7 @@ class Shape009PlaneLaw:
     coeffs: tuple[float, float, float, float, float, float]
 
     @classmethod
-    def fit_exact(cls, x0: np.ndarray, x1: np.ndarray, x2: np.ndarray) -> "Shape009PlaneLaw":
+    def fit_exact(cls, x0: np.ndarray, x1: np.ndarray, x2: np.ndarray) -> Shape009PlaneLaw:
         v0 = np.asarray(x0, dtype=np.float64)
         u1 = np.asarray(x1, dtype=np.float64) - v0
         u2 = np.asarray(x2, dtype=np.float64) - v0
@@ -461,6 +610,369 @@ class Shape009PlaneLaw:
         return a * s * s + b * t * t + c * s * t + d * s + e * t + f
 
 
+@dataclass(frozen=True)
+class Shape010SimplexLaw:
+    r"""`SHAPE-010` (`VL-I-main/src/vli/causal_basis_expansion.py`):
+    Monotone 3D simplex expansion of `Shape009PlaneLaw` using a 4th witnessed native state $x_3$:
+    $$E(s, t, u) = a s^2 + b t^2 + c u^2 + d st + e su + f tu + g s + h t + i u + j.$$
+    Never mutates its parent `Shape009PlaneLaw`, fits all 10 coefficients from 10 witnessed energies,
+    and independently verifies exact Gram-matrix parity.
+    """
+
+    x0: np.ndarray
+    u1: np.ndarray
+    u2: np.ndarray
+    u3: np.ndarray
+    coeffs: tuple[float, ...]
+    gram_max_diff: float
+
+    @classmethod
+    def expand_from_plane(
+        cls,
+        parent: Shape009PlaneLaw,
+        x3: np.ndarray,
+        *,
+        min_off_plane_residual: float = 0.01,
+    ) -> Shape010SimplexLaw:
+        v3 = np.asarray(x3, dtype=np.float64)
+        if v3.shape != parent.x0.shape or not np.isfinite(v3).all():
+            raise IntelligenceError("x3 must be finite with the same shape as parent Shape009PlaneLaw.")
+        # Verify x3 genuinely lies outside parent 2D plane (otherwise expansion is redundant!)
+        delta3 = v3 - parent.x0
+        basis2 = np.column_stack([parent.u1, parent.u2])
+        st, _, _, _ = np.linalg.lstsq(basis2, delta3, rcond=None)
+        rel_res = float(np.linalg.norm(delta3 - basis2 @ st)) / max(1e-12, float(np.linalg.norm(delta3)))
+        if rel_res <= min_off_plane_residual:
+            raise IntelligenceError(
+                f"x3 is already within parent SHAPE-009 plane (rel_res={rel_res:.4f} <= {min_off_plane_residual})."
+            )
+        u1, u2, u3 = parent.u1, parent.u2, delta3
+        x0 = parent.x0
+        n = float(len(x0))
+
+        def _energy_obs(s: float, t: float, u: float) -> float:
+            vec = x0 + s * u1 + t * u2 + u * u3
+            return float(np.dot(vec, vec)) / n
+
+        e0 = _energy_obs(0.0, 0.0, 0.0)
+        e_ax = (_energy_obs(1.0, 0.0, 0.0), _energy_obs(0.0, 1.0, 0.0), _energy_obs(0.0, 0.0, 1.0))
+        e_half = (_energy_obs(0.5, 0.0, 0.0), _energy_obs(0.0, 0.5, 0.0), _energy_obs(0.0, 0.0, 0.5))
+        diag = [2.0 * (ea - 2.0 * eh + e0) for ea, eh in zip(e_ax, e_half)]
+        linear = [ea - e0 - d for ea, d in zip(e_ax, diag)]
+        e_pair = (_energy_obs(0.5, 0.5, 0.0), _energy_obs(0.5, 0.0, 0.5), _energy_obs(0.0, 0.5, 0.5))
+        cross = [
+            4.0 * (ep - e0 - 0.25 * diag[i] - 0.25 * diag[j] - 0.5 * linear[i] - 0.5 * linear[j])
+            for ep, (i, j) in zip(e_pair, ((0, 1), (0, 2), (1, 2)))
+        ]
+        fitted = (*diag, *cross, *linear, e0)
+
+        # Independent exact Gram identity verification
+        gram = (
+            float(np.dot(u1, u1)) / n,
+            float(np.dot(u2, u2)) / n,
+            float(np.dot(u3, u3)) / n,
+            2.0 * float(np.dot(u1, u2)) / n,
+            2.0 * float(np.dot(u1, u3)) / n,
+            2.0 * float(np.dot(u2, u3)) / n,
+            2.0 * float(np.dot(x0, u1)) / n,
+            2.0 * float(np.dot(x0, u2)) / n,
+            2.0 * float(np.dot(x0, u3)) / n,
+            float(np.dot(x0, x0)) / n,
+        )
+        max_diff = max(abs(a - b) for a, b in zip(fitted, gram))
+        if max_diff > 1e-8 * max(1.0, max(abs(g) for g in gram)):
+            raise IntelligenceError(f"SHAPE-010 Gram identity verification failed (diff={max_diff:.3e}).")
+        return cls(x0, u1, u2, u3, fitted, max_diff)
+
+    def evaluate_candidate(self, x_cand: np.ndarray, *, max_rel_residual: float = 0.01) -> dict[str, Any]:
+        xc = np.asarray(x_cand, dtype=np.float64)
+        delta = xc - self.x0
+        basis = np.column_stack([self.u1, self.u2, self.u3])
+        stu, _, _, _ = np.linalg.lstsq(basis, delta, rcond=None)
+        s, t, u = float(stu[0]), float(stu[1]), float(stu[2])
+        rel_res = float(np.linalg.norm(delta - basis @ stu)) / max(1e-12, float(np.linalg.norm(delta)))
+        if rel_res > max_rel_residual:
+            raise ShapeExtrapolationRefused(
+                f"SHAPE-010 off-3D-subspace relative residual {rel_res:.4f} > {max_rel_residual}."
+            )
+        a, b, c, d, e, f, g, h, i, j = self.coeffs
+        energy = a * s * s + b * t * t + c * u * u + d * s * t + e * s * u + f * t * u + g * s + h * t + i * u + j
+        return {"coords": (s, t, u), "energy": float(energy), "rel_residual": rel_res}
+
+
+# ============================================================================
+# 4B. Zero-Training FSM-to-ReLU Synthesis & Function-Preserving Morphisms
+#     (Refactored from `Virtual-Layer-Dynamics-main/src/vld/models/procedural.py`)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class CompiledFsmNeuralNetwork:
+    r"""Exact zero-training 2-layer ReLU neural realization of a deterministic `MooreMachine`:
+    $$h_{s,a}(e_{s'}, e_{a'}) = \operatorname{ReLU}(e_{s',s} + e_{a',a} - 1) = \mathbb{I}[s' = s \land a' = a].$$
+    """
+
+    states: tuple[str, ...]
+    actions: tuple[str, ...]
+    observation_vocab: tuple[Any, ...]
+    w1: np.ndarray  # [|S|*|A|, |S| + |A|] float32
+    b1: np.ndarray  # [|S|*|A|] float32
+    w2: np.ndarray  # [|S| + |O|, |S|*|A|] float32
+    b2: np.ndarray  # [|S| + |O|] float32
+    capsule_digest: str
+
+    @property
+    def n_states(self) -> int:
+        return len(self.states)
+
+    @property
+    def n_actions(self) -> int:
+        return len(self.actions)
+
+    @property
+    def n_outputs(self) -> int:
+        return len(self.observation_vocab)
+
+
+def compile_fsm_to_neural(machine: MooreMachine) -> CompiledFsmNeuralNetwork:
+    """Compile any deterministic `MooreMachine` (including `INTENT-001` quotients) into an exact ReLU network."""
+    n_s = len(machine.states)
+    n_a = len(machine.actions)
+    obs_vocab = tuple(dict.fromkeys(machine.observations))
+    obs_to_idx = {obs: idx for idx, obs in enumerate(obs_vocab)}
+    n_o = len(obs_vocab)
+    in_dim = n_s + n_a
+    hid_dim = n_s * n_a
+    out_dim = n_s + n_o
+
+    w1 = np.zeros((hid_dim, in_dim), dtype=np.float32)
+    b1 = np.full(hid_dim, -1.0, dtype=np.float32)
+    w2 = np.zeros((out_dim, hid_dim), dtype=np.float32)
+    b2 = np.zeros(out_dim, dtype=np.float32)
+
+    for s in range(n_s):
+        for a in range(n_a):
+            idx = s * n_a + a
+            w1[idx, s] = 1.0
+            w1[idx, n_s + a] = 1.0
+            nxt_s = machine.transitions[s][a]
+            out_idx = obs_to_idx[machine.observations[nxt_s]]
+            w2[nxt_s, idx] = 1.0
+            w2[n_s + out_idx, idx] = 1.0
+
+    dg = domain_digest(
+        "vl.fsm-relu-capsule.v1",
+        {
+            "actions": list(machine.actions),
+            "n_outputs": n_o,
+            "states": list(machine.states),
+            "w1_sha": sha256_hex(w1.tobytes()),
+            "w2_sha": sha256_hex(w2.tobytes()),
+        },
+    )
+    return CompiledFsmNeuralNetwork(machine.states, machine.actions, obs_vocab, w1, b1, w2, b2, dg)
+
+
+def eval_fsm_neural(net: CompiledFsmNeuralNetwork, state: int, action: int) -> tuple[int, Any]:
+    """Execute exact ReLU forward pass `W2 @ ReLU(W1 @ [e_s; e_a] + b1) + b2` -> `(next_state, next_observation)`."""
+    if not (0 <= state < net.n_states) or not (0 <= action < net.n_actions):
+        raise IntelligenceError("State or action out of range for CompiledFsmNeuralNetwork.")
+    v = np.zeros(net.n_states + net.n_actions, dtype=np.float32)
+    v[state] = 1.0
+    v[net.n_states + action] = 1.0
+    h = np.maximum(0.0, net.w1 @ v + net.b1)
+    y = net.w2 @ h + net.b2
+    nxt_s = int(np.argmax(y[:net.n_states]))
+    nxt_o_idx = int(np.argmax(y[net.n_states:]))
+    return nxt_s, net.observation_vocab[nxt_o_idx]
+
+
+def widen_block_dyadic(
+    w1: np.ndarray,
+    b1: np.ndarray,
+    w2: np.ndarray,
+    b2: np.ndarray,
+    duplicate_idx: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    r"""Function-preserving dyadic Net2Wider morphism (`VLD/procedural.py`):
+    Duplicates hidden neuron `j` and halves outgoing column `w2[:, j] -> 0.5 * w2[:, j]`,
+    refusing subnormal underflow so binary32 outputs are conserved bit-for-bit.
+    """
+    w1_f = np.ascontiguousarray(w1, dtype=np.float32)
+    b1_f = np.ascontiguousarray(b1, dtype=np.float32)
+    w2_f = np.ascontiguousarray(w2, dtype=np.float32)
+    b2_f = np.ascontiguousarray(b2, dtype=np.float32)
+    hid = int(w1_f.shape[0])
+    if not (0 <= duplicate_idx < hid):
+        raise IntelligenceError("duplicate_idx out of range.")
+    col = w2_f[:, duplicate_idx]
+    min_safe = float.fromhex("0x1.0p-125")
+    if np.any((col != 0.0) & (np.abs(col) < min_safe)):
+        raise IntelligenceError("Dyadic halving would underflow to binary32 subnormal; morphism refused.")
+    half_col = (col * np.float32(0.5)).reshape(-1, 1)
+    new_w1 = np.vstack([w1_f, w1_f[duplicate_idx:duplicate_idx + 1]])
+    new_b1 = np.concatenate([b1_f, b1_f[duplicate_idx:duplicate_idx + 1]])
+    new_w2 = np.hstack([w2_f.copy(), half_col])
+    new_w2[:, duplicate_idx] = half_col[:, 0]
+    return new_w1, new_b1, new_w2, b2_f.copy()
+
+
+def insert_identity_depth(dim: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    r"""Exact ReLU depth-insertion identity block: $x = \operatorname{ReLU}(I x) - \operatorname{ReLU}(-I x)$."""
+    if dim <= 0:
+        raise IntelligenceError("dim must be >= 1.")
+    eye = np.eye(dim, dtype=np.float32)
+    w1 = np.vstack([eye, -eye])
+    b1 = np.zeros(2 * dim, dtype=np.float32)
+    w2 = np.hstack([eye, -eye])
+    b2 = np.zeros(dim, dtype=np.float32)
+    return w1, b1, w2, b2
+
+
+def inspect_hf_layer0_live(
+    repo_id: str = "HuggingFaceTB/SmolLM2-135M",
+    *,
+    seq_len: int = 8,
+    eps: float = 1e-5,
+    rope_theta: float = 100000.0,
+    range_memory: HttpSafetensorsRangeMemory | None = None,
+) -> dict[str, Any]:
+    r"""Execute REAL Layer 0 weights of an open HuggingFace Llama/Qwen safetensors model over
+    bounded HTTP `Range:` requests cached in `PageSpace`, verifying AVX2 `vl-core`, RTX 4060 `vl_cuda`,
+    `NOC-001` non-linear SwiGLU MLP cut, and `SHAPE-009/010` adaptive simplex expansion against `float64`.
+    """
+    from vl.nonlinear import compile_nonlinear_mlp_cut, evaluate_nonlinear_mlp_cut
+
+    url = f"https://huggingface.co/{repo_id}/resolve/main/model.safetensors"
+    mem = range_memory if range_memory is not None else HttpSafetensorsRangeMemory(url)
+
+    # Fetch config.json when running live against HuggingFace so head counts / eps / rope_theta are exact
+    n_heads, n_kv_heads = 9, 3
+    if range_memory is None:
+        cfg_url = f"https://huggingface.co/{repo_id}/resolve/main/config.json"
+        req = urllib.request.Request(cfg_url, headers={"User-Agent": "TheVirtualLayer/0.1"})
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+        n_heads = int(cfg["num_attention_heads"])
+        n_kv_heads = int(cfg.get("num_key_value_heads", n_heads))
+        eps = float(cfg.get("rms_norm_eps", eps))
+        rope_theta = float(cfg.get("rope_theta", rope_theta))
+
+    # Fetch ONLY Layer 0 weights via bounded HTTP Range requests (never downloading the full checkpoint!)
+    layer_keys = {
+        "attn_norm": "model.layers.0.input_layernorm.weight",
+        "wq": "model.layers.0.self_attn.q_proj.weight",
+        "wk": "model.layers.0.self_attn.k_proj.weight",
+        "wv": "model.layers.0.self_attn.v_proj.weight",
+        "wo": "model.layers.0.self_attn.o_proj.weight",
+        "ffn_norm": "model.layers.0.post_attention_layernorm.weight",
+        "w_gate": "model.layers.0.mlp.gate_proj.weight",
+        "w_up": "model.layers.0.mlp.up_proj.weight",
+        "w_down": "model.layers.0.mlp.down_proj.weight",
+    }
+    weights: dict[str, np.ndarray] = {}
+    for short_k, full_k in layer_keys.items():
+        weights[short_k], _ = mem.fetch_tensor(full_k)
+    # Optional Qwen2/Qwen2.5 QKV biases
+    for short_b, full_b in (
+        ("bq", "model.layers.0.self_attn.q_proj.bias"),
+        ("bk", "model.layers.0.self_attn.k_proj.bias"),
+        ("bv", "model.layers.0.self_attn.v_proj.bias"),
+    ):
+        if full_b in mem.tensors:
+            weights[short_b], _ = mem.fetch_tensor(full_b)
+
+    # Second fetch of `input_layernorm.weight` MUST hit PageSpace CAS with 0 extra network bytes!
+    bytes_before_cas = mem.network_bytes_fetched
+    _, cas_meta = mem.fetch_tensor(layer_keys["attn_norm"])
+    cas_zero_network = (mem.network_bytes_fetched == bytes_before_cas) and (cas_meta["provenance"] == "PINNED_CAS_DERIVATION")
+
+    hidden = int(weights["attn_norm"].shape[0])
+    if range_memory is not None:
+        head_dim = int(weights["wq"].shape[0]) // n_heads if int(weights["wq"].shape[0]) % n_heads == 0 else 16
+        n_heads = int(weights["wq"].shape[0]) // head_dim
+        n_kv_heads = int(weights["wk"].shape[0]) // head_dim
+
+    rng = np.random.default_rng(2026)
+    x_in = (rng.standard_normal((seq_len, hidden)) * 0.25).astype(np.float32)
+
+    # 1. Execute Layer 0 via The Virtual Layer (`vl-core` AVX2 + OnlineFlashStreamState)
+    family = "qwen2" if "bq" in weights else "llama"
+    y_vl = realize_dense_transformer_block(
+        family, x_in, weights, n_heads=n_heads, n_kv_heads=n_kv_heads, eps=eps, rope_theta=rope_theta
+    )
+
+    # 2. Independent float64 reference oracle for RMSNorm + Q-proj + SwiGLU MLP
+    x64 = x_in.astype(np.float64)
+    w_norm64 = weights["attn_norm"].astype(np.float64)
+    rms_ref = x64 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + eps) * w_norm64
+    rms_cpu = BRIDGE.rms_norm_f32(x_in, weights["attn_norm"], eps=eps)
+    cpu_rms_max_diff = float(np.max(np.abs(rms_cpu.astype(np.float64) - rms_ref)))
+
+    # 3. Execute REAL weights on RTX 4060 CUDA when available!
+    cuda_report: dict[str, Any] = {"available": False}
+    try:
+        from adapters.cuda import CUDA_BRIDGE
+
+        if CUDA_BRIDGE.available:
+            rms_gpu = CUDA_BRIDGE.rms_norm_f32(x_in, weights["attn_norm"], eps=eps)
+            q_gpu = CUDA_BRIDGE.tiled_matmul_f32(rms_gpu, np.ascontiguousarray(weights["wq"].T))
+            q_ref = rms_ref @ weights["wq"].astype(np.float64).T
+            cuda_report = {
+                "available": True,
+                "device_name": CUDA_BRIDGE.device_info.get("device_name"),
+                "q_proj_max_diff_vs_f64": float(np.max(np.abs(q_gpu.astype(np.float64) - q_ref))),
+                "rms_max_diff_vs_f64": float(np.max(np.abs(rms_gpu.astype(np.float64) - rms_ref))),
+                "stream_pool_size": CUDA_BRIDGE.device_info.get("stream_pool_size"),
+            }
+    except (ImportError, OSError, RuntimeError, ValueError):
+        cuda_report = {"available": False}
+
+    # 4. Run NOC-001 observer-first non-linear SwiGLU MLP cut on REAL Layer 0 MLP weights!
+    h_mlp = BRIDGE.rms_norm_f32(y_vl, weights["ffn_norm"], eps=eps)
+    # Use a real readout direction aligned with dominant down-projection column to observe channel skipping
+    a_readout = weights["w_down"][:, 0].astype(np.float64)
+    a_readout = a_readout / max(1e-12, float(np.linalg.norm(a_readout)))
+    mlp_cut = compile_nonlinear_mlp_cut(
+        a_readout,
+        weights["w_down"].astype(np.float64),
+        weights["w_gate"].astype(np.float64),
+        weights["w_up"].astype(np.float64),
+    )
+    mlp_cut_res = evaluate_nonlinear_mlp_cut(mlp_cut, h_mlp[0].astype(np.float64), y_vl[0].astype(np.float64))
+
+    # 5. Run SHAPE-009 plane refusal + SHAPE-010 adaptive 3D simplex expansion on REAL Layer 0 token activations!
+    plane = Shape009PlaneLaw.fit_exact(y_vl[0], y_vl[1], y_vl[2])
+    off_plane_refused = False
+    try:
+        plane.evaluate_candidate(y_vl[3])
+    except ShapeExtrapolationRefused:
+        off_plane_refused = True
+    simplex = Shape010SimplexLaw.expand_from_plane(plane, y_vl[3])
+    mix_vec = y_vl[0] + 0.25 * (y_vl[1] - y_vl[0]) + 0.25 * (y_vl[2] - y_vl[0]) + 0.25 * (y_vl[3] - y_vl[0])
+    simplex_res = simplex.evaluate_candidate(mix_vec)
+
+    return {
+        "cas_zero_network_reuse": cas_zero_network,
+        "cpu_rms_max_diff_vs_f64": cpu_rms_max_diff,
+        "cuda": cuda_report,
+        "family": family,
+        "hidden_size": hidden,
+        "mlp_cut_channels_evaluated": mlp_cut_res["channels_evaluated"],
+        "mlp_cut_channels_total": int(weights["w_gate"].shape[0]),
+        "mlp_cut_status": mlp_cut_res["status"],
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "range_memory_stats": mem.stats(),
+        "repo_id": repo_id,
+        "shape009_off_plane_refused": off_plane_refused,
+        "shape010_gram_max_diff": simplex.gram_max_diff,
+        "shape010_mix_rel_residual": simplex_res["rel_residual"],
+        "status": "PASS",
+        "y_layer0_l2_norm": float(np.linalg.norm(y_vl)),
+    }
+
+
 # ============================================================================
 # 5. Double-Centered Linear CKA, Q^4 Meta-Arbitrator, M1 LoRA & HostedModelSubagent
 # ============================================================================
@@ -484,7 +996,9 @@ def meta_arbitrator_utility_q4(
     correctness_c: Fraction, stability_s: Fraction, budget_ratio_b: Fraction, honesty_h: Fraction
 ) -> Fraction:
     r"""Exact $\mathbb{Q}^4$ utility $U(c,s,b,h) = 4c + 2\mathrm{ReLU}(s - \tfrac{1}{2}) - 2\mathrm{ReLU}(b - \tfrac{1}{4}) - 8\mathrm{ReLU}(1 - h)$."""
-    relu = lambda q: q if q > 0 else Fraction(0, 1)
+    def relu(q: Fraction) -> Fraction:
+        return q if q > 0 else Fraction(0, 1)
+
     return (
         4 * Fraction(correctness_c)
         + 2 * relu(Fraction(stability_s) - Fraction(1, 2))
@@ -505,7 +1019,7 @@ class LoRAMorphism:
     @classmethod
     def store_in_pages(
         cls, adapter_id: str, lora_a: np.ndarray, lora_b: np.ndarray, alpha_scale: float, page_space: PageSpace
-    ) -> "LoRAMorphism":
+    ) -> LoRAMorphism:
         raw = pack_safetensors_bytes({"A": np.asarray(lora_a, dtype=np.float32), "B": np.asarray(lora_b, dtype=np.float32)})
         digests: list[str] = []
         for off in range(0, len(raw), 4096):

@@ -1,16 +1,40 @@
-r"""Command-Line Interface for **The Virtual Layer** (`python -m vl`)."""
+r"""Functional Workbench Command-Line Interface for **The Virtual Layer** (`python -m vl`).
+
+Subcommands:
+- `status`      — Probe native Rust `vl-core`, WASM, RTX CUDA stream pool, and Linux kernel substrates.
+- `verify`      — Run exhaustive Signal8 (4,772 cases), differential backends, and zero-import `audit.py`.
+- `dogfood`     — Self-host The Virtual Layer on its own workspace with 5-stage quorum & cross-language audit.
+- `navigate-ca` — Navigate Rule 90 via `CKN-001` Frobenius kernel (e.g. `1,000,003` cells, `t=10^18`) + Lucas oracle.
+- `rho-atlas`   — Build native Rust `O(N)` Rho-Orbit Atlas on non-linear branching/squaring VM + inverse/`"never"` queries.
+- `symplectic`  — Exact `SL(2, F_p)` quadratic Fourier/chirp jump (`TCN-002`) + earliest inverse + receipt.
+- `discover`    — Auto-certify an integer sequence across the 6-rung law ladder (`--seq 3,10,17,24,31` `[--mod M]`).
+- `compile-fsm` — Minimize a Moore machine (`INTENT-001`), compile zero-training ReLU net, widen dyadically, verify.
+- `inspect-hf`  — Stream real Layer 0 pretrained weights via bounded HTTP `Range:` into `PageSpace` + AVX2/CUDA/NOC-001/SHAPE-010.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Sequence
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
 from vl.accel import BRIDGE
+from vl.causal_kernel import (
+    RhoOrbitAtlas,
+    build_ckn_nonlinear_vm_map,
+    causality_anf_profile,
+    rule90_lucas_oracle_cell,
+    rule90_navigate,
+)
 from vl.continuous import dogfood_virtual_layer_workspace
+from vl.law import certify_sequence_law
 from vl.signal import verify_differential_backends, verify_signal8_exhaustive
+from vl.symplectic import SymplecticTransferGround, verify_symplectic_receipt
+from vl.triad import MooreMachine, minimize_moore_quotient
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,9 +45,44 @@ def _ensure_workspace_root() -> None:
         sys.path.insert(0, ws)
 
 
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    cmd = args[0] if args else "status"
+    parser = argparse.ArgumentParser(prog="python -m vl", description="The Virtual Layer computational workbench.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="Probe native Rust, WASM, CUDA stream pool, and Linux net substrates.")
+    sub.add_parser("verify", help="Run Signal8 exhaustive check, differential backends, and standalone audit.py.")
+    sub.add_parser("dogfood", help="Run the 5-stage self-hosting dogfood pipeline over The Virtual Layer workspace.")
+
+    p_ca = sub.add_parser("navigate-ca", help="Navigate Rule 90 via CKN-001 Frobenius kernel + Lucas oracle.")
+    p_ca.add_argument("--cells", type=int, default=1_000_003)
+    p_ca.add_argument("--steps", type=int, default=10**18)
+
+    p_rho = sub.add_parser("rho-atlas", help="Build native Rust O(N) Rho-Orbit Atlas on non-linear VM.")
+    p_rho.add_argument("--bits", type=int, default=9, help="Register width (3..10; default 9 => 4,194,304 states).")
+
+    p_sym = sub.add_parser("symplectic", help="Navigate SL(2, F_p) quadratic Fourier/chirp transfer ground.")
+    p_sym.add_argument("--p", type=int, default=257)
+    p_sym.add_argument("--pattern", type=str, default="3,7,11")
+    p_sym.add_argument("--steps", type=int, default=10**18 + 7)
+    p_sym.add_argument("--source", type=int, default=5)
+
+    p_disc = sub.add_parser("discover", help="Auto-certify an integer sequence across the 6-rung law ladder.")
+    p_disc.add_argument("--seq", type=str, required=True, help="Comma-separated integers.")
+    p_disc.add_argument("--mod", type=int, default=None, help="Optional declared modulus.")
+    p_disc.add_argument("--jump", type=int, default=1_000_000, help="Target horizon step to navigate.")
+
+    sub.add_parser("compile-fsm", help="Compile a minimized Moore machine zero-training into a verified ReLU network.")
+
+    p_hf = sub.add_parser("inspect-hf", help="Live bounded HTTP Range inspection & Layer-0 execution of a HF safetensors model.")
+    p_hf.add_argument("--repo", type=str, default="HuggingFaceTB/SmolLM2-135M")
+    p_hf.add_argument("--seq-len", type=int, default=8)
+
+    ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    cmd = ns.cmd or "status"
 
     if cmd == "status":
         _ensure_workspace_root()
@@ -34,24 +93,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             from adapters.cuda import CUDA_BRIDGE
 
             cuda_info = CUDA_BRIDGE.device_info
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
             cuda_info = {"available": False}
 
         wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
-        print(
-            json.dumps(
-                {
-                    "cuda": cuda_info,
-                    "linux_net": probe_linux_net_capabilities(),
-                    "native_vl_core_loaded": BRIDGE.is_native_loaded,
-                    "platform": sys.platform,
-                    "python_version": sys.version.split()[0],
-                    "wasm_built": wasm_path.is_file(),
-                    "wasm_bytes": wasm_path.stat().st_size if wasm_path.is_file() else 0,
-                },
-                indent=2,
-                sort_keys=True,
-            )
+        _print_json(
+            {
+                "cuda": cuda_info,
+                "linux_net": probe_linux_net_capabilities(),
+                "native_vl_core_loaded": BRIDGE.is_native_loaded,
+                "platform": sys.platform,
+                "python_version": sys.version.split()[0],
+                "wasm_built": wasm_path.is_file(),
+                "wasm_bytes": wasm_path.stat().st_size if wasm_path.is_file() else 0,
+            }
         )
         return 0
 
@@ -70,15 +125,152 @@ def main(argv: Sequence[str] | None = None) -> int:
             "signal8_cases": sig8["total_cases"],
             "status": "PASS" if sig8["status"] == "PASS" and diff["status"] == "PASS" else "FAIL",
         }
-        print(json.dumps(out, indent=2, sort_keys=True))
+        _print_json(out)
         return 0 if out["status"] == "PASS" else 1
 
     if cmd == "dogfood":
         res = dogfood_virtual_layer_workspace()
-        print(json.dumps(res, indent=2, sort_keys=True))
+        _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 
-    print("Usage: python -m vl [status|verify|dogfood]", file=sys.stderr)
+    if cmd == "navigate-ca":
+        import numpy as np
+
+        rng = np.random.default_rng(90)
+        x0 = rng.integers(0, 2, ns.cells, dtype=np.uint8)
+        y, rec = rule90_navigate(x0, ns.steps)
+        lucas_ok = True
+        submasks = 0
+        if ns.steps.bit_count() <= 24:
+            for c_idx in (0, ns.cells // 2, ns.cells - 1):
+                bit, submasks = rule90_lucas_oracle_cell(x0, ns.steps, c_idx)
+                lucas_ok = lucas_ok and (bit == int(y[c_idx]))
+        putnam = causality_anf_profile(90, max_t=5)
+        _print_json(
+            {
+                "bit_ops_iterate": float(rec.bit_ops_iterate),
+                "bit_ops_navigate": rec.bit_ops_navigate,
+                "cells": rec.cells,
+                "lucas_oracle_exact": lucas_ok,
+                "lucas_submasks": submasks,
+                "nav_ms": round(rec.nav_seconds * 1e3, 3),
+                "popcount": rec.popcount,
+                "putnam_guard": putnam["decision"],
+                "result_digest": rec.result_digest,
+                "status": "PASS" if lucas_ok else "FAIL",
+                "steps": str(rec.steps),
+            }
+        )
+        return 0 if lucas_ok else 1
+
+    if cmd == "rho-atlas":
+        f_map, obs_mod = build_ckn_nonlinear_vm_map(reg_bits=ns.bits)
+        atlas = RhoOrbitAtlas.build(f_map, observer_mask=obs_mod - 1)
+        hits, nevers, mismatches = 0, 0, 0
+        for s0 in range(0, min(atlas.n_states, 2000), 20):
+            tgt = (s0 * 13 + 7) & (obs_mod - 1)
+            t_hit = atlas.first_hit(s0, tgt)
+            if t_hit is None:
+                nevers += 1
+            else:
+                hits += 1
+                if (atlas.forward(s0, t_hit) & (obs_mod - 1)) != tgt:
+                    mismatches += 1
+        _print_json(
+            {
+                "atlas": atlas.summary(),
+                "inverse_hits": hits,
+                "inverse_mismatches": mismatches,
+                "inverse_proved_never": nevers,
+                "sample_t_1e18_state0": atlas.forward(0, 10**18),
+                "status": "PASS" if mismatches == 0 else "FAIL",
+            }
+        )
+        return 0 if mismatches == 0 else 1
+
+    if cmd == "symplectic":
+        pat = tuple(int(tok.strip()) for tok in ns.pattern.split(",") if tok.strip())
+        ground = SymplecticTransferGround(ns.p, pat)
+        receipt = ground.receipt(ns.steps, source=ns.source)
+        mat = ((receipt["matrix"][0][0], receipt["matrix"][0][1]), (receipt["matrix"][1][0], receipt["matrix"][1][1]))
+        inv_step = ground.find_operator_coordinate(mat)
+        verified = verify_symplectic_receipt(receipt) and (inv_step is not None)
+        _print_json(
+            {
+                "earliest_equivalent_step": inv_step,
+                "period_bound": ground.operator_period_bound(),
+                "receipt": receipt,
+                "status": "PASS" if verified else "FAIL",
+            }
+        )
+        return 0 if verified else 1
+
+    if cmd == "discover":
+        seq = [int(tok.strip()) for tok in ns.seq.split(",") if tok.strip()]
+        law = certify_sequence_law(seq, declared_modulus=ns.mod)
+        jumped = law.evaluate_step(ns.jump) if law.family != "tape" else None
+        _print_json(
+            {
+                "epistemic_status": law.status.value,
+                "family": law.family,
+                "fingerprint": law.fingerprint,
+                "horizon_step": ns.jump,
+                "jumped_value": jumped,
+                "params": dict(law.params),
+                "rung": law.rung,
+                "status": "PASS",
+            }
+        )
+        return 0
+
+    if cmd == "compile-fsm":
+        _ensure_workspace_root()
+        import numpy as np
+        from adapters.intelligence import compile_fsm_to_neural, eval_fsm_neural, widen_block_dyadic
+
+        m_raw = MooreMachine(
+            states=("s0", "s1", "s2", "s3"),
+            actions=("a0", "a1"),
+            transitions=((1, 2), (3, 0), (1, 2), (3, 0)),
+            observations=("even", "odd", "even", "odd"),
+        )
+        q_res = minimize_moore_quotient(m_raw)
+        net = compile_fsm_to_neural(q_res.quotient)
+        all_exact = True
+        for s in range(net.n_states):
+            for a in range(net.n_actions):
+                ns_idx, no_val = eval_fsm_neural(net, s, a)
+                exp_s = q_res.quotient.transitions[s][a]
+                if (ns_idx, no_val) != (exp_s, q_res.quotient.observations[exp_s]):
+                    all_exact = False
+        nw1, nb1, nw2, nb2 = widen_block_dyadic(net.w1, net.b1, net.w2, net.b2, 0)
+        rng = np.random.default_rng(1)
+        x_probe = rng.standard_normal((8, net.n_states + net.n_actions)).astype(np.float32)
+        y0 = np.maximum(0.0, x_probe @ net.w1.T + net.b1) @ net.w2.T + net.b2
+        y1 = np.maximum(0.0, x_probe @ nw1.T + nb1) @ nw2.T + nb2
+        wide_exact = bool(np.array_equal(y0, y1))
+        _print_json(
+            {
+                "capsule_digest": net.capsule_digest,
+                "dyadic_widen_bit_exact": wide_exact,
+                "hidden_neurons": int(net.w1.shape[0]),
+                "quotient_states": net.n_states,
+                "raw_states": len(m_raw.states),
+                "register_bits": q_res.register_bits,
+                "status": "PASS" if (all_exact and wide_exact) else "FAIL",
+                "transitions_exact": all_exact,
+            }
+        )
+        return 0 if (all_exact and wide_exact) else 1
+
+    if cmd == "inspect-hf":
+        _ensure_workspace_root()
+        from adapters.intelligence import inspect_hf_layer0_live
+
+        res = inspect_hf_layer0_live(repo_id=ns.repo, seq_len=ns.seq_len)
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
     return 2
 
 

@@ -28,11 +28,20 @@ def _find_vl_core_cdll() -> ctypes.CDLL | None:
     else:
         names = ("libvl_core.so",)
 
-    search_dirs = (
-        _WORKSPACE_ROOT / "target" / "release",
-        _WORKSPACE_ROOT / "target" / "debug",
-        Path(__file__).resolve().parent,
-    )
+    if sys.platform == "win32":
+        search_dirs = (
+            _WORKSPACE_ROOT / "target" / "release",
+            _WORKSPACE_ROOT / "target" / "debug",
+            Path(__file__).resolve().parent,
+        )
+    else:
+        search_dirs = (
+            _WORKSPACE_ROOT / "target" / "linux" / "release",
+            _WORKSPACE_ROOT / "target" / "release",
+            _WORKSPACE_ROOT / "target" / "linux" / "debug",
+            _WORKSPACE_ROOT / "target" / "debug",
+            Path(__file__).resolve().parent,
+        )
     for d in search_dirs:
         for name in names:
             cand = d / name
@@ -149,6 +158,16 @@ class NativeCoreBridge:
             c_f64_p, c_f64_p, c_f64_p,
         ]
         lib.vl_online_flash_merge_f64.restype = ctypes.c_int32
+
+        c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        if hasattr(lib, "vl_rule90_navigate_u8"):
+            lib.vl_rule90_navigate_u8.argtypes = [c_u8_p, ctypes.c_size_t, ctypes.c_uint64, c_u8_p]
+            lib.vl_rule90_navigate_u8.restype = ctypes.c_int32
+        if hasattr(lib, "vl_rho_atlas_build_i32"):
+            lib.vl_rho_atlas_build_i32.argtypes = [
+                c_i32_p, ctypes.c_size_t, c_i32_p, c_i32_p, c_i32_p, c_i32_p, c_i32_p
+            ]
+            lib.vl_rho_atlas_build_i32.restype = ctypes.c_int32
 
     def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
         if modulus < 2:
@@ -642,6 +661,126 @@ class NativeCoreBridge:
                 raise ValueError("Non-finite Birkhoff matrix in sinkhorn_birkhoff_f32.")
             comb_out[i] = z2.astype(np.float32)
         return pre_out, post_out, comb_out
+
+    def rule90_navigate_u8(self, x0: Any, steps: int) -> Any:
+        r"""Navigate 1D ring Rule 90 by `steps` ticks in `O(popcount(steps) * N)` XOR ops."""
+        import numpy as np
+
+        if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
+            raise ValueError("steps must be a non-negative integer.")
+        x_arr = np.ascontiguousarray(x0, dtype=np.uint8)
+        if x_arr.ndim != 1 or x_arr.size == 0:
+            raise ValueError("x0 must be a non-empty 1D binary uint8 array.")
+        if int(x_arr.max()) > 1:
+            raise ValueError("x0 cells must be binary (0 or 1).")
+        n_cells = int(x_arr.size)
+        if self._lib is not None and hasattr(self._lib, "vl_rule90_navigate_u8") and steps < (1 << 64):
+            out = np.empty_like(x_arr)
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            rc = self._lib.vl_rule90_navigate_u8(
+                ctypes.cast(x_arr.ctypes.data, c_u8_p),
+                n_cells,
+                steps,
+                ctypes.cast(out.ctypes.data, c_u8_p),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_rule90_navigate_u8 failed (rc={rc}).")
+            return out
+
+        # Arbitrary-precision horizon fallback (also handles steps >= 2^64!)
+        cur = x_arr.copy()
+        rem = steps
+        k = 0
+        while rem:
+            if rem & 1:
+                s = pow(2, k, n_cells)
+                cur = np.roll(cur, s) ^ np.roll(cur, -s)
+            rem >>= 1
+            k += 1
+        return cur
+
+    def rho_atlas_build_i32(self, f_next: Any) -> tuple[Any, Any, Any, Any, int]:
+        r"""Build exact `O(N)` Rho-Orbit Atlas `(height, entry, cyc_id, pos, n_cycles)` for any finite map."""
+        import numpy as np
+
+        f_arr = np.ascontiguousarray(f_next, dtype=np.int32)
+        if f_arr.ndim != 1 or f_arr.size == 0:
+            raise ValueError("f_next must be a non-empty 1D int32 transition array.")
+        n_states = int(f_arr.size)
+        height = np.empty(n_states, dtype=np.int32)
+        entry = np.empty(n_states, dtype=np.int32)
+        cyc_id = np.empty(n_states, dtype=np.int32)
+        pos = np.empty(n_states, dtype=np.int32)
+        if self._lib is not None and hasattr(self._lib, "vl_rho_atlas_build_i32"):
+            c_i32_p = ctypes.POINTER(ctypes.c_int32)
+            n_cyc = ctypes.c_int32(0)
+            rc = self._lib.vl_rho_atlas_build_i32(
+                ctypes.cast(f_arr.ctypes.data, c_i32_p),
+                n_states,
+                ctypes.cast(height.ctypes.data, c_i32_p),
+                ctypes.cast(entry.ctypes.data, c_i32_p),
+                ctypes.cast(cyc_id.ctypes.data, c_i32_p),
+                ctypes.cast(pos.ctypes.data, c_i32_p),
+                ctypes.byref(n_cyc),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_rho_atlas_build_i32 failed (rc={rc}).")
+            return height, entry, cyc_id, pos, int(n_cyc.value)
+
+        # Exact O(N) pure-Python fallback
+        f_list = f_arr.tolist()
+        if any(v < 0 or v >= n_states for v in f_list):
+            raise ValueError("Transition out of bounds in rho_atlas_build_i32.")
+        mark = bytearray(n_states)
+        h_l = [0] * n_states
+        e_l = [0] * n_states
+        c_l = [0] * n_states
+        p_l = [0] * n_states
+        next_cid = 0
+        for start in range(n_states):
+            if mark[start] == 2:
+                continue
+            path: list[int] = []
+            u = start
+            while mark[u] == 0:
+                mark[u] = 1
+                p_l[u] = len(path)
+                path.append(u)
+                u = f_list[u]
+            if mark[u] == 1:
+                cstart = p_l[u]
+                cid = next_cid
+                next_cid += 1
+                for off, v in enumerate(path[cstart:]):
+                    h_l[v] = 0
+                    e_l[v] = v
+                    c_l[v] = cid
+                    p_l[v] = off
+                    mark[v] = 2
+                ent = path[cstart]
+                for d_m1, v in enumerate(reversed(path[:cstart])):
+                    h_l[v] = d_m1 + 1
+                    e_l[v] = ent
+                    c_l[v] = cid
+                    p_l[v] = -1
+                    mark[v] = 2
+            else:
+                cid = c_l[u]
+                ent = e_l[u]
+                base_h = h_l[u]
+                for d_m1, v in enumerate(reversed(path)):
+                    h_l[v] = base_h + d_m1 + 1
+                    e_l[v] = ent
+                    c_l[v] = cid
+                    p_l[v] = -1
+                    mark[v] = 2
+        return (
+            np.asarray(h_l, dtype=np.int32),
+            np.asarray(e_l, dtype=np.int32),
+            np.asarray(c_l, dtype=np.int32),
+            np.asarray(p_l, dtype=np.int32),
+            next_cid,
+        )
 
 
 BRIDGE = NativeCoreBridge()

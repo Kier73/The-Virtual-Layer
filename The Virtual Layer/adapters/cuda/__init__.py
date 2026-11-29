@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import ctypes
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -71,10 +71,13 @@ def _ensure_cuda_cdll() -> ctypes.CDLL | None:
                     f'"{nvcc_exe}" --allow-unsupported-compiler -O3 --shared "{_CU_SRC}" -o "{out_lib}"\r\n',
                     encoding="utf-8",
                 )
-                res = subprocess.run([str(bat_file)], capture_output=True, text=True, timeout=90, cwd=str(_BUILD_DIR))
+                res = subprocess.run(
+                    [str(bat_file)], check=False, capture_output=True, text=True, timeout=90, cwd=str(_BUILD_DIR)
+                )
             else:
                 res = subprocess.run(
                     [nvcc_exe, "--allow-unsupported-compiler", "-O3", "--shared", str(_CU_SRC), "-o", str(out_lib)],
+                    check=False,
                     capture_output=True,
                     text=True,
                     timeout=90,
@@ -83,6 +86,7 @@ def _ensure_cuda_cdll() -> ctypes.CDLL | None:
         else:
             res = subprocess.run(
                 [nvcc_exe, "--allow-unsupported-compiler", "-O3", "--shared", "-Xcompiler", "-fPIC", str(_CU_SRC), "-o", str(out_lib)],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=90,
@@ -139,6 +143,9 @@ class CudaKernelBridge:
         lib.vl_cuda_release_arena.argtypes = []
         lib.vl_cuda_release_arena.restype = ctypes.c_int32
 
+        lib.vl_cuda_stream_pool_size.argtypes = []
+        lib.vl_cuda_stream_pool_size.restype = ctypes.c_int32
+
     def _query_device(self) -> dict[str, Any]:
         assert self._lib is not None
         name_buf = ctypes.create_string_buffer(128)
@@ -150,11 +157,13 @@ class CudaKernelBridge:
         )
         if cnt <= 0:
             return {"available": False}
+        pool_sz = int(self._lib.vl_cuda_stream_pool_size())
         return {
             "available": True,
             "compute_capability": f"{maj.value}.{min_v.value}",
             "device_count": int(cnt),
             "device_name": name_buf.value.decode("utf-8", errors="replace"),
+            "stream_pool_size": pool_sz,
             "vram_mib": int(vram.value // (1024 * 1024)),
         }
 

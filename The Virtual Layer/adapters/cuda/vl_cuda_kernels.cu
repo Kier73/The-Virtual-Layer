@@ -6,6 +6,7 @@
 //   3. Tile-streamed Associative Online Flash-Stream Log-Sum-Exp Monoid Reduction
 // ============================================================================
 
+#include <atomic>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <mutex>
@@ -22,6 +23,7 @@
 #define TILE_DIM 16
 #define FLASH_TILE_K 32
 #define MAX_GRID_DIM_2D 65535u
+#define VL_CUDA_NUM_STREAMS 4u
 
 __global__ void kernel_tiled_matmul_f32(
     size_t M,
@@ -228,17 +230,49 @@ static bool host_ranges_overlap(const void* a, size_t a_bytes, const void* b, si
     return (a0 < b0 + b_bytes) && (b0 < a0 + a_bytes);
 }
 
-// Persistent 256-byte-aligned device scratch arena avoiding repeated micro-call cudaMalloc/cudaFree overhead.
-// Guarded by g_arena_mutex across arena sizing, H2D transfer, kernel execution, sync, and D2H copy
-// so concurrent multi-threaded callers into CUDA_BRIDGE cannot race or corrupt shared device memory.
-static std::mutex g_arena_mutex;
-static uint8_t* g_arena_ptr = nullptr;
-static size_t g_arena_cap = 0;
+// Pool of independent non-blocking CUDA streams, each owning a 256-byte-aligned device scratch arena.
+// Concurrent host threads acquire free slots via try_lock() and execute H2D -> kernel -> D2H asynchronously
+// on distinct cudaStream_t instances with per-stream cudaStreamSynchronize (no global device sync barrier).
+struct CudaStreamSlot {
+    std::mutex mtx;
+    cudaStream_t stream = nullptr;
+    uint8_t* arena_ptr = nullptr;
+    size_t arena_cap = 0;
+};
 
-// Caller MUST hold g_arena_mutex and have bound device 0 via cudaSetDevice(0).
-static uint8_t* ensure_device_arena_locked(size_t total_bytes) {
-    if (total_bytes <= g_arena_cap && g_arena_ptr != nullptr) {
-        return g_arena_ptr;
+static CudaStreamSlot g_slots[VL_CUDA_NUM_STREAMS];
+static std::atomic<uint32_t> g_next_slot{0};
+
+struct SlotLease {
+    CudaStreamSlot* slot = nullptr;
+    std::unique_lock<std::mutex> lock;
+
+    SlotLease() {
+        uint32_t start = g_next_slot.fetch_add(1u, std::memory_order_relaxed) % VL_CUDA_NUM_STREAMS;
+        for (uint32_t i = 0; i < VL_CUDA_NUM_STREAMS; ++i) {
+            uint32_t idx = (start + i) % VL_CUDA_NUM_STREAMS;
+            std::unique_lock<std::mutex> candidate(g_slots[idx].mtx, std::try_to_lock);
+            if (candidate.owns_lock()) {
+                slot = &g_slots[idx];
+                lock = std::move(candidate);
+                return;
+            }
+        }
+        slot = &g_slots[start];
+        lock = std::unique_lock<std::mutex>(slot->mtx);
+    }
+};
+
+// Caller MUST hold slot->mtx and have bound device 0 via cudaSetDevice(0).
+static uint8_t* ensure_slot_ready_locked(CudaStreamSlot& slot, size_t total_bytes) {
+    if (slot.stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+    }
+    if (total_bytes <= slot.arena_cap && slot.arena_ptr != nullptr) {
+        return slot.arena_ptr;
     }
     size_t min_bytes = total_bytes < (1u << 20) ? (1u << 20) : total_bytes;
     size_t next_cap = 0;
@@ -250,32 +284,54 @@ static uint8_t* ensure_device_arena_locked(size_t total_bytes) {
         (void)cudaGetLastError();
         return nullptr;
     }
-    if (g_arena_ptr != nullptr) {
-        if (cudaFree(g_arena_ptr) != cudaSuccess) {
+    if (slot.arena_ptr != nullptr) {
+        (void)cudaStreamSynchronize(slot.stream);
+        if (cudaFree(slot.arena_ptr) != cudaSuccess) {
             (void)cudaGetLastError();
         }
     }
-    g_arena_ptr = new_ptr;
-    g_arena_cap = next_cap;
-    return g_arena_ptr;
+    slot.arena_ptr = new_ptr;
+    slot.arena_cap = next_cap;
+    return slot.arena_ptr;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_stream_pool_size(void) {
+    return (int32_t)VL_CUDA_NUM_STREAMS;
 }
 
 VL_CUDA_EXPORT int32_t vl_cuda_release_arena(void) {
-    std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (g_arena_ptr != nullptr) {
+    int32_t rc = 0;
+    for (uint32_t i = 0; i < VL_CUDA_NUM_STREAMS; ++i) {
+        std::lock_guard<std::mutex> lock(g_slots[i].mtx);
+        bool has_res = (g_slots[i].arena_ptr != nullptr) || (g_slots[i].stream != nullptr);
+        if (!has_res) continue;
         if (cudaSetDevice(0) != cudaSuccess) {
             (void)cudaGetLastError();
-            return -1;
+            rc = -1;
+            continue;
         }
-        uint8_t* ptr = g_arena_ptr;
-        g_arena_ptr = nullptr;
-        g_arena_cap = 0;
-        if (cudaFree(ptr) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return -1;
+        if (g_slots[i].stream != nullptr) {
+            (void)cudaStreamSynchronize(g_slots[i].stream);
+        }
+        if (g_slots[i].arena_ptr != nullptr) {
+            uint8_t* ptr = g_slots[i].arena_ptr;
+            g_slots[i].arena_ptr = nullptr;
+            g_slots[i].arena_cap = 0;
+            if (cudaFree(ptr) != cudaSuccess) {
+                (void)cudaGetLastError();
+                rc = -1;
+            }
+        }
+        if (g_slots[i].stream != nullptr) {
+            cudaStream_t st = g_slots[i].stream;
+            g_slots[i].stream = nullptr;
+            if (cudaStreamDestroy(st) != cudaSuccess) {
+                (void)cudaGetLastError();
+                rc = -1;
+            }
         }
     }
-    return 0;
+    return rc;
 }
 
 VL_CUDA_EXPORT int32_t vl_cuda_device_info(
@@ -331,35 +387,34 @@ VL_CUDA_EXPORT int32_t vl_cuda_tiled_matmul_f32(
     if (has_nonfinite_f32(h_A, elemsA) || has_nonfinite_f32(h_B, elemsB)) return -2;
 
     {
-        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
         if (cudaSetDevice(0) != cudaSuccess) {
             (void)cudaGetLastError();
             return -3;
         }
         (void)cudaGetLastError();
-        uint8_t* base = ensure_device_arena_locked(total_arena);
+        uint8_t* base = ensure_slot_ready_locked(slot, total_arena);
         if (!base) return -3;
 
         float* d_A = (float*)base;
         float* d_B = (float*)(base + alignA);
         float* d_C = (float*)(base + offC);
 
-        if (cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_B, h_B, bytesB, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -4;
         }
         dim3 block(TILE_DIM, TILE_DIM);
         dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
                   clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
-        kernel_tiled_matmul_f32<<<grid, block>>>(M, K, N, d_A, d_B, d_C);
-        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        kernel_tiled_matmul_f32<<<grid, block, 0, slot.stream>>>(M, K, N, d_A, d_B, d_C);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(h_C, d_C, bytesC, cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -5;
-        }
-        if (cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return -6;
         }
     }
     if (has_nonfinite_f32(h_C, elemsC)) return -2;
@@ -394,32 +449,31 @@ VL_CUDA_EXPORT int32_t vl_cuda_rms_norm_f32(
     }
 
     {
-        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
         if (cudaSetDevice(0) != cudaSuccess) {
             (void)cudaGetLastError();
             return -3;
         }
         (void)cudaGetLastError();
-        uint8_t* base = ensure_device_arena_locked(total_arena);
+        uint8_t* base = ensure_slot_ready_locked(slot, total_arena);
         if (!base) return -3;
 
         float* d_x = (float*)base;
         float* d_w = (float*)(base + off_w);
         float* d_out = (float*)(base + off_out);
 
-        if (cudaMemcpy(d_x, h_x, bytes_x, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_w, h_w, bytes_w, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpyAsync(d_x, h_x, bytes_x, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_w, h_w, bytes_w, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -4;
         }
-        kernel_rms_norm_f32<<<clamp_grid_dim(rows), 256>>>(rows, cols, d_x, d_w, eps, d_out);
-        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        kernel_rms_norm_f32<<<clamp_grid_dim(rows), 256, 0, slot.stream>>>(rows, cols, d_x, d_w, eps, d_out);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(h_out, d_out, bytes_x, cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -5;
-        }
-        if (cudaMemcpy(h_out, d_out, bytes_x, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return -6;
         }
     }
     if (has_nonfinite_f32(h_out, elems_x)) return -2;
@@ -457,33 +511,32 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
     if (has_nan_or_posinf_f32(h_scores, elems_sc) || has_nonfinite_f32(h_values, elems_val)) return -2;
 
     {
-        std::lock_guard<std::mutex> lock(g_arena_mutex);
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
         if (cudaSetDevice(0) != cudaSuccess) {
             (void)cudaGetLastError();
             return -3;
         }
         (void)cudaGetLastError();
-        uint8_t* base = ensure_device_arena_locked(total_arena);
+        uint8_t* base = ensure_slot_ready_locked(slot, total_arena);
         if (!base) return -3;
 
         float* d_sc = (float*)base;
         float* d_val = (float*)(base + off_val);
         float* d_out = (float*)(base + off_out);
 
-        if (cudaMemcpy(d_sc, h_scores, b_sc, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_val, h_values, b_val, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpyAsync(d_sc, h_scores, b_sc, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_val, h_values, b_val, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -4;
         }
         dim3 grid(clamp_grid_dim(Q), clamp_grid_dim((D + 255u) / 256u));
-        kernel_online_flash_reduce_f32<<<grid, 256>>>(Q, K_len, D, d_sc, d_val, d_out);
-        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        kernel_online_flash_reduce_f32<<<grid, 256, 0, slot.stream>>>(Q, K_len, D, d_sc, d_val, d_out);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(h_out, d_out, b_out, cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
             (void)cudaGetLastError();
             return -5;
-        }
-        if (cudaMemcpy(h_out, d_out, b_out, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return -6;
         }
     }
     if (has_nonfinite_f32(h_out, elems_out)) return -2;

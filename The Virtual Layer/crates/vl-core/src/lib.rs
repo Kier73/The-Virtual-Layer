@@ -2180,6 +2180,219 @@ pub unsafe extern "C" fn vl_online_flash_merge_f64(
 }
 
 // ============================================================================
+// 8. CKN-001 Causal Kernel Navigation: Rule 90 Frobenius & O(N) Rho-Orbit Atlas
+// ============================================================================
+
+/// Navigate 1D ring Rule 90 over `n_cells` binary cells by `steps` ticks in
+/// `O(popcount(steps) * n_cells)` XOR operations via Frobenius expansion
+/// `(S + S^{-1})^{2^k} = S^{2^k} + S^{-2^k}` in `GF(2)[S]`.
+///
+/// # Safety
+///
+/// `x0_ptr` and `out_ptr` must be non-null, valid for `n_cells` bytes, and
+/// non-overlapping. Every byte in `x0_ptr[..n_cells]` must be `0` or `1`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_rule90_navigate_u8(
+    x0_ptr: *const u8,
+    n_cells: usize,
+    steps: u64,
+    out_ptr: *mut u8,
+) -> i32 {
+    if n_cells == 0 || x0_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    let (Some((x_addr, x_bytes)), Some((o_addr, o_bytes))) = (
+        valid_slice_span(x0_ptr, n_cells),
+        valid_slice_span(out_ptr as *const u8, n_cells),
+    ) else {
+        return -1;
+    };
+    if ranges_overlap(o_addr, o_bytes, x_addr, x_bytes) {
+        return -1;
+    }
+    let x0 = slice::from_raw_parts(x0_ptr, n_cells);
+    if x0.iter().any(|&v| v > 1) {
+        return -2;
+    }
+    let out = slice::from_raw_parts_mut(out_ptr, n_cells);
+    if steps == 0 {
+        out.copy_from_slice(x0);
+        return 0;
+    }
+    let mut cur = x0.to_vec();
+    let mut nxt = vec![0u8; n_cells];
+    let mut rem = steps;
+    let mut shift = 1usize % n_cells;
+    while rem != 0 {
+        if (rem & 1) != 0 {
+            if shift == 0 {
+                // S^0 + S^0 = 0 mod 2
+                nxt.fill(0);
+            } else {
+                let comp = n_cells - shift;
+                // Left edge: i in 0..shift => i - shift wraps to i + comp
+                for i in 0..shift {
+                    let r_idx = if i + shift < n_cells {
+                        i + shift
+                    } else {
+                        i + shift - n_cells
+                    };
+                    nxt[i] = cur[i + comp] ^ cur[r_idx];
+                }
+                // Interior (branch-free, auto-vectorized): i in shift..comp
+                if shift < comp {
+                    let left_s = &cur[..comp - shift];
+                    let right_s = &cur[2 * shift..n_cells];
+                    let dst = &mut nxt[shift..comp];
+                    for ((d, &l), &r) in dst.iter_mut().zip(left_s.iter()).zip(right_s.iter()) {
+                        *d = l ^ r;
+                    }
+                }
+                // Right edge: i in max(shift, comp)..n_cells => i + shift wraps to i - comp
+                let r_start = if shift > comp { shift } else { comp };
+                for i in r_start..n_cells {
+                    nxt[i] = cur[i - shift] ^ cur[i - comp];
+                }
+            }
+            core::mem::swap(&mut cur, &mut nxt);
+        }
+        rem >>= 1;
+        if rem != 0 {
+            shift = (((shift as u128) * 2u128) % (n_cells as u128)) as usize;
+        }
+    }
+    out.copy_from_slice(&cur);
+    0
+}
+
+/// Build the exact functional-graph Rho-Orbit Atlas `(height, entry, cyc_id, pos)`
+/// for ANY deterministic finite map `f: [0, n_states) -> [0, n_states)` in a single
+/// non-recursive `O(n_states)` 3-color path pass.
+///
+/// # Safety
+///
+/// `f_ptr`, `height_out`, `entry_out`, `cyc_id_out`, `pos_out` must be valid,
+/// properly aligned for `n_states` `i32`s, with all output buffers mutually
+/// disjoint and disjoint from `f_ptr`. `n_cycles_out` must be a valid aligned
+/// `*mut i32` disjoint from all arrays.
+#[no_mangle]
+pub unsafe extern "C" fn vl_rho_atlas_build_i32(
+    f_ptr: *const i32,
+    n_states: usize,
+    height_out: *mut i32,
+    entry_out: *mut i32,
+    cyc_id_out: *mut i32,
+    pos_out: *mut i32,
+    n_cycles_out: *mut i32,
+) -> i32 {
+    if n_states == 0
+        || n_states > i32::MAX as usize
+        || f_ptr.is_null()
+        || height_out.is_null()
+        || entry_out.is_null()
+        || cyc_id_out.is_null()
+        || pos_out.is_null()
+        || n_cycles_out.is_null()
+    {
+        return -1;
+    }
+    let (
+        Some((fa, fb)),
+        Some((ha, hb)),
+        Some((ea, eb)),
+        Some((ca, cb)),
+        Some((pa, pb)),
+        Some((na, nb)),
+    ) = (
+        valid_slice_span(f_ptr, n_states),
+        valid_slice_span(height_out as *const i32, n_states),
+        valid_slice_span(entry_out as *const i32, n_states),
+        valid_slice_span(cyc_id_out as *const i32, n_states),
+        valid_slice_span(pos_out as *const i32, n_states),
+        valid_slice_span(n_cycles_out as *const i32, 1),
+    )
+    else {
+        return -1;
+    };
+    let outs = [(ha, hb), (ea, eb), (ca, cb), (pa, pb), (na, nb)];
+    for (i, &(oa, ob)) in outs.iter().enumerate() {
+        if ranges_overlap(oa, ob, fa, fb) {
+            return -1;
+        }
+        for &(pa2, pb2) in &outs[i + 1..] {
+            if ranges_overlap(oa, ob, pa2, pb2) {
+                return -1;
+            }
+        }
+    }
+
+    let f = slice::from_raw_parts(f_ptr, n_states);
+    let n_i32 = n_states as i32;
+    if f.iter().any(|&v| v < 0 || v >= n_i32) {
+        return -2;
+    }
+
+    let height = slice::from_raw_parts_mut(height_out, n_states);
+    let entry = slice::from_raw_parts_mut(entry_out, n_states);
+    let cyc_id = slice::from_raw_parts_mut(cyc_id_out, n_states);
+    let pos = slice::from_raw_parts_mut(pos_out, n_states);
+
+    let mut mark = vec![0u8; n_states];
+    let mut path: Vec<usize> = Vec::with_capacity(256);
+    let mut next_cid: i32 = 0;
+
+    for start in 0..n_states {
+        if mark[start] == 2 {
+            continue;
+        }
+        path.clear();
+        let mut u = start;
+        while mark[u] == 0 {
+            mark[u] = 1;
+            pos[u] = path.len() as i32;
+            path.push(u);
+            u = f[u] as usize;
+        }
+        if mark[u] == 1 {
+            // New cycle discovered starting at `cyc_start` inside `path`.
+            let cyc_start = pos[u] as usize;
+            let cid = next_cid;
+            next_cid += 1;
+            for (offset, &v) in path[cyc_start..].iter().enumerate() {
+                height[v] = 0;
+                entry[v] = v as i32;
+                cyc_id[v] = cid;
+                pos[v] = offset as i32;
+                mark[v] = 2;
+            }
+            let ent = path[cyc_start] as i32;
+            for (dist_minus_1, &v) in path[..cyc_start].iter().rev().enumerate() {
+                height[v] = (dist_minus_1 + 1) as i32;
+                entry[v] = ent;
+                cyc_id[v] = cid;
+                pos[v] = -1;
+                mark[v] = 2;
+            }
+        } else {
+            // Merged into an already-classified tail or cycle.
+            let cid = cyc_id[u];
+            let ent = entry[u];
+            let base_h = height[u];
+            for (dist_minus_1, &v) in path.iter().rev().enumerate() {
+                height[v] = base_h + (dist_minus_1 + 1) as i32;
+                entry[v] = ent;
+                cyc_id[v] = cid;
+                pos[v] = -1;
+                mark[v] = 2;
+            }
+        }
+    }
+
+    *n_cycles_out = next_cid;
+    0
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -2419,5 +2632,58 @@ mod tests {
             )
         };
         assert_eq!(rc_bad_id, -2);
+    }
+
+    #[test]
+    fn test_ckn001_rule90_and_rho_atlas_kernels() {
+        // Rule 90 Frobenius kernel parity against 137 direct steps on an odd ring (n = 97)
+        let n = 97usize;
+        let mut x0 = vec![0u8; n];
+        for (i, slot) in x0.iter_mut().enumerate() {
+            *slot = ((i * 37 + 11) % 3 == 0) as u8;
+        }
+        let mut ref_s = x0.clone();
+        for _ in 0..137 {
+            let mut nxt = vec![0u8; n];
+            for i in 0..n {
+                nxt[i] = ref_s[(i + n - 1) % n] ^ ref_s[(i + 1) % n];
+            }
+            ref_s = nxt;
+        }
+        let mut out = vec![0u8; n];
+        let rc = unsafe { vl_rule90_navigate_u8(x0.as_ptr(), n, 137, out.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert_eq!(out, ref_s);
+
+        // Rho-Orbit Atlas on 6-state graph: 0->1->2->3->1 (cycle 1,2,3; tail 0), 4->5->5 (fixed point 5; tail 4)
+        let f = [1i32, 2, 3, 1, 5, 5];
+        let mut h = [0i32; 6];
+        let mut e = [0i32; 6];
+        let mut c = [0i32; 6];
+        let mut p = [0i32; 6];
+        let mut n_cyc = 0i32;
+        let rc_rho = unsafe {
+            vl_rho_atlas_build_i32(
+                f.as_ptr(),
+                6,
+                h.as_mut_ptr(),
+                e.as_mut_ptr(),
+                c.as_mut_ptr(),
+                p.as_mut_ptr(),
+                &mut n_cyc as *mut i32,
+            )
+        };
+        assert_eq!(rc_rho, 0);
+        assert_eq!(n_cyc, 2);
+        assert_eq!(h, [1, 0, 0, 0, 1, 0]);
+        assert_eq!(e, [1, 1, 2, 3, 5, 5]);
+        assert_eq!(c[0], c[1]);
+        assert_eq!(c[1], c[2]);
+        assert_eq!(c[2], c[3]);
+        assert_eq!(c[4], c[5]);
+        assert_ne!(c[0], c[4]);
+        assert_eq!(p[0], -1);
+        assert_eq!(p[4], -1);
+        assert_eq!(p[5], 0);
     }
 }

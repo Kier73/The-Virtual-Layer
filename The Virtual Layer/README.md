@@ -14,44 +14,55 @@ Invariants enforced across all rings:
 
 ## Workspace Architecture
 
-- `crates/vl-core/` — Zero-dependency Rust native nucleus (`cdylib` + `rlib`): FIPS 180-4 SHA-256, Kleene $\mathcal{K}_3$, 128-bit dual-derivation LCG jumps, $O(1)$ reversible cubic shear jumps, AVX2 Four-Russians $\mathbb{F}_2$ bit-matrix powering + symmetric native byte-program executor, AVX2+FMA `vl_rms_norm_f32` & `vl_centered_rms_norm_f32`, OCP `F8_E4M3`+`UE8M0` dequantization, Birkhoff `Sinkhorn-Knopp` (`mHC`), and associative online Flash-Stream merges.
+- `crates/vl-core/` — Zero-dependency Rust native nucleus (`cdylib` + `rlib`, native on both Windows `vl_core.dll` and Linux/WSL2 `libvl_core.so`): FIPS 180-4 SHA-256, Kleene $\mathcal{K}_3$, 128-bit dual-derivation LCG jumps, $O(1)$ reversible cubic shear jumps, AVX2 Four-Russians $\mathbb{F}_2$ bit-matrix powering + symmetric native byte-program executor, FP64-widened AVX2 `vl_rms_norm_f32` & `vl_centered_rms_norm_f32`, OCP `F8_E4M3`+`UE8M0` dequantization, Birkhoff `Sinkhorn-Knopp` (`mHC`), atomic online Flash-Stream merges, `CKN-001` Rule 90 Frobenius navigation, and single-pass $O(N)$ Rho-Orbit Atlas construction.
 - `crates/vl-wasm/` — Import-free `wasm32-unknown-unknown` build (`WebAssembly.Module.imports(mod).length === 0`).
 - `crates/vl-cli/` — Native Rust selftest and symmetric GF(2) crossover benchmark CLI.
 - `python/vl/` — Acyclic zero-mandatory-dependency control plane:
   - `canonical.py`, `triad.py`, `data_ground.py`, `accel.py`
-  - `ground.py`, `law.py`, `signal.py`, `sheaf.py`
-  - `nonlinear.py` (`NCR-007` Boolean ANF Koopman pullback closure, `PFG-001` exact observable polynomial flow $p(U)h=0$ & representation-revision router, `GEOMETRY-FIRST-002` finite-field $\mathbb{F}_p$ Carleman subspace lift, Word32 reversible cubic shear & involutive Toffoli/Fredkin gates, `NOC-001` observer-first SwiGLU MLP cut, `SNC-001` exact rational ReLU hinge compiler)
+  - `ground.py`, `law.py` (6-rung certifier including Rung-5 `kreg` + `find_coordinate_gf2`), `signal.py`, `sheaf.py`
+  - `nonlinear.py` (`NCR-007`, `PFG-001`, `GEOMETRY-FIRST-002`, Word32 cubic shear & Toffoli/Fredkin, `NOC-001`, `SNC-001`)
+  - `causal_kernel.py` (`CKN-001` Tiers A–D: sparse Frobenius Rule 90 $10^{18}$-step jumps, zero-algebra $O(N)$ Rho-Orbit Atlas with inverse & `"never"` proofs, Tier C Putnam Guard ANF growth, Tier D Late-Binding Causal Stream Monoid)
+  - `symplectic.py` (`TCN-002` exact $\mathrm{SL}(2,\mathbb{F}_p)$ Weil/metaplectic quadratic Fourier transfer + BSGS inverse + `TCN-001` Theta-Cayley partial-observation discovery with permutation-null refusal)
+  - `hankel.py` (`PBG-005` exact-rational Hankel predictive law from black-box trace probes + infinite-horizon commutation audit)
   - `authority.py`, `fabric.py`, `transit.py`, `compiler.py`, `continuous.py`, `__main__.py`
 - `adapters/` — Domain & kernel substrates:
   - `linux_net/` — Linux kernel `SO_ATTACH_REUSEPORT_CBPF` (`FAB-008`), connected UDP projection (`PATH-GROUND-002`), `IP_RECVTTL` (`PATH-GROUND-004`), and `tc netem` preflight.
   - `rv32_boot/` — C11 + Python RV32IM VM with automatic basic-block Ground lifting (strictly separating pure $\mathbb{Z}/2^{32}\mathbb{Z}$ from pure $\mathbb{F}_2^{32}$), `SparseClock`, `ROPool` COW, and freestanding i386 Multiboot QEMU kernel (`vl-boot.elf`).
   - `algebra_sat/` — Four-Russians GF(2) byte compiler, dual Krylov quotient, proof-CRDT `Replica`, A17 `language-excluded` 2-SAT obstruction router, `MMG-001`, and `TSP-007`.
-  - `intelligence/` — Safetensors `HFR` range reader, `Qwen3`/`Qwen3-MoE`/`Llama`/`Qwen2`/`GLM4`/`DeepSeek-V4.1`/`GLM-5.3` realizers, rational `ErrorEnclosureCertificate`, `SHAPE-007/009` hybrid router, M1 `LoRAMorphism`, and `HostedModelSubagent`.
-  - `cuda/` — Optional `nvcc` CUDA 12.4 GPU kernels (`vl_cuda_kernels.cu`: 16x16 shared-memory tiled SGEMM, FP64-accumulated parallel RMSNorm, and tile-streamed associative Online Flash-Stream Monoid).
+  - `intelligence/` — Local & live HTTP `Range:` `BF16`/`F16`/`F32` Safetensors readers (`HttpSafetensorsRangeMemory` backed by E-CPU `PageSpace` CAS), `Qwen3`/`Qwen3-MoE`/`Llama`/`Qwen2`/`GLM4`/`DeepSeek-V4.1`/`GLM-5.3` realizers, rational `ErrorEnclosureCertificate`, `SHAPE-007/009/010` hybrid & adaptive 3D simplex laws, zero-training `compile_fsm_to_neural` + bit-exact `widen_block_dyadic` / `insert_identity_depth`, M1 `LoRAMorphism`, and `HostedModelSubagent`.
+  - `cuda/` — Optional `nvcc` CUDA 12.4 GPU kernels (`vl_cuda_kernels.cu`: 4-stream concurrent arena pool, 2D/1D grid-stride tiled SGEMM, FP64-accumulated parallel RMSNorm, and arbitrary-$D$ causal Online Flash-Stream Monoid).
 - `verifiers/` — Standalone zero-import verifiers (`audit.py` and `audit.mjs`).
-- `tests/` — Phase 0–6 verification suites.
+- `tests/` — Phase 0–7 verification suites.
 
-## Build, CLI & Verification Commands
+## Build, CLI Workbench & Verification Commands
 
 ```bash
 # 1. Build & test Rust native nucleus and import-free WASM module
-cargo test --manifest-path crates/vl-core/Cargo.toml
+cargo test --release --workspace
 cargo build --release -p vl-core -p vl-cli
 cargo build --release --target wasm32-unknown-unknown -p vl-wasm
+# (Linux / WSL2 native shared library, collision-free with Windows target/):
+cargo build --release --target-dir target/linux -p vl-core -p vl-cli
 
 # 2. Run standalone zero-import cross-language verifiers
 python verifiers/audit.py --selftest
 node verifiers/audit.mjs --selftest
 node verifiers/audit.mjs --verify-wasm target/wasm32-unknown-unknown/release/vl_wasm.wasm
 
-# 3. Run live Virtual Layer CLI & self-hosting dogfood pipeline
+# 3. Live Virtual Layer CLI Workbench
 PYTHONPATH="python:." python -m vl status
 PYTHONPATH="python:." python -m vl verify
 PYTHONPATH="python:." python -m vl dogfood
+PYTHONPATH="python:." python -m vl navigate-ca --cells 1000003 --steps 1000000000000000000
+PYTHONPATH="python:." python -m vl rho-atlas --bits 9
+PYTHONPATH="python:." python -m vl symplectic --p 257 --pattern 3,7,11 --steps 1000000000000000007
+PYTHONPATH="python:." python -m vl discover --seq 1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5 --jump 1000000000000000007
+PYTHONPATH="python:." python -m vl compile-fsm
+PYTHONPATH="python:." python -m vl inspect-hf --repo HuggingFaceTB/SmolLM2-135M
 
-# 4. Run complete Phases 0-6 verification suite (zero SyntaxWarnings)
-python -W error::SyntaxWarning -m pytest -v
+# 4. Run complete Phases 0-7 verification suite (zero warnings)
+python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -v
 
 # 5. (Linux / WSL2) Run C11 RV32IM lifter & QEMU i386 Multiboot bare-metal tests
-make -C adapters/rv32_boot test boot-test
+make -C adapters/rv32_boot clean test boot-test
 ```
