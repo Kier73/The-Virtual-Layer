@@ -492,3 +492,18 @@ def test_cuda_rtx_tiled_matmul_rmsnorm_and_flash_stream() -> None:
         max_diffs = list(pool.map(_worker_task, range(32)))
     assert len(max_diffs) == 32
     assert max(max_diffs) <= 1e-5
+
+    # 6. Grid-stride boundary > 65,535 blocks (M = 1,050,000 -> 65,625 tiles_M; rows = 70,000)
+    tall_a = np.linspace(-0.5, 0.5, 1_050_000, dtype=np.float32).reshape(1_050_000, 1)
+    tall_b = np.array([[2.5, -1.25]], dtype=np.float32)
+    tall_c = CUDA_BRIDGE.tiled_matmul_f32(tall_a, tall_b)
+    tall_ref = (tall_a.astype(np.float64) @ tall_b.astype(np.float64)).astype(np.float32)
+    assert tall_c.shape == (1_050_000, 2)
+    assert float(np.max(np.abs(tall_c - tall_ref))) <= 1e-6
+
+    tall_x = rng.standard_normal((70_000, 16)).astype(np.float32)
+    tall_w = rng.uniform(0.8, 1.2, size=(16,)).astype(np.float32)
+    tall_rms = CUDA_BRIDGE.rms_norm_f32(tall_x, tall_w, 1e-6)
+    tall_rms_ref = BRIDGE.rms_norm_f32(tall_x, tall_w, 1e-6)
+    assert float(np.max(np.abs(tall_rms - tall_rms_ref))) <= 1e-5
+    CUDA_BRIDGE.release_arena()

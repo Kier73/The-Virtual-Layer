@@ -21,6 +21,7 @@
 
 #define TILE_DIM 16
 #define FLASH_TILE_K 32
+#define MAX_GRID_DIM_2D 65535u
 
 __global__ void kernel_tiled_matmul_f32(
     size_t M,
@@ -33,29 +34,35 @@ __global__ void kernel_tiled_matmul_f32(
     __shared__ float sA[TILE_DIM][TILE_DIM];
     __shared__ float sB[TILE_DIM][TILE_DIM];
 
-    size_t row = (size_t)blockIdx.y * TILE_DIM + threadIdx.y;
-    size_t col = (size_t)blockIdx.x * TILE_DIM + threadIdx.x;
-
-    double acc = 0.0;
+    size_t tiles_M = (M + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_N = (N + TILE_DIM - 1) / TILE_DIM;
     size_t num_tiles = (K + TILE_DIM - 1) / TILE_DIM;
 
-    for (size_t t = 0; t < num_tiles; ++t) {
-        size_t a_col = t * TILE_DIM + threadIdx.x;
-        size_t b_row = t * TILE_DIM + threadIdx.y;
+    for (size_t tile_m = blockIdx.y; tile_m < tiles_M; tile_m += gridDim.y) {
+        size_t row = tile_m * TILE_DIM + threadIdx.y;
+        for (size_t tile_n = blockIdx.x; tile_n < tiles_N; tile_n += gridDim.x) {
+            size_t col = tile_n * TILE_DIM + threadIdx.x;
+            double acc = 0.0;
 
-        sA[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
-        sB[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
-        __syncthreads();
+            for (size_t t = 0; t < num_tiles; ++t) {
+                size_t a_col = t * TILE_DIM + threadIdx.x;
+                size_t b_row = t * TILE_DIM + threadIdx.y;
 
-        #pragma unroll
-        for (int k = 0; k < TILE_DIM; ++k) {
-            acc += (double)sA[threadIdx.y][k] * (double)sB[k][threadIdx.x];
+                sA[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
+                sB[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < TILE_DIM; ++k) {
+                    acc += (double)sA[threadIdx.y][k] * (double)sB[k][threadIdx.x];
+                }
+                __syncthreads();
+            }
+
+            if (row < M && col < N) {
+                C[row * N + col] = (float)acc;
+            }
         }
-        __syncthreads();
-    }
-
-    if (row < M && col < N) {
-        C[row * N + col] = (float)acc;
     }
 }
 
@@ -68,37 +75,38 @@ __global__ void kernel_rms_norm_f32(
     float* __restrict__ out
 ) {
     __shared__ double s_sum[256];
-    size_t r = blockIdx.x;
-    if (r >= rows) return;
-
     size_t tid = threadIdx.x;
-    const float* row_in = x + r * cols;
-    float* row_out = out + r * cols;
 
-    double local_sq = 0.0;
-    for (size_t c = tid; c < cols; c += blockDim.x) {
-        double v = (double)row_in[c];
-        local_sq += v * v;
-    }
-    s_sum[tid] = local_sq;
-    __syncthreads();
+    for (size_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float* row_in = x + r * cols;
+        float* row_out = out + r * cols;
 
-    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_sum[tid] += s_sum[tid + stride];
+        double local_sq = 0.0;
+        for (size_t c = tid; c < cols; c += blockDim.x) {
+            double v = (double)row_in[c];
+            local_sq += v * v;
+        }
+        s_sum[tid] = local_sq;
+        __syncthreads();
+
+        for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                s_sum[tid] += s_sum[tid + stride];
+            }
+            __syncthreads();
+        }
+
+        double scale = rsqrt(s_sum[0] / (double)cols + (double)eps);
+        float fscale = (float)scale;
+        for (size_t c = tid; c < cols; c += blockDim.x) {
+            row_out[c] = (row_in[c] * fscale) * w[c];
         }
         __syncthreads();
     }
-
-    double scale = rsqrt(s_sum[0] / (double)cols + (double)eps);
-    float fscale = (float)scale;
-    for (size_t c = tid; c < cols; c += blockDim.x) {
-        row_out[c] = (row_in[c] * fscale) * w[c];
-    }
 }
 
-// One thread per (q, d) with blockIdx = (q, d_tile) and threadIdx.x = d_local (256 threads/block),
-// supporting arbitrary head/latent dimension D >= 1 AND causal -Infinity masks without materializing softmax[Q, K_len]!
+// One thread per (q, d) with 2D grid-stride tiling over (Q, ceil(D/256)) and 256 threads/block,
+// supporting arbitrary Q, D >= 1 AND causal -Infinity masks without materializing softmax[Q, K_len]!
 __global__ void kernel_online_flash_reduce_f32(
     size_t Q,
     size_t K_len,
@@ -109,66 +117,69 @@ __global__ void kernel_online_flash_reduce_f32(
 ) {
     __shared__ float s_scores[FLASH_TILE_K];
 
-    size_t q = blockIdx.x;
     size_t tid = threadIdx.x;
-    size_t d = (size_t)blockIdx.y * 256 + tid;
-    if (q >= Q) return;
+    size_t tiles_D = (D + 255u) / 256u;
 
-    double m_acc = -INFINITY;
-    double l_acc = 0.0;
-    double o_acc = 0.0;
-    bool has_state = false;
+    for (size_t q = blockIdx.x; q < Q; q += gridDim.x) {
+        for (size_t d_tile = blockIdx.y; d_tile < tiles_D; d_tile += gridDim.y) {
+            size_t d = d_tile * 256u + tid;
+            double m_acc = -INFINITY;
+            double l_acc = 0.0;
+            double o_acc = 0.0;
+            bool has_state = false;
 
-    for (size_t k_base = 0; k_base < K_len; k_base += FLASH_TILE_K) {
-        size_t tile_len = (k_base + FLASH_TILE_K <= K_len) ? FLASH_TILE_K : (K_len - k_base);
-        if (tid < tile_len) {
-            s_scores[tid] = scores[q * K_len + k_base + tid];
-        }
-        __syncthreads();
-
-        if (d < D) {
-            // Compute tile monoid state (m_B, l_B, o_B), treating -Infinity as masked (weight 0)
-            double m_b = -INFINITY;
-            bool tile_has_unmasked = false;
-            for (size_t j = 0; j < tile_len; ++j) {
-                float sc_f = s_scores[j];
-                if (sc_f == -INFINITY) continue;
-                tile_has_unmasked = true;
-                double sc = (double)sc_f;
-                if (sc > m_b) m_b = sc;
-            }
-            if (tile_has_unmasked) {
-                double l_b = 0.0;
-                double o_b = 0.0;
-                for (size_t j = 0; j < tile_len; ++j) {
-                    float sc_f = s_scores[j];
-                    if (sc_f == -INFINITY) continue;
-                    double w = exp((double)sc_f - m_b);
-                    l_b += w;
-                    o_b += w * (double)values[(k_base + j) * D + d];
+            for (size_t k_base = 0; k_base < K_len; k_base += FLASH_TILE_K) {
+                size_t tile_len = (k_base + FLASH_TILE_K <= K_len) ? FLASH_TILE_K : (K_len - k_base);
+                if (tid < tile_len) {
+                    s_scores[tid] = scores[q * K_len + k_base + tid];
                 }
+                __syncthreads();
 
-                // Associative monoid merge: (m_acc, l_acc, o_acc) (x) (m_b, l_b, o_b)
-                if (!has_state) {
-                    m_acc = m_b;
-                    l_acc = l_b;
-                    o_acc = o_b;
-                    has_state = true;
-                } else {
-                    double m_new = (m_acc >= m_b) ? m_acc : m_b;
-                    double wa = exp(m_acc - m_new);
-                    double wb = exp(m_b - m_new);
-                    m_acc = m_new;
-                    l_acc = wa * l_acc + wb * l_b;
-                    o_acc = wa * o_acc + wb * o_b;
+                if (d < D) {
+                    // Compute tile monoid state (m_B, l_B, o_B), treating -Infinity as masked (weight 0)
+                    double m_b = -INFINITY;
+                    bool tile_has_unmasked = false;
+                    for (size_t j = 0; j < tile_len; ++j) {
+                        float sc_f = s_scores[j];
+                        if (sc_f == -INFINITY) continue;
+                        tile_has_unmasked = true;
+                        double sc = (double)sc_f;
+                        if (sc > m_b) m_b = sc;
+                    }
+                    if (tile_has_unmasked) {
+                        double l_b = 0.0;
+                        double o_b = 0.0;
+                        for (size_t j = 0; j < tile_len; ++j) {
+                            float sc_f = s_scores[j];
+                            if (sc_f == -INFINITY) continue;
+                            double w = exp((double)sc_f - m_b);
+                            l_b += w;
+                            o_b += w * (double)values[(k_base + j) * D + d];
+                        }
+
+                        // Associative monoid merge: (m_acc, l_acc, o_acc) (x) (m_b, l_b, o_b)
+                        if (!has_state) {
+                            m_acc = m_b;
+                            l_acc = l_b;
+                            o_acc = o_b;
+                            has_state = true;
+                        } else {
+                            double m_new = (m_acc >= m_b) ? m_acc : m_b;
+                            double wa = exp(m_acc - m_new);
+                            double wb = exp(m_b - m_new);
+                            m_acc = m_new;
+                            l_acc = wa * l_acc + wb * l_b;
+                            o_acc = wa * o_acc + wb * o_b;
+                        }
+                    }
                 }
+                __syncthreads();
+            }
+
+            if (d < D) {
+                out[q * D + d] = (l_acc > 0.0) ? (float)(o_acc / l_acc) : 0.0f;
             }
         }
-        __syncthreads();
-    }
-
-    if (d < D) {
-        out[q * D + d] = (l_acc > 0.0) ? (float)(o_acc / l_acc) : 0.0f;
     }
 }
 
@@ -187,6 +198,28 @@ static bool has_nan_or_posinf_f32(const float* buf, size_t n) {
     return false;
 }
 
+static bool checked_mul_size(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > (SIZE_MAX / a)) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool checked_add_size(size_t a, size_t b, size_t* out) {
+    if (b > (SIZE_MAX - a)) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool checked_align256(size_t n, size_t* out) {
+    if (n > (SIZE_MAX - 255u)) return false;
+    *out = (n + 255u) & ~((size_t)255u);
+    return true;
+}
+
+static unsigned int clamp_grid_dim(size_t blocks) {
+    return (blocks > (size_t)MAX_GRID_DIM_2D) ? MAX_GRID_DIM_2D : (unsigned int)blocks;
+}
+
 // Persistent 256-byte-aligned device scratch arena avoiding repeated micro-call cudaMalloc/cudaFree overhead.
 // Guarded by g_arena_mutex across arena sizing, H2D transfer, kernel execution, sync, and D2H copy
 // so concurrent multi-threaded callers into CUDA_BRIDGE cannot race or corrupt shared device memory.
@@ -194,22 +227,25 @@ static std::mutex g_arena_mutex;
 static uint8_t* g_arena_ptr = nullptr;
 static size_t g_arena_cap = 0;
 
-static size_t align256(size_t n) {
-    return (n + 255u) & ~((size_t)255u);
-}
-
 // Caller MUST hold g_arena_mutex and have bound device 0 via cudaSetDevice(0).
 static uint8_t* ensure_device_arena_locked(size_t total_bytes) {
     if (total_bytes <= g_arena_cap && g_arena_ptr != nullptr) {
         return g_arena_ptr;
     }
-    size_t next_cap = align256(total_bytes < (1u << 20) ? (1u << 20) : total_bytes);
+    size_t min_bytes = total_bytes < (1u << 20) ? (1u << 20) : total_bytes;
+    size_t next_cap = 0;
+    if (!checked_align256(min_bytes, &next_cap)) {
+        return nullptr;
+    }
     uint8_t* new_ptr = nullptr;
     if (cudaMalloc((void**)&new_ptr, next_cap) != cudaSuccess) {
+        (void)cudaGetLastError();
         return nullptr;
     }
     if (g_arena_ptr != nullptr) {
-        cudaFree(g_arena_ptr);
+        if (cudaFree(g_arena_ptr) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
     g_arena_ptr = new_ptr;
     g_arena_cap = next_cap;
@@ -219,10 +255,17 @@ static uint8_t* ensure_device_arena_locked(size_t total_bytes) {
 VL_CUDA_EXPORT int32_t vl_cuda_release_arena(void) {
     std::lock_guard<std::mutex> lock(g_arena_mutex);
     if (g_arena_ptr != nullptr) {
-        cudaSetDevice(0);
-        cudaFree(g_arena_ptr);
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -1;
+        }
+        uint8_t* ptr = g_arena_ptr;
         g_arena_ptr = nullptr;
         g_arena_cap = 0;
+        if (cudaFree(ptr) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -1;
+        }
     }
     return 0;
 }
@@ -236,10 +279,12 @@ VL_CUDA_EXPORT int32_t vl_cuda_device_info(
 ) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        (void)cudaGetLastError();
         return -1;
     }
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -2;
     }
     if (name_out && max_len > 0) {
@@ -261,35 +306,47 @@ VL_CUDA_EXPORT int32_t vl_cuda_tiled_matmul_f32(
     float* h_C
 ) {
     if (M == 0 || K == 0 || N == 0 || !h_A || !h_B || !h_C) return -1;
-    if (has_nonfinite_f32(h_A, M * K) || has_nonfinite_f32(h_B, K * N)) return -2;
-
-    size_t bytesA = M * K * sizeof(float);
-    size_t bytesB = K * N * sizeof(float);
-    size_t bytesC = M * N * sizeof(float);
-    size_t offB = align256(bytesA);
-    size_t offC = offB + align256(bytesB);
+    size_t elemsA = 0, elemsB = 0, elemsC = 0;
+    size_t bytesA = 0, bytesB = 0, bytesC = 0;
+    size_t alignA = 0, alignB = 0, alignC = 0, offC = 0, total_arena = 0;
+    if (!checked_mul_size(M, K, &elemsA) || !checked_mul_size(K, N, &elemsB) || !checked_mul_size(M, N, &elemsC) ||
+        !checked_mul_size(elemsA, sizeof(float), &bytesA) ||
+        !checked_mul_size(elemsB, sizeof(float), &bytesB) ||
+        !checked_mul_size(elemsC, sizeof(float), &bytesC) ||
+        !checked_align256(bytesA, &alignA) || !checked_align256(bytesB, &alignB) || !checked_align256(bytesC, &alignC) ||
+        !checked_add_size(alignA, alignB, &offC) || !checked_add_size(offC, alignC, &total_arena)) {
+        return -1;
+    }
+    if (has_nonfinite_f32(h_A, elemsA) || has_nonfinite_f32(h_B, elemsB)) return -2;
 
     std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) return -3;
-    uint8_t* base = ensure_device_arena_locked(offC + align256(bytesC));
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    uint8_t* base = ensure_device_arena_locked(total_arena);
     if (!base) return -3;
 
     float* d_A = (float*)base;
-    float* d_B = (float*)(base + offB);
+    float* d_B = (float*)(base + alignA);
     float* d_C = (float*)(base + offC);
 
     if (cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -4;
     }
     dim3 block(TILE_DIM, TILE_DIM);
-    dim3 grid((unsigned int)((N + TILE_DIM - 1) / TILE_DIM),
-              (unsigned int)((M + TILE_DIM - 1) / TILE_DIM));
+    dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
+              clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
     kernel_tiled_matmul_f32<<<grid, block>>>(M, K, N, d_A, d_B, d_C);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
         return -5;
     }
     if (cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -6;
     }
     return 0;
@@ -304,17 +361,28 @@ VL_CUDA_EXPORT int32_t vl_cuda_rms_norm_f32(
     float* h_out
 ) {
     if (rows == 0 || cols == 0 || !h_x || !h_w || !h_out) return -1;
-    if (!isfinite(eps) || eps < 0.0f || has_nonfinite_f32(h_x, rows * cols) || has_nonfinite_f32(h_w, cols)) {
+    size_t elems_x = 0, bytes_x = 0, bytes_w = 0;
+    size_t off_w = 0, align_w = 0, off_out = 0, total_arena = 0;
+    if (!checked_mul_size(rows, cols, &elems_x) ||
+        !checked_mul_size(elems_x, sizeof(float), &bytes_x) ||
+        !checked_mul_size(cols, sizeof(float), &bytes_w) ||
+        !checked_align256(bytes_w, &align_w) ||
+        !checked_align256(bytes_x, &off_w) ||
+        !checked_add_size(off_w, align_w, &off_out) ||
+        !checked_add_size(off_out, off_w, &total_arena)) {
+        return -1;
+    }
+    if (!isfinite(eps) || eps < 0.0f || has_nonfinite_f32(h_x, elems_x) || has_nonfinite_f32(h_w, cols)) {
         return -2;
     }
-    size_t bytes_x = rows * cols * sizeof(float);
-    size_t bytes_w = cols * sizeof(float);
-    size_t off_w = align256(bytes_x);
-    size_t off_out = off_w + align256(bytes_w);
 
     std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) return -3;
-    uint8_t* base = ensure_device_arena_locked(off_out + align256(bytes_x));
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    uint8_t* base = ensure_device_arena_locked(total_arena);
     if (!base) return -3;
 
     float* d_x = (float*)base;
@@ -323,13 +391,16 @@ VL_CUDA_EXPORT int32_t vl_cuda_rms_norm_f32(
 
     if (cudaMemcpy(d_x, h_x, bytes_x, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_w, h_w, bytes_w, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -4;
     }
-    kernel_rms_norm_f32<<<(unsigned int)rows, 256>>>(rows, cols, d_x, d_w, eps, d_out);
+    kernel_rms_norm_f32<<<clamp_grid_dim(rows), 256>>>(rows, cols, d_x, d_w, eps, d_out);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
         return -5;
     }
     if (cudaMemcpy(h_out, d_out, bytes_x, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -6;
     }
     return 0;
@@ -344,17 +415,31 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
     float* h_out
 ) {
     if (Q == 0 || K_len == 0 || D == 0 || !h_scores || !h_values || !h_out) return -1;
-    if (has_nan_or_posinf_f32(h_scores, Q * K_len) || has_nonfinite_f32(h_values, K_len * D)) return -2;
-
-    size_t b_sc = Q * K_len * sizeof(float);
-    size_t b_val = K_len * D * sizeof(float);
-    size_t b_out = Q * D * sizeof(float);
-    size_t off_val = align256(b_sc);
-    size_t off_out = off_val + align256(b_val);
+    size_t elems_sc = 0, elems_val = 0, elems_out = 0;
+    size_t b_sc = 0, b_val = 0, b_out = 0;
+    size_t off_val = 0, align_val = 0, align_out = 0, off_out = 0, total_arena = 0;
+    if (!checked_mul_size(Q, K_len, &elems_sc) ||
+        !checked_mul_size(K_len, D, &elems_val) ||
+        !checked_mul_size(Q, D, &elems_out) ||
+        !checked_mul_size(elems_sc, sizeof(float), &b_sc) ||
+        !checked_mul_size(elems_val, sizeof(float), &b_val) ||
+        !checked_mul_size(elems_out, sizeof(float), &b_out) ||
+        !checked_align256(b_sc, &off_val) ||
+        !checked_align256(b_val, &align_val) ||
+        !checked_align256(b_out, &align_out) ||
+        !checked_add_size(off_val, align_val, &off_out) ||
+        !checked_add_size(off_out, align_out, &total_arena)) {
+        return -1;
+    }
+    if (has_nan_or_posinf_f32(h_scores, elems_sc) || has_nonfinite_f32(h_values, elems_val)) return -2;
 
     std::lock_guard<std::mutex> lock(g_arena_mutex);
-    if (cudaSetDevice(0) != cudaSuccess) return -3;
-    uint8_t* base = ensure_device_arena_locked(off_out + align256(b_out));
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    uint8_t* base = ensure_device_arena_locked(total_arena);
     if (!base) return -3;
 
     float* d_sc = (float*)base;
@@ -363,14 +448,17 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
 
     if (cudaMemcpy(d_sc, h_scores, b_sc, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_val, h_values, b_val, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -4;
     }
-    dim3 grid((unsigned int)Q, (unsigned int)((D + 255u) / 256u));
+    dim3 grid(clamp_grid_dim(Q), clamp_grid_dim((D + 255u) / 256u));
     kernel_online_flash_reduce_f32<<<grid, 256>>>(Q, K_len, D, d_sc, d_val, d_out);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
         return -5;
     }
     if (cudaMemcpy(h_out, d_out, b_out, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
         return -6;
     }
     return 0;
