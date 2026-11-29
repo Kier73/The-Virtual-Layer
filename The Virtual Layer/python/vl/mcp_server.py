@@ -14,7 +14,8 @@ import sys
 from typing import Any, TextIO
 
 from vl.authority import AuthorityRefusedError
-from vl.daemon import VLDaemonClient, VLDaemonRuntime
+from vl.canonical import CanonicalError, parse_strict_json
+from vl.daemon import MAX_HTTP_BODY_BYTES, VLDaemonClient, VLDaemonRuntime
 from vl.ir import VLRouterError
 from vl.triad import EpistemicAdmissionError
 
@@ -269,13 +270,13 @@ class VLMcpServer:
                         "id": req_id,
                         "jsonrpc": "2.0",
                     }
-                except (AuthorityRefusedError, EpistemicAdmissionError, VLRouterError, ValueError) as exc:
+                except (AuthorityRefusedError, EpistemicAdmissionError, VLRouterError, CanonicalError, ValueError) as exc:
                     err_obj = {"error": str(exc), "refused": True}
                     return {
                         "id": req_id,
                         "jsonrpc": "2.0",
                         "result": {
-                            "content": [{"text": json.dumps(err_obj, sort_keys=True), "type": "text"}],
+                            "content": [{"text": json.dumps(err_obj, sort_keys=True, allow_nan=False), "type": "text"}],
                             "isError": True,
                             "structuredContent": err_obj,
                         },
@@ -321,24 +322,33 @@ class VLMcpServer:
             }
 
     def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
-        """Run newline-delimited JSON-RPC 2.0 MCP server loop over stdio until EOF."""
+        """Run newline-delimited strict JSON-RPC 2.0 MCP server loop over stdio until EOF."""
         in_stream = sys.stdin if stdin is None else stdin
         out_stream = sys.stdout if stdout is None else stdout
         for raw_line in in_stream:
+            if len(raw_line) > MAX_HTTP_BODY_BYTES:
+                resp: dict[str, Any] | None = {
+                    "error": {"code": -32700, "message": f"JSON-RPC message exceeds {MAX_HTTP_BODY_BYTES} byte limit."},
+                    "id": None,
+                    "jsonrpc": "2.0",
+                }
+                out_stream.write(json.dumps(resp, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n")
+                out_stream.flush()
+                continue
             line = raw_line.strip()
             if not line:
                 continue
             try:
-                msg = json.loads(line)
+                msg = parse_strict_json(line)
             except Exception as exc:
-                resp: dict[str, Any] | None = {
-                    "error": {"code": -32700, "message": f"JSON parse error: {exc}"},
+                resp = {
+                    "error": {"code": -32700, "message": f"Strict JSON parse error: {exc}"},
                     "id": None,
                     "jsonrpc": "2.0",
                 }
             else:
                 resp = self.handle_message(msg)
             if resp is not None:
-                out_stream.write(json.dumps(resp, separators=(",", ":"), sort_keys=True) + "\n")
+                out_stream.write(json.dumps(resp, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n")
                 out_stream.flush()
         return 0

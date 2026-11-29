@@ -29,6 +29,7 @@ from typing import Any
 GENESIS_DIGEST: str = "0" * 64
 MAX_SAFE_INTEGER: int = (1 << 53) - 1
 _INT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)\Z")
+_UINT_DEC_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,999})\Z")
 _RAT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)(?:/[1-9][0-9]*)?\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{16}\Z")
 
@@ -717,7 +718,9 @@ def audit_sheaf_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
             raise AuditError("delta0 index out of bounds.")
         entries.append((ri, ci, _parse_rat(val)))
 
-    consistent = bool(bundle["consistent"])
+    if type(bundle.get("consistent")) is not bool:
+        raise AuditError("Sheaf consistent field must be a JSON boolean.")
+    consistent = bundle["consistent"]
     if consistent:
         sec = [_parse_rat(v) for v in bundle["global_section"]]
         if len(sec) != n0:
@@ -1023,42 +1026,74 @@ def audit_pfg001_flow_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
 #     `vl.symplectic-ray.v1`)
 # ============================================================================
 
-def audit_vi_consensus_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+def audit_vi_consensus_bundle(
+    bundle: Mapping[str, Any],
+    *,
+    validator_public_keys: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     r"""Verify a Wedge B multi-VI sheaf-audited consensus bundle (`vl.vi-consensus.v1`):
     1. Canonical `bundle_digest`
-    2. Every participating VI agent's `vl.vi-claim.v1` digest and RFC 8032 Ed25519 signature
-    3. Embedded exact $\mathbb{Q}$ `CellularSheaf` $H^1$ section or Fredholm dual cocycle witness
-    4. Strict majority ($2q > N$) of honest agents
-    5. `consensus_manifest_digest` binding and embedded $2q > N$ Ed25519 quorum certificate
+    2. Strict uniqueness, sorting, and partition of `active_agents`, `honest_agents`, `quarantined_agents`
+       with strict majority ($2q > N$) of honest agents
+    3. Every participating VI agent's `vl.vi-claim.v1` digest and RFC 8032 Ed25519 signature, plus exact
+       value agreement (`honest` == `consensus_value`, `quarantined` != `consensus_value`)
+    4. Exact binding of the embedded $\mathbb{Q}$ `CellularSheaf` (`n0_dim`, `n1_dim`, `delta0`, `cochain_c`)
+       to the signed claims + $H^1$ section or Fredholm dual cocycle verification
+    5. `consensus_manifest_digest` binding, Ed25519-only multi-member $2q > N$ quorum certificate,
+       and `cas_epoch` == quorum proposal `slot`
     """
     if bundle.get("schema") != "vl.vi-consensus.v1":
         raise AuditError("Invalid VI consensus bundle schema.")
+    if bundle.get("decision") == "REFUSED_NO_QUORUM":
+        raise AuditError("Refused consensus round (REFUSED_NO_QUORUM) is not a certified consensus bundle.")
     body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
     exp_dg = domain_digest("vl.vi-consensus.v1", body)
     if bundle.get("bundle_digest") != exp_dg:
         raise AuditError("VI consensus bundle_digest mismatch.")
 
-    active = [str(a) for a in bundle["active_agents"]]
-    honest = [str(a) for a in bundle["honest_agents"]]
-    quarantined = [str(a) for a in bundle["quarantined_agents"]]
+    raw_active = bundle["active_agents"]
+    raw_honest = bundle["honest_agents"]
+    raw_quar = bundle["quarantined_agents"]
+    if not (isinstance(raw_active, list) and isinstance(raw_honest, list) and isinstance(raw_quar, list)):
+        raise AuditError("Agent lists must be JSON arrays.")
+    if any(type(a) is not str for a in raw_active + raw_honest + raw_quar):
+        raise AuditError("Agent IDs must be strings.")
+    active = list(raw_active)
+    honest = list(raw_honest)
+    quarantined = list(raw_quar)
+    if "__consensus_ref__" in active:
+        raise AuditError("Reserved agent_id '__consensus_ref__' forbidden.")
+    if len(set(active)) != len(active) or active != sorted(active):
+        raise AuditError("active_agents must be strictly sorted and unique.")
+    if len(set(honest)) != len(honest) or honest != sorted(honest):
+        raise AuditError("honest_agents must be strictly sorted and unique.")
+    if len(set(quarantined)) != len(quarantined) or quarantined != sorted(quarantined):
+        raise AuditError("quarantined_agents must be strictly sorted and unique.")
     if len(active) < 2 or len(honest) * 2 <= len(active):
         raise AuditError("VI consensus lacks strict majority (2q > N) of honest agents.")
-    if sorted(set(honest) | set(quarantined)) != sorted(active) or (set(honest) & set(quarantined)):
+    if sorted(set(honest) | set(quarantined)) != active or (set(honest) & set(quarantined)):
         raise AuditError("Honest and quarantined agents do not partition active_agents.")
 
-    pks = {str(k): str(v) for k, v in bundle["agent_public_keys"].items()}
+    raw_pks = bundle["agent_public_keys"]
+    if not isinstance(raw_pks, Mapping):
+        raise AuditError("agent_public_keys must be a JSON object.")
+    pks = {str(k): str(v) for k, v in raw_pks.items()}
+    if sorted(pks.keys()) != active:
+        raise AuditError("agent_public_keys must exactly match active_agents.")
+
     claims = list(bundle["claims"])
     if len(claims) != len(active):
         raise AuditError("Claim count must match active_agents.")
     seen_agents: set[str] = set()
+    claim_val_keys: dict[str, str] = {}
     for cl in claims:
-        if cl.get("schema") != "vl.vi-claim.v1":
+        if not isinstance(cl, Mapping) or cl.get("schema") != "vl.vi-claim.v1":
             raise AuditError("Invalid embedded VI claim schema.")
-        aid = str(cl["agent_id"])
-        if aid not in pks or aid in seen_agents:
+        aid = cl.get("agent_id")
+        if type(aid) is not str or aid not in pks or aid in seen_agents:
             raise AuditError(f"Unknown or duplicate claim agent {aid!r}.")
         seen_agents.add(aid)
-        if str(cl["topic"]) != str(bundle["topic"]):
+        if cl.get("topic") != bundle["topic"]:
             raise AuditError("Embedded claim topic mismatch.")
         cl_body = {
             "agent_id": aid,
@@ -1082,8 +1117,57 @@ def audit_vi_consensus_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         )
         if not verify_ed25519(pks[aid], sig_msg, str(cl.get("signature_hex", ""))):
             raise AuditError(f"Invalid Ed25519 signature on VI claim from {aid!r}.")
+        claim_val_keys[aid] = domain_digest("vl.vi-val.v1", cl["value"])
 
-    sheaf_res = audit_sheaf_bundle(bundle["sheaf_bundle"])
+    if seen_agents != set(active):
+        raise AuditError("Embedded claims do not cover exact active_agents set.")
+
+    # Verify honest/quarantined sets match actual signed claim values against consensus_value!
+    consensus_val_key = domain_digest("vl.vi-val.v1", bundle["consensus_value"])
+    for aid in honest:
+        if claim_val_keys[aid] != consensus_val_key:
+            raise AuditError(f"Honest agent {aid!r} signed claim disagrees with consensus_value!")
+    for aid in quarantined:
+        if claim_val_keys[aid] == consensus_val_key:
+            raise AuditError(f"Quarantined agent {aid!r} actually agreed with consensus_value!")
+
+    # Verify embedded CellularSheaf matches exact claim equivalence-class discrepancies over Q!
+    sheaf_b = bundle["sheaf_bundle"]
+    sheaf_res = audit_sheaf_bundle(sheaf_b)
+    if sheaf_b.get("modulus") is not None:
+        raise AuditError("VI consensus sheaf must be over exact Q (modulus=null).")
+    expected_consistent = len(quarantined) == 0
+    if bool(sheaf_res["consistent"]) != expected_consistent:
+        raise AuditError("Sheaf consistency disagrees with quarantined_agents emptiness.")
+    exp_decision = "CONSENSUS_CERTIFIED" if expected_consistent else "CONSENSUS_CERTIFIED_WITH_QUARANTINE"
+    if bundle.get("decision") != exp_decision:
+        raise AuditError("VI consensus decision disagrees with sheaf consistency.")
+
+    unique_val_keys = sorted(set(claim_val_keys.values()))
+    key_to_code = {k: idx for idx, k in enumerate(unique_val_keys)}
+    maj_code = key_to_code[consensus_val_key]
+    stalk_order = sorted(["__consensus_ref__", *active])
+    ref_col = stalk_order.index("__consensus_ref__")
+    exp_n0 = len(stalk_order)
+    exp_n1 = 2 * len(active)
+    if int(sheaf_b["n0_dim"]) != exp_n0 or int(sheaf_b["n1_dim"]) != exp_n1:
+        raise AuditError("Sheaf dimensions do not match active_agents graph.")
+    exp_delta0: list[list[Any]] = []
+    exp_c: list[str] = []
+    for i, u in enumerate(active):
+        u_col = stalk_order.index(u)
+        pair_cols = sorted(((ref_col, "-1"), (u_col, "1")), key=lambda item: item[0])
+        # ref->u edge (row 2*i)
+        for col_idx, coeff in pair_cols:
+            exp_delta0.append([2 * i, col_idx, coeff])
+        exp_c.append("0")
+        # obs->u edge (row 2*i + 1)
+        for col_idx, coeff in pair_cols:
+            exp_delta0.append([2 * i + 1, col_idx, coeff])
+        exp_c.append(str(key_to_code[claim_val_keys[u]] - maj_code))
+    if list(sheaf_b["delta0"]) != exp_delta0 or list(sheaf_b["cochain_c"]) != exp_c:
+        raise AuditError("Embedded sheaf_bundle delta0/cochain_c does not encode the verified VI claims!")
+
     exp_manifest_dg = domain_digest(
         "vl.vi-consensus-manifest.v1",
         {
@@ -1092,20 +1176,36 @@ def audit_vi_consensus_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
             "honest_agents": honest,
             "prev_state_digest": str(bundle["prev_state_digest"]),
             "quarantined_agents": quarantined,
-            "sheaf_consistent": bool(sheaf_res["consistent"]),
+            "sheaf_consistent": expected_consistent,
             "topic": str(bundle["topic"]),
         },
     )
     if bundle.get("consensus_manifest_digest") != exp_manifest_dg:
         raise AuditError("consensus_manifest_digest mismatch.")
 
+    cas_epoch = bundle.get("cas_epoch")
+    if type(cas_epoch) is not int or cas_epoch < 1:
+        raise AuditError("cas_epoch must be a positive integer.")
+
     q_cert = bundle["quorum_certificate"]
-    q_res = audit_quorum_certificate(q_cert)
+    q_mem = q_cert.get("membership", {})
+    if q_mem.get("signature_scheme") != "ed25519-rfc8032":
+        raise AuditError("VI consensus quorum_certificate must use ed25519-rfc8032.")
+    q_members = q_mem.get("member_ids", [])
+    if not isinstance(q_members, list) or len(q_members) < 2:
+        raise AuditError("VI consensus quorum_certificate requires >= 2 distinct Ed25519 validators.")
+    q_res = audit_quorum_certificate(
+        q_cert,
+        member_ids=(list(validator_public_keys.keys()) if validator_public_keys is not None else None),
+        member_public_keys=validator_public_keys,
+    )
     prop = q_cert["proposal"]
     if prop["state_manifest_digest"] != exp_manifest_dg:
         raise AuditError("Quorum proposal does not bind consensus_manifest_digest.")
     if prop["predecessor_manifest_digest"] != str(bundle["prev_state_digest"]):
         raise AuditError("Quorum proposal predecessor_manifest_digest mismatch.")
+    if int(prop["slot"]) != cas_epoch:
+        raise AuditError("Quorum proposal slot disagrees with cas_epoch.")
 
     return {
         "agents_verified": len(claims),
@@ -1125,30 +1225,35 @@ def audit_precision_enclosure_bundle(bundle: Mapping[str, Any]) -> dict[str, Any
     if bundle.get("bundle_digest") != exp_dg:
         raise AuditError("Precision enclosure bundle_digest mismatch.")
 
-    eps = _parse_rat(str(bundle["initial_error_radius"]))
+    eps = _parse_rat(bundle["initial_error_radius"])
     if eps < 0:
         raise AuditError("initial_error_radius must be >= 0.")
-    for st in bundle["steps"]:
-        lip = _parse_rat(str(st["lipschitz_upper"]))
-        eta = _parse_rat(str(st["local_error_radius"]))
+    steps_raw = bundle["steps"]
+    if not isinstance(steps_raw, list):
+        raise AuditError("Precision enclosure steps must be a list.")
+    for st in steps_raw:
+        lip = _parse_rat(st["lipschitz_upper"])
+        eta = _parse_rat(st["local_error_radius"])
         if lip < 0 or eta < 0:
             raise AuditError("Negative Lipschitz or local_error_radius.")
         eps = lip * eps + eta
-    term_eps = _parse_rat(str(bundle["terminal_error_radius"]))
+    term_eps = _parse_rat(bundle["terminal_error_radius"])
     if term_eps < eps:
         raise AuditError("Declared terminal_error_radius under-approximates propagated bound!")
 
-    obs_gap = _parse_rat(str(bundle["observed_gap"]))
-    diff_n = _parse_rat(str(bundle["rival_diff_norm_upper"]))
-    head_p = _parse_rat(str(bundle["rival_head_perturbation_upper"]))
-    if diff_n < 0 or head_p < 0:
-        raise AuditError("Negative norm or head perturbation bound.")
+    obs_gap = _parse_rat(bundle["observed_gap"])
+    diff_n = _parse_rat(bundle["rival_diff_norm_upper"])
+    head_p = _parse_rat(bundle["rival_head_perturbation_upper"])
+    if obs_gap < 0 or diff_n < 0 or head_p < 0:
+        raise AuditError("Negative observed_gap, norm, or head perturbation bound.")
     expected_margin = obs_gap - diff_n * term_eps - head_p
-    declared_margin = _parse_rat(str(bundle["certified_lower_margin"]))
+    declared_margin = _parse_rat(bundle["certified_lower_margin"])
     if declared_margin != expected_margin:
         raise AuditError("certified_lower_margin mismatch with exact rational formula.")
     expected_inv = expected_margin > 0
-    if bool(bundle["certified_invariant"]) != expected_inv:
+    if type(bundle.get("certified_invariant")) is not bool:
+        raise AuditError("certified_invariant must be a JSON boolean.")
+    if bundle["certified_invariant"] != expected_inv:
         raise AuditError("certified_invariant flag disagrees with sign of certified_lower_margin.")
     expected_dec = "CERTIFIED_TOP1_INVARIANT" if expected_inv else "AMBIGUOUS_MARGIN_ESCALATE"
     if bundle.get("decision") != expected_dec:
@@ -1176,16 +1281,17 @@ def audit_symplectic_ray_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     exp_dg = domain_digest("vl.symplectic-ray.v1", body)
     if bundle.get("receipt_digest") != exp_dg:
         raise AuditError("Symplectic receipt_digest mismatch.")
-    p = int(bundle["field_modulus"])
-    if p < 3 or not _is_prime_audit(p):
-        raise AuditError("field_modulus must be an odd prime.")
-    raw_steps = str(bundle["steps_decimal"])
-    if not raw_steps.isdigit() or len(raw_steps) > 1000:
-        raise AuditError("Invalid steps_decimal.")
-    steps = int(raw_steps)
-    pattern = [int(a) % p for a in bundle["pattern"]]
-    if not pattern or len(pattern) > 256:
+    p = bundle["field_modulus"]
+    if type(p) is not int or p < 3 or not _is_prime_audit(p):
+        raise AuditError("field_modulus must be an odd prime integer.")
+    raw_steps = bundle["steps_decimal"]
+    if type(raw_steps) is not str or _UINT_DEC_RE.fullmatch(raw_steps) is None:
+        raise AuditError("Invalid canonical steps_decimal.")
+    steps = int(raw_steps, 10)
+    raw_pat = bundle["pattern"]
+    if not isinstance(raw_pat, list) or not raw_pat or len(raw_pat) > 256 or any(type(a) is not int for a in raw_pat):
         raise AuditError("Invalid symplectic pattern.")
+    pattern = [a % p for a in raw_pat]
 
     def _step_m(a: int) -> tuple[tuple[int, int], tuple[int, int]]:
         return ((0, p - 1), (1, (-2 * a) % p))
@@ -1211,7 +1317,10 @@ def audit_symplectic_ray_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         raise AuditError("SL(2, F_p) recomputed matrix mismatch.")
     if (power[0][0] * power[1][1] - power[0][1] * power[1][0]) % p != 1:
         raise AuditError("Symplectic matrix determinant != 1 mod p.")
-    src = int(bundle["source"]) % p
+    raw_src = bundle["source"]
+    if type(raw_src) is not int:
+        raise AuditError("Symplectic source must be an integer.")
+    src = raw_src % p
     ray = bundle["ray"]
     if power[0][1] % p == 0:
         exp_ray = {"a": None, "b": None, "global_phase": "unobserved", "kind": "delta", "p": p, "site": (power[0][0] * src) % p}

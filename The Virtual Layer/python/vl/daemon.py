@@ -17,18 +17,20 @@ from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
-from vl.canonical import parse_strict_json
+from vl.canonical import CanonicalError, parse_strict_json
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
@@ -37,6 +39,7 @@ from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
+_ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
 
 
 def _ensure_workspace_root() -> None:
@@ -200,7 +203,7 @@ class VLDaemonRuntime:
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
-            tf.write(json.dumps(bundle))
+            tf.write(json.dumps(bundle, allow_nan=False))
             tmp_path = Path(tf.name)
         try:
             proc = subprocess.run(
@@ -239,7 +242,7 @@ class VLDaemonHTTPServer:
                 return  # Keep stdout/stderr clean during daemon & MCP operation
 
             def _send_json(self, status_code: int, payload: Mapping[str, Any]) -> None:
-                raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+                raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -247,11 +250,21 @@ class VLDaemonHTTPServer:
                 self.wfile.write(raw)
 
             def _read_json_body(self) -> dict[str, Any]:
-                cl_str = self.headers.get("Content-Length", "0")
-                cl = int(cl_str) if cl_str.isdigit() else 0
-                if cl < 0 or cl > MAX_HTTP_BODY_BYTES:
+                if self.headers.get("Transfer-Encoding"):
+                    raise VLRouterError("Transfer-Encoding is not supported; supply exact Content-Length.")
+                cl_raw = self.headers.get("Content-Length")
+                if cl_raw is None:
+                    cl = 0
+                else:
+                    cl_str = cl_raw.strip()
+                    if _ASCII_UINT_RE.fullmatch(cl_str) is None:
+                        raise VLRouterError(f"Malformed Content-Length header {cl_raw!r}.")
+                    cl = int(cl_str, 10)
+                if cl > MAX_HTTP_BODY_BYTES:
                     raise VLRouterError(f"Request body {cl} bytes exceeds limit {MAX_HTTP_BODY_BYTES}.")
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                if cl > 0 and len(raw) != cl:
+                    raise VLRouterError(f"Truncated request body: expected {cl} bytes, got {len(raw)}.")
                 doc = parse_strict_json(raw)
                 if not isinstance(doc, dict):
                     raise VLRouterError("HTTP JSON request body must be an object.")
@@ -270,13 +283,13 @@ class VLDaemonHTTPServer:
                         dg = path[len("/v1/pages/"):]
                         self._send_json(200, rt.get_page_b64(dg))
                     elif path.startswith("/v1/vi/claims/"):
-                        topic = path[len("/v1/vi/claims/"):]
+                        topic = urllib.parse.unquote(path[len("/v1/vi/claims/"):])
                         self._send_json(200, rt.get_vi_topic_claims(topic))
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -303,7 +316,7 @@ class VLDaemonHTTPServer:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -320,26 +333,38 @@ class VLDaemonHTTPServer:
     def base_url(self) -> str:
         return f"http://{self.host}:{self.bound_port}"
 
+    def bind(self) -> str:
+        if self._httpd is None:
+            self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        return self.base_url
+
     def start_background(self) -> str:
-        if self._httpd is not None:
+        if self._thread is not None and self._thread.is_alive():
             return self.base_url
-        self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        self.bind()
+        assert self._httpd is not None
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
 
     def serve_forever(self) -> None:
-        self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        self.bind()
+        httpd = self._httpd
+        assert httpd is not None
         try:
-            self._httpd.serve_forever()
+            httpd.serve_forever()
         finally:
-            self._httpd.server_close()
+            httpd.server_close()
+            if self._httpd is httpd:
+                self._httpd = None
 
     def stop(self) -> None:
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            if self._thread is not None and self._thread.is_alive():
+                httpd.shutdown()
+            httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
@@ -399,7 +424,7 @@ class VLDaemonClient:
         return self._req("GET", "/v1/vi/agents")
 
     def get_vi_topic_claims(self, topic: str) -> dict[str, Any]:
-        return self._req("GET", f"/v1/vi/claims/{topic}")
+        return self._req("GET", f"/v1/vi/claims/{urllib.parse.quote(topic, safe='')}")
 
     def run_vi_inference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/vi/infer", payload)

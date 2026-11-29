@@ -164,7 +164,7 @@ class CudaKernelBridge:
             lib.vl_cuda_weight_free_all.restype = ctypes.c_int32
 
             lib.vl_cuda_linear_resident.argtypes = [
-                ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_uint64, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
             ]
             lib.vl_cuda_linear_resident.restype = ctypes.c_int32
 
@@ -306,11 +306,14 @@ class CudaKernelBridge:
         if not self.supports_resident_weights or self._lib is None:
             raise RuntimeError("CUDA resident weight substrate unavailable.")
         x_arr = np.ascontiguousarray(x_mk, dtype=np.float32)
-        if x_arr.ndim != 2 or x_arr.shape[0] == 0 or x_arr.shape[1] == 0:
-            raise ValueError("x_mk must be non-empty 2D float32 array [M, K].")
-        m_rows = int(x_arr.shape[0])
-        out = np.empty((m_rows, int(n_out)), dtype=np.float32)
-        rc = self._lib.vl_cuda_linear_resident(ctypes.c_uint64(handle), m_rows, x_arr.ctypes.data, out.ctypes.data)
+        if x_arr.ndim != 2 or x_arr.shape[0] == 0 or x_arr.shape[1] == 0 or int(n_out) <= 0:
+            raise ValueError("x_mk must be non-empty 2D float32 array [M, K] and n_out must be > 0.")
+        m_rows, k_in = int(x_arr.shape[0]), int(x_arr.shape[1])
+        n_dim = int(n_out)
+        out = np.empty((m_rows, n_dim), dtype=np.float32)
+        rc = self._lib.vl_cuda_linear_resident(
+            ctypes.c_uint64(handle), m_rows, k_in, n_dim, x_arr.ctypes.data, out.ctypes.data
+        )
         if rc != 0:
             raise ValueError(f"vl_cuda_linear_resident failed (rc={rc}).")
         return out

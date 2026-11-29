@@ -16,12 +16,15 @@ where $\mathcal{A}(Q)$ automatically probes incoming streams, programs, sequence
 from __future__ import annotations
 
 from array import array
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -50,6 +53,9 @@ from vl.triad import EpistemicStatus
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 GF2_COLD_CROSSOVER_CYCLES: int = 160
 MAX_CA_FALLBACK_CELL_STEPS: int = 2_000_000
+MAX_GF2_FALLBACK_OPS: int = 5_000_000
+MAX_VM_REG_BITS: int = 11
+DEFAULT_MAX_CACHE_ENTRIES: int = 64
 
 
 class VLRouterError(ValueError):
@@ -203,6 +209,7 @@ class VLRouter:
         structural_memory: StructuralMemory | None = None,
         hypervisor: ReceiverHypervisor | None = None,
         effect_ledger: EffectLedger | None = None,
+        max_cache_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
     ) -> None:
         self.page_space: PageSpace = page_space if page_space is not None else PageSpace()
         self.memory: StructuralMemory = structural_memory if structural_memory is not None else StructuralMemory()
@@ -221,8 +228,48 @@ class VLRouter:
             )
         )
         self.effect_ledger = effect_ledger
-        self._rho_cache: dict[str, RhoOrbitAtlas] = {}
-        self._gf2_mem_cache: dict[str, Any] = {}
+        self._cache_lock = threading.RLock()
+        self._max_cache_entries = max(1, int(max_cache_entries))
+        self._rho_cache: OrderedDict[str, RhoOrbitAtlas] = OrderedDict()
+        self._gf2_mem_cache: OrderedDict[str, Any] = OrderedDict()
+
+    def _lru_get(self, cache: OrderedDict[str, Any], key: str) -> Any | None:
+        with self._cache_lock:
+            if key not in cache:
+                return None
+            cache.move_to_end(key)
+            return cache[key]
+
+    def _lru_put(self, cache: OrderedDict[str, Any], key: str, value: Any) -> None:
+        with self._cache_lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            while len(cache) > self._max_cache_entries:
+                cache.popitem(last=False)
+
+    @staticmethod
+    def _require_certified_allow(
+        hv: ReceiverHypervisor,
+        *,
+        task: VLTask,
+        ground_fingerprint: str,
+        cost: NavigationCostVector,
+        label: str,
+    ) -> str:
+        verdict = hv.evaluate(
+            proposal_id=task.task_id,
+            ground_fingerprint=ground_fingerprint,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+            cost=cost,
+        )
+        if verdict.decision != "ALLOW":
+            raise AuthorityRefusedError(f"Hypervisor refused {label}: {verdict.reason}")
+        return verdict.decision
+
+    @staticmethod
+    def _require_within_ceiling(hv: ReceiverHypervisor, cost: NavigationCostVector, label: str) -> None:
+        if not cost.within_ceilings(hv.cost_ceiling):
+            raise AuthorityRefusedError(f"Hypervisor refused {label}: Cost vector exceeds receiver budget ceiling")
 
     def _effective_hypervisor(self, task: VLTask) -> ReceiverHypervisor:
         if task.cost_ceiling is None:
@@ -503,7 +550,10 @@ class VLRouter:
         import numpy as np
 
         if "initial_bits" in p:
-            init_bits = [int(b) & 1 for b in p["initial_bits"]]
+            raw_bits = p["initial_bits"]
+            if not isinstance(raw_bits, Sequence) or isinstance(raw_bits, (str, bytes)) or len(raw_bits) == 0:
+                raise VLRouterError("initial_bits must be a non-empty sequence of bits.")
+            init_bits = [int(b) & 1 for b in raw_bits]
             x0 = np.asarray(init_bits, dtype=np.uint8)
         else:
             cells = int(p.get("cells", 1009))
@@ -607,6 +657,7 @@ class VLRouter:
         out_bits = _step_elementary_ca([int(v) for v in x0.tolist()], rule, steps)
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, work)), bytes_moved=float(n_cells))
+        self._require_within_ceiling(hv, cost, "ca_navigate fallback")
         return VLRouteReceipt(
             task_id=task.task_id,
             task_digest=task.task_digest,
@@ -640,30 +691,48 @@ class VLRouter:
 
         if "vm_reg_bits" in p:
             bits = int(p["vm_reg_bits"])
+            if not (1 <= bits <= MAX_VM_REG_BITS):
+                raise VLRouterError(f"vm_reg_bits must be in 1..{MAX_VM_REG_BITS}.")
             sig_key = domain_digest("vl.sig.rho.vm.v1", {"vm_reg_bits": bits})
-            cache_hit = sig_key in self._rho_cache
-            if not cache_hit:
+            atlas = self._lru_get(self._rho_cache, sig_key)
+            cache_hit = atlas is not None
+            if atlas is None:
                 f_map, obs_mod = build_ckn_nonlinear_vm_map(reg_bits=bits)
-                self._rho_cache[sig_key] = RhoOrbitAtlas.build(f_map, observer_mask=obs_mod - 1)
-            atlas = self._rho_cache[sig_key]
+                atlas = RhoOrbitAtlas.build(f_map, observer_mask=obs_mod - 1)
+                self._lru_put(self._rho_cache, sig_key, atlas)
         else:
-            f_list = [int(v) for v in p["f_next"]]
+            raw_f = p.get("f_next")
+            if not isinstance(raw_f, Sequence) or isinstance(raw_f, (str, bytes)) or len(raw_f) == 0:
+                raise VLRouterError("finite_map_navigate requires non-empty integer sequence 'f_next'.")
+            f_list = [int(v) for v in raw_f]
+            n_st = len(f_list)
+            if any(not (0 <= v < n_st) for v in f_list):
+                raise VLRouterError(f"f_next values must lie in [0, {n_st}).")
             obs_mask = None if p.get("observer_mask") is None else int(p["observer_mask"])
             sig_key = domain_digest("vl.sig.rho.map.v1", {"f_next": f_list, "observer_mask": obs_mask})
-            cache_hit = sig_key in self._rho_cache
-            if not cache_hit:
-                self._rho_cache[sig_key] = RhoOrbitAtlas.build(np.asarray(f_list, dtype=np.int32), observer_mask=obs_mask)
-            atlas = self._rho_cache[sig_key]
+            atlas = self._lru_get(self._rho_cache, sig_key)
+            cache_hit = atlas is not None
+            if atlas is None:
+                atlas = RhoOrbitAtlas.build(np.asarray(f_list, dtype=np.int32), observer_mask=obs_mask)
+                self._lru_put(self._rho_cache, sig_key, atlas)
 
-        ground_fp = self._admit_ground(
-            f"rho.atlas.{sig_key[:12]}",
-            law_family="fgraph",
-            status=EpistemicStatus.CERTIFIED_GROUND,
-            spec=atlas.summary(),
-            signature_key=sig_key,
-        )
+        cached_mem = self._find_cached_ground(sig_key)
+        if cached_mem is not None:
+            ground_fp = str(cached_mem[1]["digest"])
+        else:
+            ground_fp = self._admit_ground(
+                f"rho.atlas.{sig_key[:12]}",
+                law_family="fgraph",
+                status=EpistemicStatus.CERTIFIED_GROUND,
+                spec=atlas.summary(),
+                signature_key=sig_key,
+            )
         state0 = int(p.get("state0", 0))
+        if not (0 <= state0 < atlas.n_states):
+            raise VLRouterError(f"state0 {state0} out of range [0, {atlas.n_states}).")
         steps = None if p.get("steps") is None else int(p["steps"])
+        if steps is not None and steps < 0:
+            raise VLRouterError("steps must be >= 0.")
         target_obs = None if p.get("target_obs") is None else int(p["target_obs"])
         fwd = atlas.forward(state0, steps) if steps is not None else None
         hit = atlas.first_hit(state0, target_obs) if target_obs is not None else None
@@ -735,7 +804,7 @@ class VLRouter:
 
         sig_key = domain_digest("vl.sig.gf2.v1", {"ops": ops_spec, "size_bytes": size_bytes})
         cached_rec = self._find_cached_ground(sig_key)
-        compiled: CompiledGf2Ground | None = self._gf2_mem_cache.get(sig_key)
+        compiled: CompiledGf2Ground | None = self._lru_get(self._gf2_mem_cache, sig_key)
 
         # Rehydrate CompiledGf2Ground from DiskPageSpace across sessions if previously compiled!
         if compiled is None and cached_rec is not None:
@@ -750,7 +819,7 @@ class VLRouter:
                 b_arr = array("Q")
                 b_arr.frombytes(b_raw)
                 compiled = CompiledGf2Ground(size_bytes, int(spec["n_words"]), a_arr, b_arr)
-                self._gf2_mem_cache[sig_key] = compiled
+                self._lru_put(self._gf2_mem_cache, sig_key, compiled)
 
         if compiled is not None:
             out_bytes = compiled.jump(raw_in, cycles)
@@ -790,6 +859,9 @@ class VLRouter:
             cost = NavigationCostVector(
                 latency_ms=elapsed_ms, compute_ops=float(max(1, cycles * len(byte_ops))), bytes_moved=float(size_bytes)
             )
+            dec = self._require_certified_allow(
+                hv, task=task, ground_fingerprint=sig_key, cost=cost, label="gf2_program"
+            )
             return VLRouteReceipt(
                 task_id=task.task_id,
                 task_digest=task.task_digest,
@@ -800,24 +872,54 @@ class VLRouter:
                 lift_applied=False,
                 cache_hit=False,
                 epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-                hypervisor_decision="ALLOW",
+                hypervisor_decision=dec,
                 ground_fingerprint=None,
                 cost_vector=cost.to_dict(),
                 result={"crossover_threshold": GF2_COLD_CROSSOVER_CYCLES, "cycles": cycles, "output_hex": out_bytes.hex()},
             )
 
-        # Try GF(2) lift; if non-affine (e.g. `add_const`), refuse lift cleanly and fall back to exact execution!
+        # Try GF(2) lift; if non-affine (e.g. `add_const`), refuse lift cleanly and fall back to bounded exact execution!
         try:
             compiled = compile_gf2_byte_ground(prog)
         except UnsupportedGroundError as exc:
+            est_ops = cycles * max(1, len(byte_ops))
+            if est_ops > MAX_GF2_FALLBACK_OPS:
+                elapsed_ms = (time.perf_counter() - t0) * 1e3
+                cost = NavigationCostVector(
+                    latency_ms=elapsed_ms,
+                    compute_ops=float(est_ops),
+                    bytes_moved=float(size_bytes),
+                    fallback_risk=1.0,
+                )
+                return VLRouteReceipt(
+                    task_id=task.task_id,
+                    task_digest=task.task_digest,
+                    requested_kind=task.kind,
+                    resolved_kind=resolved,
+                    route_chosen="refused:gf2_non_affine_over_budget",
+                    backend_used="none",
+                    lift_applied=False,
+                    cache_hit=False,
+                    epistemic_status=EpistemicStatus.OBSERVED.value,
+                    hypervisor_decision="REFUSE",
+                    ground_fingerprint=None,
+                    cost_vector=cost.to_dict(),
+                    result={
+                        "cycles": cycles,
+                        "lift_refusal_reason": str(exc),
+                        "max_fallback_ops": MAX_GF2_FALLBACK_OPS,
+                        "required_ops": est_ops,
+                    },
+                )
             out_bytes = prog.execute(raw_in, cycles=cycles)
             elapsed_ms = (time.perf_counter() - t0) * 1e3
             cost = NavigationCostVector(
                 latency_ms=elapsed_ms,
-                compute_ops=float(max(1, cycles * len(byte_ops))),
+                compute_ops=float(max(1, est_ops)),
                 bytes_moved=float(size_bytes),
                 fallback_risk=0.1,
             )
+            self._require_within_ceiling(hv, cost, "gf2_program fallback")
             return VLRouteReceipt(
                 task_id=task.task_id,
                 task_digest=task.task_digest,
@@ -835,7 +937,7 @@ class VLRouter:
             )
 
         # Persist compiled GF(2) operator in DiskPageSpace + PersistentStructuralMemory!
-        self._gf2_mem_cache[sig_key] = compiled
+        self._lru_put(self._gf2_mem_cache, sig_key, compiled)
         spec_dict: dict[str, Any] = {"n_words": compiled.n_words, "size_bytes": size_bytes}
         if isinstance(self.page_space, DiskPageSpace):
             _, a_pages = self.page_space.put_blob(compiled.a_cols.tobytes())
@@ -901,16 +1003,23 @@ class VLRouter:
         sig_key = domain_digest("vl.sig.rv32.v1", {"elf_sha": sha256_hex(elf)})
         ground_fp = None
         if lifted:
-            ground_fp = self._admit_ground(
-                f"rv32.bb.{sig_key[:12]}",
-                law_family="lcg",
-                status=EpistemicStatus.CERTIFIED_GROUND,
-                spec={"elf_sha": sha256_hex(elf), "lifts_applied": rep.lifts_applied},
-                signature_key=sig_key,
-            )
+            cached_rv = self._find_cached_ground(sig_key)
+            if cached_rv is not None:
+                ground_fp = str(cached_rv[1]["digest"])
+            else:
+                ground_fp = self._admit_ground(
+                    f"rv32.bb.{sig_key[:12]}",
+                    law_family="lcg",
+                    status=EpistemicStatus.CERTIFIED_GROUND,
+                    spec={"elf_sha": sha256_hex(elf), "lifts_applied": rep.lifts_applied},
+                    signature_key=sig_key,
+                )
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(
             latency_ms=elapsed_ms, compute_ops=float(rep.work_units), bytes_moved=float(len(elf))
+        )
+        dec = self._require_certified_allow(
+            hv, task=task, ground_fingerprint=ground_fp or sig_key, cost=cost, label="rv32_program"
         )
         return VLRouteReceipt(
             task_id=task.task_id,
@@ -922,7 +1031,7 @@ class VLRouter:
             lift_applied=lifted,
             cache_hit=False,
             epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-            hypervisor_decision="ALLOW",
+            hypervisor_decision=dec,
             ground_fingerprint=ground_fp,
             cost_vector=cost.to_dict(),
             result={
@@ -970,6 +1079,9 @@ class VLRouter:
             self._record_hit(ops_saved=float(prime))
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, steps.bit_length())))
+        dec = self._require_certified_allow(
+            hv, task=task, ground_fingerprint=ground_fp, cost=cost, label="symplectic_navigate"
+        )
         return VLRouteReceipt(
             task_id=task.task_id,
             task_digest=task.task_digest,
@@ -980,7 +1092,7 @@ class VLRouter:
             lift_applied=True,
             cache_hit=cache_hit,
             epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-            hypervisor_decision="ALLOW",
+            hypervisor_decision=dec,
             ground_fingerprint=ground_fp,
             cost_vector=cost.to_dict(),
             result={"earliest_inverse_step": inv, "symplectic_receipt": receipt},
@@ -1009,6 +1121,13 @@ class VLRouter:
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(canon_res["work"]))
         ep = EpistemicStatus.CERTIFIED_GROUND if canon_res["status"] in ("SAT", "UNSAT") else EpistemicStatus.OBSERVED
+        if ep.is_admissible_ground:
+            dec = self._require_certified_allow(
+                hv, task=task, ground_fingerprint=task.task_digest, cost=cost, label="sat_solve"
+            )
+        else:
+            self._require_within_ceiling(hv, cost, "sat_solve")
+            dec = "ALLOW"
         return VLRouteReceipt(
             task_id=task.task_id,
             task_digest=task.task_digest,
@@ -1019,7 +1138,7 @@ class VLRouter:
             lift_applied=canon_res["obstruction_certificate"] is not None,
             cache_hit=False,
             epistemic_status=ep.value,
-            hypervisor_decision="ALLOW",
+            hypervisor_decision=dec,
             ground_fingerprint=None,
             cost_vector=cost.to_dict(),
             result=canon_res,
@@ -1048,9 +1167,18 @@ class VLRouter:
                 cuda_bridge = None
 
         if op == "rms_norm":
-            x = np.asarray(p["x"], dtype=np.float32)
-            w = np.asarray(p["weight"], dtype=np.float32)
+            try:
+                x = np.asarray(p["x"], dtype=np.float32)
+                w = np.asarray(p["weight"], dtype=np.float32)
+            except (TypeError, ValueError) as exc:
+                raise VLRouterError(f"Invalid rms_norm array payload: {exc}") from exc
             eps = float(p.get("eps", 1e-6))
+            if x.ndim != 2 or x.size == 0 or w.ndim != 1 or w.shape[0] != x.shape[1]:
+                raise VLRouterError("rms_norm requires non-empty 2D x [R, C] and 1D weight [C].")
+            if not math.isfinite(eps) or eps <= 0.0:
+                raise VLRouterError("rms_norm eps must be finite and > 0.")
+            if not np.isfinite(x).all() or not np.isfinite(w).all():
+                raise VLRouterError("rms_norm inputs must be finite.")
             use_cuda = cuda_bridge is not None and (x.size >= 65_536 or bool(p.get("force_cuda", False)))
             if use_cuda and cuda_bridge is not None:
                 y = cuda_bridge.rms_norm_f32(x, w, eps=eps)
@@ -1060,8 +1188,13 @@ class VLRouter:
                 y = BRIDGE.rms_norm_f32(x, w, eps=eps)
                 backend = "rust-vl-core" if BRIDGE.is_native_loaded else "python-exact"
                 route = "native:rust.avx2_rms_norm_f32" if BRIDGE.is_native_loaded else "native:numpy.rms_norm_f32"
+            if not np.isfinite(y).all():
+                raise VLRouterError("rms_norm produced non-finite output.")
             elapsed_ms = (time.perf_counter() - t0) * 1e3
             cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(3 * x.size), bytes_moved=float(4 * x.size))
+            dec = self._require_certified_allow(
+                hv, task=task, ground_fingerprint=task.task_digest, cost=cost, label="tensor_op:rms_norm"
+            )
             return VLRouteReceipt(
                 task_id=task.task_id,
                 task_digest=task.task_digest,
@@ -1072,15 +1205,22 @@ class VLRouter:
                 lift_applied=False,
                 cache_hit=False,
                 epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-                hypervisor_decision="ALLOW",
+                hypervisor_decision=dec,
                 ground_fingerprint=None,
                 cost_vector=cost.to_dict(),
                 result={"output_digest": sha256_hex(y.tobytes()), "output_shape": list(y.shape), "sample": [round(float(v), 6) for v in y.ravel()[:8]]},
             )
 
         if op == "matmul":
-            a = np.asarray(p["a"], dtype=np.float32)
-            b = np.asarray(p["b"], dtype=np.float32)
+            try:
+                a = np.asarray(p["a"], dtype=np.float32)
+                b = np.asarray(p["b"], dtype=np.float32)
+            except (TypeError, ValueError) as exc:
+                raise VLRouterError(f"Invalid matmul array payload: {exc}") from exc
+            if a.ndim != 2 or b.ndim != 2 or a.size == 0 or b.size == 0 or a.shape[1] != b.shape[0]:
+                raise VLRouterError("matmul requires non-empty 2D arrays a [M, K] and b [K, N].")
+            if not np.isfinite(a).all() or not np.isfinite(b).all():
+                raise VLRouterError("matmul inputs must be finite.")
             m, k = int(a.shape[0]), int(a.shape[1])
             n = int(b.shape[1])
             use_cuda = cuda_bridge is not None and (
@@ -1094,9 +1234,14 @@ class VLRouter:
                 c = (a @ b).astype(np.float32)
                 backend = "numpy-blas"
                 route = "native:numpy.matmul_f32"
+            if not np.isfinite(c).all():
+                raise VLRouterError("matmul produced non-finite output.")
             elapsed_ms = (time.perf_counter() - t0) * 1e3
             cost = NavigationCostVector(
                 latency_ms=elapsed_ms, compute_ops=float(2 * m * k * n), bytes_moved=float(4 * (a.size + b.size + c.size))
+            )
+            dec = self._require_certified_allow(
+                hv, task=task, ground_fingerprint=task.task_digest, cost=cost, label="tensor_op:matmul"
             )
             return VLRouteReceipt(
                 task_id=task.task_id,
@@ -1108,7 +1253,7 @@ class VLRouter:
                 lift_applied=False,
                 cache_hit=False,
                 epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-                hypervisor_decision="ALLOW",
+                hypervisor_decision=dec,
                 ground_fingerprint=None,
                 cost_vector=cost.to_dict(),
                 result={"output_digest": sha256_hex(c.tobytes()), "output_shape": list(c.shape), "sample": [round(float(v), 6) for v in c.ravel()[:8]]},
@@ -1128,19 +1273,26 @@ class VLRouter:
         op = str(p["wasm_op"])
         if op == "lcg_jump":
             a, c, m, x0, steps = int(p["a"]), int(p["c"]), int(p["modulus"]), int(p["x0"]), int(p["steps"])
+            u64_max = (1 << 64) - 1
+            if not (2 <= m <= u64_max and 0 <= a <= u64_max and 0 <= c <= u64_max and 0 <= x0 <= u64_max and 0 <= steps <= u64_max):
+                raise VLRouterError("wasm lcg_jump arguments must satisfy 2 <= modulus < 2^64 and 0 <= a,c,x0,steps < 2^64.")
             js = (
                 "const fs=require('fs');"
                 f"const buf=fs.readFileSync({json.dumps(str(wasm_path))});"
                 "const mod=new WebAssembly.Module(buf);"
                 "if(WebAssembly.Module.imports(mod).length!==0) throw new Error('imports!=0');"
                 "const inst=new WebAssembly.Instance(mod);"
-                f"const y=inst.exports.vl_wasm_lcg_jump_u64({a}n,{c}n,{m}n,{x0}n,{steps}n);"
+                f"const y=BigInt.asUintN(64,inst.exports.vl_wasm_lcg_jump_u64({a}n,{c}n,{m}n,{x0}n,{steps}n));"
                 "console.log(JSON.stringify({imports:0,value:y.toString()}));"
             )
             proc = subprocess.run(["node", "-e", js], check=True, capture_output=True, text=True, timeout=10)
             out = json.loads(proc.stdout)
             elapsed_ms = (time.perf_counter() - t0) * 1e3
             cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, steps.bit_length())))
+            wasm_fp = domain_digest("vl.wasm.module.v1", sha256_hex(wasm_path.read_bytes()))
+            dec = self._require_certified_allow(
+                hv, task=task, ground_fingerprint=wasm_fp, cost=cost, label="wasm_eval"
+            )
             return VLRouteReceipt(
                 task_id=task.task_id,
                 task_digest=task.task_digest,
@@ -1151,8 +1303,8 @@ class VLRouter:
                 lift_applied=True,
                 cache_hit=False,
                 epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
-                hypervisor_decision="ALLOW",
-                ground_fingerprint=domain_digest("vl.wasm.module.v1", sha256_hex(wasm_path.read_bytes())),
+                hypervisor_decision=dec,
+                ground_fingerprint=wasm_fp,
                 cost_vector=cost.to_dict(),
                 result={"imports_count": out["imports"], "value": int(out["value"])},
             )
@@ -1195,6 +1347,7 @@ class VLRouter:
             page_digests = [self.page_space.put_page(raw)]
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(latency_ms=elapsed_ms, bytes_moved=float(len(raw)))
+        self._require_within_ceiling(hv, cost, "data_ground")
         return VLRouteReceipt(
             task_id=task.task_id,
             task_digest=task.task_digest,

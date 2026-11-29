@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import struct
 import threading
+import time
 from typing import Any
 
 from vl.authority import (
@@ -50,7 +51,16 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    # Brief retry loop for transient Windows file-replace contention (antivirus / concurrent readers)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.005 * (attempt + 1))
 
 
 def _validate_hex64(value: str, label: str) -> str:
@@ -208,7 +218,11 @@ class DiskPageSpace(PageSpace):
         target = self._pack_path(blob_sha)
         n_pages = (len(data) + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES if data else 0
         with self._lock:
-            if not target.is_file():
+            if target.is_file():
+                existing = target.read_bytes()
+                if len(existing) != len(data) or sha256_hex(existing) != blob_sha:
+                    raise AuthorityRefusedError(f"M1 on-disk pack collision or tamper detected for {blob_sha!r}.")
+            else:
                 _atomic_write_bytes(target, data)
                 self.pack_writes += 1
         return blob_sha, n_pages
@@ -332,23 +346,33 @@ class DiskPageSpace(PageSpace):
                         found.append(fp.stem)
         return tuple(sorted(set(found)))
 
-    def stats(self) -> dict[str, Any]:
-        pages = self.list_pages()
+    def verify_all_packs(self) -> dict[str, Any]:
+        """Re-read every `.vlpack` segment from disk and verify its SHA-256 digest."""
         packs = self.list_packs()
-        total_disk = sum(self._page_path(dg).stat().st_size for dg in pages if self._page_path(dg).is_file())
-        total_disk += sum(self._pack_path(dg).stat().st_size for dg in packs if self._pack_path(dg).is_file())
-        return {
-            "cache_hits": self.cache_hits,
-            "cached_pages": len(self._lru),
-            "disk_reads": self.disk_reads,
-            "disk_writes": self.disk_writes,
-            "pack_reads": self.pack_reads,
-            "pack_writes": self.pack_writes,
-            "packs_on_disk": len(packs),
-            "pages_on_disk": len(pages),
-            "root_dir": str(self.root_dir),
-            "total_disk_bytes": total_disk,
-        }
+        total_bytes = 0
+        for dg in packs:
+            raw = self.get_pack_blob(dg)
+            total_bytes += len(raw)
+        return {"packs_verified": len(packs), "status": "PASS", "total_pack_bytes": total_bytes}
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            pages = self.list_pages()
+            packs = self.list_packs()
+            total_disk = sum(self._page_path(dg).stat().st_size for dg in pages if self._page_path(dg).is_file())
+            total_disk += sum(self._pack_path(dg).stat().st_size for dg in packs if self._pack_path(dg).is_file())
+            return {
+                "cache_hits": self.cache_hits,
+                "cached_pages": len(self._lru),
+                "disk_reads": self.disk_reads,
+                "disk_writes": self.disk_writes,
+                "pack_reads": self.pack_reads,
+                "pack_writes": self.pack_writes,
+                "packs_on_disk": len(packs),
+                "pages_on_disk": len(pages),
+                "root_dir": str(self.root_dir),
+                "total_disk_bytes": total_disk,
+            }
 
 
 class PersistentStructuralMemory(StructuralMemory):

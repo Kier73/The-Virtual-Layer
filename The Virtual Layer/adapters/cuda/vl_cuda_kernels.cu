@@ -266,12 +266,20 @@ struct SlotLease {
 };
 
 // Caller MUST hold slot->mtx and have bound device 0 via cudaSetDevice(0).
-static uint8_t* ensure_slot_ready_locked(CudaStreamSlot& slot, size_t total_bytes) {
+static bool ensure_slot_stream_locked(CudaStreamSlot& slot) {
     if (slot.stream == nullptr) {
         if (cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void)cudaGetLastError();
-            return nullptr;
+            return false;
         }
+    }
+    return true;
+}
+
+// Caller MUST hold slot->mtx and have bound device 0 via cudaSetDevice(0).
+static uint8_t* ensure_slot_ready_locked(CudaStreamSlot& slot, size_t total_bytes) {
+    if (!ensure_slot_stream_locked(slot)) {
+        return nullptr;
     }
     if (total_bytes <= slot.arena_cap && slot.arena_ptr != nullptr) {
         return slot.arena_ptr;
@@ -755,9 +763,18 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_f32(
         (void)cudaGetLastError();
         return -3;
     }
-    if (cudaMemcpy(rw->d_weight, h_W, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -4;
+    {
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
+        if (!ensure_slot_stream_locked(slot)) {
+            return -3;
+        }
+        if (cudaMemcpyAsync(rw->d_weight, h_W, nbytes, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(slot.stream);
+            (void)cudaGetLastError();
+            return -4;
+        }
     }
     uint64_t hid = g_next_weight_handle.fetch_add(1u, std::memory_order_relaxed);
     {
@@ -794,10 +811,19 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_i8(
         (void)cudaGetLastError();
         return -3;
     }
-    if (cudaMemcpy(rw->d_weight, h_W_i8, elems, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(rw->d_scales, h_scales, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -4;
+    {
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
+        if (!ensure_slot_stream_locked(slot)) {
+            return -3;
+        }
+        if (cudaMemcpyAsync(rw->d_weight, h_W_i8, elems, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaMemcpyAsync(rw->d_scales, h_scales, sbytes, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(slot.stream);
+            (void)cudaGetLastError();
+            return -4;
+        }
     }
     uint64_t hid = g_next_weight_handle.fetch_add(1u, std::memory_order_relaxed);
     {
@@ -832,10 +858,12 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_free_all(void) {
 VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
     uint64_t handle,
     size_t M,
+    size_t K,
+    size_t N,
     const float* h_X,
     float* h_Y
 ) {
-    if (M == 0 || !h_X || !h_Y) return -1;
+    if (M == 0 || K == 0 || N == 0 || !h_X || !h_Y) return -1;
     std::shared_ptr<ResidentWeight> rw;
     {
         std::lock_guard<std::mutex> lock(g_weights_mtx);
@@ -843,8 +871,7 @@ VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
         if (it == g_weights.end()) return -1;
         rw = it->second;
     }
-    size_t N = rw->N;
-    size_t K = rw->K;
+    if (K != rw->K || N != rw->N) return -1;
     size_t elemsX = 0, elemsY = 0, bytesX = 0, bytesY = 0, alignX = 0, alignY = 0, total_arena = 0;
     if (!checked_mul_size(M, K, &elemsX) || !checked_mul_size(M, N, &elemsY) ||
         !checked_mul_size(elemsX, sizeof(float), &bytesX) ||
@@ -905,6 +932,7 @@ VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
         if (cudaGetLastError() != cudaSuccess ||
             cudaMemcpyAsync(h_Y, d_Y, bytesY, cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
             cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(slot.stream);
             (void)cudaGetLastError();
             return -5;
         }

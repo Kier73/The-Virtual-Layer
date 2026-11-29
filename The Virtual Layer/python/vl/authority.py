@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from vl.canonical import (
@@ -106,64 +108,71 @@ class EffectLedger:
     def __init__(self, wal_path: Path) -> None:
         self.wal_path = Path(wal_path)
         self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._intents: dict[str, dict[str, Any]] = {}
         self._committed: dict[str, dict[str, Any]] = {}
         if self.wal_path.is_file():
             self._replay_from_disk()
 
     def _replay_from_disk(self) -> None:
-        for line in self.wal_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = parse_strict_json(line)
-            op_id = str(rec["op_id"])
-            phase = rec["phase"]
-            if phase == "INTENT":
-                self._intents[op_id] = rec
-            elif phase == "COMMIT":
-                if op_id not in self._intents:
-                    raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
-                self._committed[op_id] = rec
+        with self._lock:
+            for line in self.wal_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = parse_strict_json(line)
+                op_id = str(rec["op_id"])
+                phase = rec["phase"]
+                if phase == "INTENT":
+                    self._intents[op_id] = rec
+                elif phase == "COMMIT":
+                    if op_id not in self._intents:
+                        raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
+                    self._committed[op_id] = rec
 
     def _append_record(self, rec: Mapping[str, Any]) -> None:
         line = canonical_bytes(rec).decode("utf-8") + "\n"
-        with self.wal_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+        with self._lock:
+            with self.wal_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
 
     def is_committed(self, op_id: str) -> bool:
-        return op_id in self._committed
+        with self._lock:
+            return op_id in self._committed
 
     def get_committed_result(self, op_id: str) -> Any:
-        return self._committed[op_id]["result"]
+        with self._lock:
+            return self._committed[op_id]["result"]
 
     def execute_idempotent(self, op_id: str, intent_payload: Any, effect_fn: Callable[[], Any]) -> tuple[Any, bool]:
         """Execute `effect_fn` at most once per `op_id`. Returns `(result, executed_now)`."""
         intent_dg = domain_digest("vl.wal-intent.v1", {"intent": intent_payload, "op_id": op_id})
-        if op_id in self._committed:
-            if self._committed[op_id]["intent_digest"] != intent_dg:
-                raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
-            return self._committed[op_id]["result"], False
+        with self._lock:
+            if op_id in self._committed:
+                if self._committed[op_id]["intent_digest"] != intent_dg:
+                    raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
+                return self._committed[op_id]["result"], False
 
-        if op_id not in self._intents:
-            intent_rec = {"intent_digest": intent_dg, "op_id": op_id, "phase": "INTENT"}
-            self._append_record(intent_rec)
-            self._intents[op_id] = intent_rec
-        elif self._intents[op_id]["intent_digest"] != intent_dg:
-            raise AuthorityRefusedError(f"Conflicting uncommitted intent under op_id={op_id!r}!")
+            if op_id not in self._intents:
+                intent_rec = {"intent_digest": intent_dg, "op_id": op_id, "phase": "INTENT"}
+                self._append_record(intent_rec)
+                self._intents[op_id] = intent_rec
+            elif self._intents[op_id]["intent_digest"] != intent_dg:
+                raise AuthorityRefusedError(f"Conflicting uncommitted intent under op_id={op_id!r}!")
 
-        result = effect_fn()
-        rcpt_dg = domain_digest("vl.wal-commit.v1", {"intent_digest": intent_dg, "op_id": op_id, "result": result})
-        commit_rec = {
-            "intent_digest": intent_dg,
-            "op_id": op_id,
-            "phase": "COMMIT",
-            "receipt_digest": rcpt_dg,
-            "result": result,
-        }
-        self._append_record(commit_rec)
-        self._committed[op_id] = commit_rec
-        return result, True
+            result = effect_fn()
+            rcpt_dg = domain_digest("vl.wal-commit.v1", {"intent_digest": intent_dg, "op_id": op_id, "result": result})
+            commit_rec = {
+                "intent_digest": intent_dg,
+                "op_id": op_id,
+                "phase": "COMMIT",
+                "receipt_digest": rcpt_dg,
+                "result": result,
+            }
+            self._append_record(commit_rec)
+            self._committed[op_id] = commit_rec
+            return result, True
 
 
 # ============================================================================

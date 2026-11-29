@@ -314,11 +314,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         rt = VLDaemonRuntime(ns.data_dir)
         srv = VLDaemonHTTPServer(rt, host=ns.host, port=ns.port)
+        listen_url = srv.bind()
         print(
             json.dumps(
                 {
                     "data_dir": str(rt.data_dir),
-                    "listen": f"http://{ns.host}:{ns.port}",
+                    "listen": listen_url,
                     "status": "LISTENING",
                 },
                 sort_keys=True,

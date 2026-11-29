@@ -20,6 +20,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -46,6 +47,9 @@ from vl.store import (
 from vl.triad import EpistemicStatus
 
 
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
 @dataclass(frozen=True)
 class VIAgentIdentity:
     """Sovereign VI agent identity anchored by an RFC 8032 Ed25519 public key."""
@@ -59,7 +63,9 @@ class VIAgentIdentity:
     def __post_init__(self) -> None:
         if type(self.agent_id) is not str or not self.agent_id.strip():
             raise ValueError("agent_id must be a non-empty string.")
-        if type(self.public_key_hex) is not str or len(self.public_key_hex) != 64:
+        if self.agent_id == "__consensus_ref__":
+            raise ValueError("agent_id '__consensus_ref__' is reserved.")
+        if type(self.public_key_hex) is not str or _HEX64_RE.fullmatch(self.public_key_hex) is None:
             raise ValueError("public_key_hex must be a 64-char lowercase hex Ed25519 public key.")
         object.__setattr__(self, "capabilities", tuple(str(c) for c in self.capabilities))
         object.__setattr__(self, "metadata", dict(self.metadata) if self.metadata is not None else {})
@@ -351,7 +357,11 @@ class CognitiveSubstrate:
                     rec = parse_strict_json(line)
                     claim = rec["claim"]
                     aid = str(claim["agent_id"])
-                    exp_pk = self._agents[aid].public_key_hex if aid in self._agents else None
+                    if aid not in self._agents:
+                        raise AuthorityRefusedError(
+                            f"Tampered VI claims ledger: claim references unregistered agent {aid!r}!"
+                        )
+                    exp_pk = self._agents[aid].public_key_hex
                     dg = verify_signed_vi_claim(claim, expected_public_key=exp_pk)
                     self._claims_by_digest[dg] = rec
                     self._claims_by_topic.setdefault(str(claim["topic"]), []).append(rec)
@@ -360,7 +370,13 @@ class CognitiveSubstrate:
                 for line in self._consensus_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
-                    self._consensus_history.append(parse_strict_json(line))
+                    bundle = parse_strict_json(line)
+                    if not isinstance(bundle, dict) or bundle.get("schema") != "vl.vi-consensus.v1":
+                        raise AuthorityRefusedError("Malformed consensus bundle in vi_consensus.jsonl!")
+                    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
+                    if bundle.get("bundle_digest") != domain_digest("vl.vi-consensus.v1", body):
+                        raise AuthorityRefusedError("Tampered consensus bundle_digest in vi_consensus.jsonl!")
+                    self._consensus_history.append(bundle)
 
     def _persist_agents_locked(self) -> None:
         doc = {"agents": [self._agents[k].to_dict() for k in sorted(self._agents.keys())]}
@@ -391,7 +407,6 @@ class CognitiveSubstrate:
                 )
                 kp = Ed25519Keypair.from_seed(seed)
                 public_key_hex = kp.public_key_hex
-                self._local_keypairs[agent_id] = kp
 
             if agent_id in self._agents:
                 existing = self._agents[agent_id]
@@ -399,6 +414,8 @@ class CognitiveSubstrate:
                     raise AuthorityRefusedError(
                         f"Agent {agent_id!r} already registered with a different Ed25519 public key!"
                     )
+                if kp is not None:
+                    self._local_keypairs[agent_id] = kp
                 return existing, kp
 
             ident = VIAgentIdentity(
@@ -409,6 +426,8 @@ class CognitiveSubstrate:
                 metadata=metadata,
             )
             self._agents[agent_id] = ident
+            if kp is not None:
+                self._local_keypairs[agent_id] = kp
             self._persist_agents_locked()
             return ident, kp
 
@@ -598,9 +617,6 @@ class CognitiveSubstrate:
                     if f"obs->{u}" in sheaf_res.inconsistent_edge_ids or canonical_val_keys[u] != majority_key:
                         newly_quarantined.append(u)
                 newly_quarantined.sort()
-                if quarantine_dissenters and newly_quarantined:
-                    self._quarantined.update(newly_quarantined)
-                    self._persist_quarantine_locked()
 
             honest_agents = [u for u in active_agents if u not in newly_quarantined]
             claims_list = [latest_by_agent[u] for u in active_agents]
@@ -634,6 +650,11 @@ class CognitiveSubstrate:
                 expected_state_digest=prev_state,
                 new_state_digest=consensus_manifest_dg,
             )
+
+            # Persist Byzantine peer quarantine only after quorum certification & CAS advance commit!
+            if quarantine_dissenters and newly_quarantined:
+                self._quarantined.update(newly_quarantined)
+                self._persist_quarantine_locked()
 
             # Admit consensus outcome into PersistentStructuralMemory
             mem_dg = self.memory.admit(

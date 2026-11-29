@@ -17,7 +17,10 @@ r"""Phase 8 (Stage 4: Wedge A + Wedge B Together) Verification Suite:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -29,18 +32,22 @@ import numpy as np
 import pytest
 
 from adapters.cuda import CUDA_BRIDGE
+from adapters.intelligence import IntelligenceError
 from adapters.intelligence.inference import (
     LocalModelVIAgent,
     PrecisionStep,
     ShardedSafetensorsRangeMemory,
+    SimpleBpeTokenizer,
     StreamingTransformerEngine,
     build_precision_enclosure_bundle,
 )
 from adapters.rv32_boot import rv_enc_b, rv_enc_i, rv_enc_r
-from vl.authority import AuthorityRefusedError
-from vl.canonical import Ed25519Keypair, domain_digest
+from vl.authority import AuthorityRefusedError, Ed25519QuorumCluster, EffectLedger
+from vl.canonical import CanonicalError, Ed25519Keypair, domain_digest
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.ir import VLRouterError
+from vl.mcp_server import VLMcpServer
+from vl.sheaf import CellularSheaf
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
 from vl.triad import EpistemicAdmissionError, EpistemicStatus
 from vl.vi_protocol import (
@@ -741,3 +748,327 @@ def test_vi_cognitive_substrate_sheaf_consensus_cross_language_audit_and_cka(tmp
     assert rep_aligned["linear_cka"] > 0.9999 and rep_aligned["exceeds_permutation_null"] is True
     assert rep_unaligned["exceeds_permutation_null"] is False
     assert rep_unaligned["linear_cka"] < 0.5
+
+
+def test_phase8_hardening_adversarial_concurrency_cuda_and_auditors(tmp_path: Path) -> None:
+    """Regression suite covering CUDA DMA stream sync & (K,N) bounds, cross-language auditor
+    forgery defenses, EffectLedger/HTTP concurrency, Higham FP32 precision soundness,
+    WASM uint64 sign handling, VLRouter budget/validation gates, and CognitiveSubstrate integrity."""
+
+    # 1. CUDA Stream-0 vs NonBlocking DMA race + (K, N) bounds check + concurrent GPU stress
+    if CUDA_BRIDGE.supports_resident_weights:
+        rng = np.random.default_rng(2026)
+        for _ in range(10):
+            w_big = (rng.standard_normal((128, 4096)) * 0.5).astype(np.float32)  # 2 MiB VRAM upload
+            x_big = (rng.standard_normal((1, 4096)) * 1.0).astype(np.float32)
+            hf, n_out, _ = CUDA_BRIDGE.upload_weight_f32(w_big)
+            y_f32 = CUDA_BRIDGE.linear_resident(hf, n_out, x_big)[0]
+            hi, _, _, _, row_err = CUDA_BRIDGE.upload_weight_i8(w_big)
+            y_i8 = CUDA_BRIDGE.linear_resident(hi, n_out, x_big)[0]
+            CUDA_BRIDGE.free_weight(hf)
+            CUDA_BRIDGE.free_weight(hi)
+            y_ref = (x_big.astype(np.float64) @ w_big.astype(np.float64).T)[0]
+            assert float(np.max(np.abs(y_f32.astype(np.float64) - y_ref))) < 1e-3
+            x_n = float(np.linalg.norm(x_big.astype(np.float64)))
+            assert np.all(np.abs(y_i8.astype(np.float64) - y_ref) <= x_n * row_err + 1e-2)
+
+        w_small = np.ones((4, 8), dtype=np.float32)
+        hs, _, _ = CUDA_BRIDGE.upload_weight_f32(w_small)
+        try:
+            for bad_n, bad_x in (
+                (4, np.ones((1, 16), dtype=np.float32)),
+                (4, np.ones((1, 4), dtype=np.float32)),
+                (2, np.ones((1, 8), dtype=np.float32)),
+                (8, np.ones((1, 8), dtype=np.float32)),
+            ):
+                with pytest.raises(ValueError):
+                    CUDA_BRIDGE.linear_resident(hs, bad_n, bad_x)
+        finally:
+            CUDA_BRIDGE.free_weight(hs)
+
+        def _gpu_worker(tid: int) -> None:
+            lrng = np.random.default_rng(500 + tid)
+            for _ in range(5):
+                wm = (lrng.standard_normal((64, 512)) * 0.2).astype(np.float32)
+                xm = (lrng.standard_normal((2, 512)) * 0.5).astype(np.float32)
+                hw, nw, _ = CUDA_BRIDGE.upload_weight_f32(wm)
+                try:
+                    ym = CUDA_BRIDGE.linear_resident(hw, nw, xm)
+                finally:
+                    CUDA_BRIDGE.free_weight(hw)
+                ref = xm.astype(np.float64) @ wm.astype(np.float64).T
+                assert float(np.max(np.abs(ym.astype(np.float64) - ref))) < 1e-4
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for fut in [pool.submit(_gpu_worker, i) for i in range(6)]:
+                fut.result()
+
+    # 2. Cross-language standalone auditor forgery resistance (audit.py & audit.mjs)
+    rt = VLDaemonRuntime(tmp_path / "aud_rt")
+    keys = [Ed25519Keypair.from_seed(bytes([i] * 32)) for i in range(1, 5)]
+    for i, k in enumerate(keys):
+        rt.vi.register_agent(f"a{i}", public_key_hex=k.public_key_hex)
+    for i in range(3):
+        rt.vi.publish_claim(build_signed_vi_claim(agent_id=f"a{i}", keypair=keys[i], topic="aud", value="Paris"))
+    rt.vi.publish_claim(build_signed_vi_claim(agent_id="a3", keypair=keys[3], topic="aud", value="Atlantis"))
+    cons = rt.vi.audit_consensus_round("aud")
+    py_ok, js_ok = _audit_both_languages(cons, tmp_path, "hard_cons_ok")
+    assert py_ok["status"] == "PASS" and js_ok["status"] == "PASS"
+
+    def _resign(b: dict[str, object], q_cluster: Ed25519QuorumCluster) -> dict[str, object]:
+        out = {k: v for k, v in b.items() if k != "bundle_digest"}
+        m_dg = domain_digest(
+            "vl.vi-consensus-manifest.v1",
+            {
+                "active_agents": out["active_agents"],
+                "consensus_value": out["consensus_value"],
+                "honest_agents": out["honest_agents"],
+                "prev_state_digest": out["prev_state_digest"],
+                "quarantined_agents": out["quarantined_agents"],
+                "sheaf_consistent": out["sheaf_bundle"]["consistent"],  # type: ignore[index]
+                "topic": out["topic"],
+            },
+        )
+        out["consensus_manifest_digest"] = m_dg
+        out["quorum_certificate"] = q_cluster.certify_slot(
+            slot=int(out["cas_epoch"]),  # type: ignore[arg-type]
+            term=1,
+            proposer_id=q_cluster.member_ids[0],
+            operation_id="forged",
+            predecessor_manifest_digest=str(out["prev_state_digest"]),
+            state_manifest_digest=m_dg,
+        )
+        out["bundle_digest"] = domain_digest("vl.vi-consensus.v1", out)
+        return out
+
+    def _q3(tag: str) -> Ed25519QuorumCluster:
+        return Ed25519QuorumCluster(
+            f"q3-{tag}", {f"v{i}": Ed25519Keypair.from_seed(bytes([30 + i] * 32)) for i in range(3)}
+        )
+
+    dummy_sheaf = CellularSheaf.scalar_graph(["x", "y"], [("e0", "x", "y", 1, 1)]).resolve({"e0": 0}).bundle
+    q1 = Ed25519QuorumCluster("q1", {"solo": Ed25519Keypair.from_seed(b"Z" * 32)})
+
+    _assert_both_reject(
+        _resign({**cons, "honest_agents": ["a0", "a0", "a0"], "quarantined_agents": ["a1", "a2", "a3"]}, _q3("dup")),
+        tmp_path,
+        "cons_dup_honest",
+    )
+    _assert_both_reject(
+        _resign({**cons, "consensus_value": "FORGED_VALUE"}, _q3("val")),
+        tmp_path,
+        "cons_forged_val",
+    )
+    _assert_both_reject(_resign(cons, q1), tmp_path, "cons_solo_quorum")
+    _assert_both_reject(
+        _resign({**cons, "sheaf_bundle": dummy_sheaf}, _q3("sheaf")),
+        tmp_path,
+        "cons_dummy_sheaf",
+    )
+
+    # Boolean type confusion on precision_enclosure & sheaf_bundle + leading-zero symplectic steps
+    bad_pe = {
+        "certified_invariant": "false",
+        "certified_lower_margin": "1",
+        "decision": "CERTIFIED_TOP1_INVARIANT",
+        "initial_error_radius": "0",
+        "observed_gap": "1",
+        "rival_diff_norm_upper": "1",
+        "rival_head_perturbation_upper": "0",
+        "rival_token": 1,
+        "schema": "vl.precision-enclosure.v1",
+        "steps": [],
+        "terminal_error_radius": "0",
+        "top1_token": 0,
+        "trajectory_id": "t",
+    }
+    bad_pe["bundle_digest"] = domain_digest("vl.precision-enclosure.v1", bad_pe)
+    _assert_both_reject(bad_pe, tmp_path, "pe_str_bool")
+
+    bad_sheaf = {k: v for k, v in dummy_sheaf.items() if k != "bundle_digest"}
+    bad_sheaf["consistent"] = "true"
+    bad_sheaf["bundle_digest"] = domain_digest("vl.sheaf-bundle.v1", bad_sheaf)
+    _assert_both_reject(bad_sheaf, tmp_path, "sheaf_str_bool")
+
+    r_sym0 = rt.route_task({"kind": "auto", "payload": {"p": 101, "pattern": [3, 7], "source": 4, "steps": 0}})
+    bad_sym = {k: v for k, v in r_sym0["result"]["symplectic_receipt"].items() if k != "receipt_digest"}
+    bad_sym["steps_decimal"] = "000"
+    bad_sym["receipt_digest"] = domain_digest("vl.symplectic-ray.v1", bad_sym)
+    _assert_both_reject(bad_sym, tmp_path, "sym_leading_zero")
+
+    # 3. Higham-Cauchy-Schwarz FP32 precision soundness + index tamper refusal + empty prompt guard
+    rng_h = np.random.default_rng(7)
+    w_4k = (rng_h.standard_normal((4, 4096)) * 0.5).astype(np.float32)
+    b_4k = build_precision_enclosure_bundle(
+        trajectory_id="higham-4k",
+        approx_logits=np.array([10.0003, 10.0, 0.0, 0.0], dtype=np.float32),
+        lm_head_weight=w_4k,
+        initial_eps=Fraction(0),
+        hidden_l2_norm=100.0,
+    )
+    assert b_4k["certified_invariant"] is False
+    py_h, js_h = _audit_both_languages(b_4k, tmp_path, "higham_4k")
+    assert py_h["status"] == "PASS" and js_h["status"] == "PASS"
+
+    ps_idx = DiskPageSpace(tmp_path / "ps_idx")
+    cfg_idx = json.dumps({"hidden_size": 8, "num_attention_heads": 2, "num_hidden_layers": 1}).encode("utf-8")
+    idx_raw = json.dumps({"weight_map": {"a": "s0.safetensors"}}).encode("utf-8")
+
+    def _ff_idx(fn: str) -> bytes:
+        if fn == "config.json":
+            return cfg_idx
+        if fn == "model.safetensors.index.json":
+            return idx_raw
+        raise FileNotFoundError(fn)
+
+    ShardedSafetensorsRangeMemory("offline/idx-tamper", page_space=ps_idx, file_fetcher=_ff_idx)
+    for dg in ps_idx.list_pages():
+        if b"weight_map" in ps_idx.get_page(dg):
+            ps_idx.corrupt_for_adversarial_test(dg, b"tampered-index")
+    with pytest.raises(AuthorityRefusedError):
+        ShardedSafetensorsRangeMemory("offline/idx-tamper", page_space=ps_idx, file_fetcher=_ff_idx)
+
+    cfg_e, blob_e = _build_synthetic_dense_model(seed=5, n_layers=1, hidden=16, inter=32, vocab=16)
+    cfg_eb = json.dumps(cfg_e).encode("utf-8")
+    mem_e = ShardedSafetensorsRangeMemory(
+        "offline/empty-prompt",
+        page_space=DiskPageSpace(tmp_path / "ps_empty"),
+        file_fetcher=lambda fn: cfg_eb if fn == "config.json" else (_ for _ in ()).throw(FileNotFoundError(fn)),
+        shard_range_fetcher=lambda sh, lo, hi: (blob_e[lo:hi], len(blob_e)),
+    )
+
+    class _ZeroTok:
+        def encode(self, text: str) -> object:
+            class _R:
+                ids: list[int] = []
+
+            return _R()
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ""
+
+    with StreamingTransformerEngine(mem_e, use_cuda=False) as eng_e:
+        eng_e.tokenizer = SimpleBpeTokenizer(hf_tokenizer=_ZeroTok(), vocab_size=16)
+        with pytest.raises(IntelligenceError):
+            eng_e.generate_dense("", max_new_tokens=2, adaptive_precision=False)
+
+    # 4. VLRouter hardening: WASM bit-63 uint64, cost_ceiling enforcement, validation, no duplicate ledger rows
+    wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+    if wasm_path.is_file():
+        m63 = (1 << 63) + 101
+        x63 = (1 << 63) + 50
+        rw = rt.route_task(
+            {"kind": "auto", "payload": {"a": 1, "c": 1, "modulus": m63, "steps": 5, "wasm_op": "lcg_jump", "x0": x63}}
+        )
+        assert rw["result"]["value"] == x63 + 5
+
+    with pytest.raises(AuthorityRefusedError):
+        rt.route_task(
+            {
+                "cost_ceiling": {"compute_ops": 0.0001},
+                "kind": "tensor_op",
+                "payload": {"a": [[1.0, 2.0]], "b": [[3.0], [4.0]], "tensor_op": "matmul"},
+            }
+        )
+    for bad_tp in (
+        {"a": [1.0, 2.0], "b": [3.0, 4.0], "tensor_op": "matmul"},
+        {"a": [[float("nan"), 1.0]], "b": [[1.0], [1.0]], "tensor_op": "matmul"},
+        {"eps": 0.0, "tensor_op": "rms_norm", "weight": [1.0, 1.0], "x": [[1.0, 2.0]]},
+    ):
+        with pytest.raises((VLRouterError, CanonicalError)):
+            rt.route_task({"kind": "tensor_op", "payload": bad_tp})
+    with pytest.raises(VLRouterError):
+        rt.route_task({"kind": "auto", "payload": {"initial_bits": [], "rule": 30, "steps": 1}})
+    r_gf2_huge = rt.route_task(
+        {"kind": "auto", "payload": {"cycles": 10**9, "input_hex": "00" * 8, "ops": [{"arg": 1, "dst": 0, "op": "add_const"}], "size_bytes": 8}}
+    )
+    assert r_gf2_huge["hypervisor_decision"] == "REFUSE"
+
+    led_path = tmp_path / "aud_rt" / "memory" / "structural_memory.jsonl"
+    n_before = len(led_path.read_text(encoding="utf-8").splitlines()) if led_path.exists() else 0
+    for _ in range(5):
+        rt.route_task({"kind": "auto", "payload": {"f_next": [1, 2, 0], "state0": 0, "steps": 10}})
+    assert len(led_path.read_text(encoding="utf-8").splitlines()) - n_before == 1
+
+    # 5. CognitiveSubstrate state-integrity: no keypair leak on refused register + ghost agent refused on reload
+    rt.vi.register_agent("ext-alice", public_key_hex=keys[0].public_key_hex)
+    with pytest.raises(AuthorityRefusedError):
+        rt.vi.register_agent("ext-alice", seed_bytes=b"B" * 32)
+    assert rt.vi.get_local_keypair("ext-alice") is None
+
+    ghost_kp = Ed25519Keypair.from_seed(b"G" * 32)
+    ghost_cl = build_signed_vi_claim(agent_id="ghost-unregistered", keypair=ghost_kp, topic="t-ghost", value="X")
+    with (tmp_path / "aud_rt" / "vi" / "vi_claims.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {"claim": ghost_cl, "claim_digest": ghost_cl["claim_digest"], "claim_pages": [], "lane": "hypothesis", "memory_digest": None}
+            )
+            + "\n"
+        )
+    with pytest.raises(AuthorityRefusedError):
+        VLDaemonRuntime(tmp_path / "aud_rt")
+
+    # 6. 12-thread EffectLedger + 12-thread VLDaemonHTTPServer concurrency + HTTP/MCP adversarial fuzzing
+    wal_led = EffectLedger(tmp_path / "conc_wal.jsonl")
+
+    def _wal_worker(tid: int) -> None:
+        for j in range(15):
+            wal_led.execute_idempotent(f"op-{tid}-{j}", {"j": j, "tid": tid}, lambda: {"ok": True})
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for fut in [pool.submit(_wal_worker, i) for i in range(12)]:
+            fut.result()
+    assert len(EffectLedger(tmp_path / "conc_wal.jsonl")._committed) == 12 * 15
+
+    rt_conc = VLDaemonRuntime(tmp_path / "conc_rt")
+    srv = VLDaemonHTTPServer(rt_conc, host="127.0.0.1", port=0)
+    url = srv.start_background()
+    try:
+        # Malformed Content-Length and chunked Transfer-Encoding -> HTTP 400
+        for hdrs in ({"Content-Length": "-5"}, {"Content-Length": "abc"}, {"Transfer-Encoding": "chunked"}):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.bound_port, timeout=5)
+            conn.request("POST", "/v1/route", body=b"", headers=hdrs)
+            resp = conn.getresponse()
+            _ = resp.read()
+            conn.close()
+            assert resp.status == 400
+
+        # URL-encoded topic with spaces & slashes
+        rt_conc.publish_vi_claim({"agent_id": "sp1", "topic": "a/b c", "value": 7})
+        got_sp = VLDaemonClient(url).get_vi_topic_claims("a/b c")
+        assert len(got_sp["claims"]) == 1
+
+        # MCP strict JSON fuzzing (NaN, duplicate keys, depth > 32 -> -32700)
+        mcp = VLMcpServer(rt_conc)
+        deep = "[" * 64 + "1" + "]" * 64
+        buf_in = io.StringIO(
+            '{"id":1,"jsonrpc":"2.0","method":"ping","params":{"x":NaN}}\n'
+            '{"id":2,"id":3,"jsonrpc":"2.0","method":"ping"}\n'
+            f'{{"id":4,"jsonrpc":"2.0","method":"ping","params":{{"x":{deep}}}}}\n'
+        )
+        buf_out = io.StringIO()
+        mcp.serve_stdio(stdin=buf_in, stdout=buf_out)
+        resps = [json.loads(ln) for ln in buf_out.getvalue().splitlines() if ln.strip()]
+        assert len(resps) == 3 and all(r["error"]["code"] == -32700 for r in resps)
+
+        # 12-thread concurrent HTTP route + publish + consensus stress
+        for i in range(4):
+            rt_conc.publish_vi_claim({"agent_id": f"vote-{i}", "topic": "conc-topic", "value": "OK"})
+
+        def _http_worker(tid: int) -> None:
+            cl = VLDaemonClient(url, timeout_seconds=30.0)
+            r_ca = cl.route_task({"kind": "auto", "payload": {"cells": 61, "rule": 90, "steps": 100 + tid}})
+            assert r_ca["lift_applied"] is True
+            cl.publish_vi_claim({"agent_id": f"w-{tid}", "topic": f"wt-{tid}", "value": tid})
+            r_cons = cl.audit_vi_consensus({"topic": "conc-topic"})
+            assert r_cons["decision"] == "CONSENSUS_CERTIFIED"
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            for fut in [pool.submit(_http_worker, i) for i in range(12)]:
+                fut.result()
+        assert rt_conc.cas_register.epoch == 12
+        rt_conc_reload = VLDaemonRuntime(tmp_path / "conc_rt")
+        assert rt_conc_reload.cas_register.epoch == 12
+        assert rt_conc_reload.vi.stats()["consensus_rounds"] == 12
+    finally:
+        srv.stop()
