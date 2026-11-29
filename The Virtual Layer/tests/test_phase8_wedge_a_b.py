@@ -1,0 +1,743 @@
+r"""Phase 8 (Stage 4: Wedge A + Wedge B Together) Verification Suite:
+- Wedge A: Crash-safe on-disk `DiskPageSpace` (4 KiB M1 pages + atomic `.vlpack` segments + persistent range index),
+  `PersistentStructuralMemory` (E0 gate on live admit & disk replay + cross-session compounding),
+  `PersistentCasRegister`, unified `VL-IR` `VLRouter` (auto-routing all 10 pockets + Putnam/epistemic/mixed-ring refusals
+  + cross-session GF(2) & sequence cache hits + Rust/CUDA/WASM routing), `VLDaemonHTTPServer`, and real MCP JSON-RPC 2.0
+  stdio subprocess server (`python -m vl mcp`).
+- Wedge B: RTX CUDA VRAM-resident FP32 & per-row INT8 linear kernels with exact Cauchy-Schwarz error bounds,
+  `ShardedSafetensorsRangeMemory` (single-file & multi-shard + row-sliced embedding fetch + 0-byte disk CAS reload),
+  multi-layer KV-cached dense inference + `ErrorEnclosureCertificate` adaptive precision & certified early exit with
+  deferred KV synchronization, sparse Top-K MoE multi-shard streaming, `LocalModelVIAgent`, `CognitiveSubstrate`
+  signed Ground DAG + `CellularSheaf` $H^1$ Byzantine quarantine + $2q>N$ Ed25519 quorum (`vl.vi-consensus.v1`),
+  cross-model double-centered Linear CKA (`d_A != d_B`) with permutation-null control, and zero-import cross-language
+  verification via BOTH `verifiers/audit.py` and `verifiers/audit.mjs` on `vl.vi-consensus.v1`,
+  `vl.precision-enclosure.v1`, and `vl.symplectic-ray.v1`.
+"""
+
+from __future__ import annotations
+
+import base64
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from adapters.cuda import CUDA_BRIDGE
+from adapters.intelligence.inference import (
+    LocalModelVIAgent,
+    PrecisionStep,
+    ShardedSafetensorsRangeMemory,
+    StreamingTransformerEngine,
+    build_precision_enclosure_bundle,
+)
+from adapters.rv32_boot import rv_enc_b, rv_enc_i, rv_enc_r
+from vl.authority import AuthorityRefusedError
+from vl.canonical import Ed25519Keypair, domain_digest
+from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
+from vl.ir import VLRouterError
+from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
+from vl.triad import EpistemicAdmissionError, EpistemicStatus
+from vl.vi_protocol import (
+    CenteredGramRelationalSketch,
+    build_signed_vi_claim,
+    compare_relational_sketches,
+)
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _pack_bf16_safetensors(tensors: dict[str, np.ndarray]) -> bytes:
+    header: dict[str, object] = {}
+    blobs: list[bytes] = []
+    offset = 0
+    for name in sorted(tensors.keys()):
+        arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
+        bf16_u16 = (arr.view(np.uint32) >> np.uint32(16)).astype("<u2")
+        raw = bf16_u16.tobytes()
+        header[name] = {
+            "data_offsets": [offset, offset + len(raw)],
+            "dtype": "BF16",
+            "shape": list(arr.shape),
+        }
+        blobs.append(raw)
+        offset += len(raw)
+    hdr = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return struct.pack("<Q", len(hdr)) + hdr + b"".join(blobs)
+
+
+def _audit_both_languages(bundle: dict[str, object], tmp_path: Path, name: str) -> tuple[dict[str, object], dict[str, object]]:
+    bf = tmp_path / f"{name}.json"
+    bf.write_text(json.dumps(bundle), encoding="utf-8")
+    r_py = subprocess.run(
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(bf)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    r_js = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(bf)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(r_py.stdout), json.loads(r_js.stdout)
+
+
+def _assert_both_reject(bundle: dict[str, object], tmp_path: Path, name: str) -> None:
+    bf = tmp_path / f"{name}.json"
+    bf.write_text(json.dumps(bundle), encoding="utf-8")
+    r_py = subprocess.run(
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(bf)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    r_js = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(bf)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_py.returncode != 0, f"audit.py unexpectedly accepted tampered {name}!"
+    assert r_js.returncode != 0, f"audit.mjs unexpectedly accepted tampered {name}!"
+
+
+def _build_synthetic_dense_model(seed: int = 11, n_layers: int = 3, hidden: int = 32, inter: int = 64, vocab: int = 48) -> tuple[dict[str, object], bytes]:
+    rng = np.random.default_rng(seed)
+    cfg = {
+        "eos_token_id": vocab - 1,
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "model_type": "llama",
+        "num_attention_heads": 4,
+        "num_hidden_layers": n_layers,
+        "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": True,
+        "vocab_size": vocab,
+    }
+    tensors: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": (rng.standard_normal((vocab, hidden)) * 0.2).astype(np.float32),
+        "model.norm.weight": (np.ones(hidden, dtype=np.float32) + rng.standard_normal(hidden).astype(np.float32) * 0.05),
+    }
+    for l_idx in range(n_layers):
+        p = f"model.layers.{l_idx}"
+        tensors[f"{p}.input_layernorm.weight"] = np.ones(hidden, dtype=np.float32)
+        tensors[f"{p}.post_attention_layernorm.weight"] = np.ones(hidden, dtype=np.float32)
+        tensors[f"{p}.self_attn.q_proj.weight"] = (rng.standard_normal((hidden, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.self_attn.k_proj.weight"] = (rng.standard_normal((hidden // 2, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.self_attn.v_proj.weight"] = (rng.standard_normal((hidden // 2, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.self_attn.o_proj.weight"] = (rng.standard_normal((hidden, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.mlp.gate_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.mlp.up_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.08).astype(np.float32)
+        tensors[f"{p}.mlp.down_proj.weight"] = (rng.standard_normal((hidden, inter)) * 0.08).astype(np.float32)
+    return cfg, _pack_bf16_safetensors(tensors)
+
+
+def test_disk_pagespace_pack_segments_and_persistent_structural_memory(tmp_path: Path) -> None:
+    # 1. DiskPageSpace M1 4 KiB pages + pack segments + tamper detection across fresh reload
+    ps1 = DiskPageSpace(tmp_path / "ps")
+    dg1 = ps1.put_page(b"virtual-layer-m1-page-payload")
+    dg_empty = ps1.put_page(b"")
+    with pytest.raises(AuthorityRefusedError):
+        ps1.put_page(b"x" * 4097)
+    with pytest.raises(AuthorityRefusedError):
+        ps1.get_page("not-a-hex-digest")
+
+    big_blob = bytes((i * 37 + 13) & 0xFF for i in range(65_536))
+    pack_sha, n_pages = ps1.put_pack_blob(big_blob)
+    assert n_pages == 16
+
+    # Reload from scratch (cold disk read)
+    ps2 = DiskPageSpace(tmp_path / "ps")
+    assert ps2.get_page(dg1) == b"virtual-layer-m1-page-payload"
+    assert ps2.get_page(dg_empty) == b""
+    assert ps2.get_pack_blob(pack_sha, expected_len=len(big_blob)) == big_blob
+    assert ps2.verify_all_pages()["pages_verified"] == 2
+
+    # Adversarial on-disk corruption MUST be caught!
+    ps2.corrupt_for_adversarial_test(dg1, b"corrupted-payload")
+    with pytest.raises(AuthorityRefusedError):
+        ps2.get_page(dg1, bypass_cache=True)
+
+    pack_file = ps2._pack_path(pack_sha)
+    raw_pack = bytearray(pack_file.read_bytes())
+    raw_pack[100] ^= 0xFF
+    pack_file.write_bytes(bytes(raw_pack))
+    with pytest.raises(AuthorityRefusedError):
+        ps2.get_pack_blob(pack_sha)
+
+    # 2. PersistentStructuralMemory E0 gate + cross-session compounding + tamper refusal
+    ps_clean = DiskPageSpace(tmp_path / "ps_clean")
+    mem1 = PersistentStructuralMemory(tmp_path / "mem", page_space=ps_clean)
+    assert mem1.stats()["session_count"] == 1
+    with pytest.raises(EpistemicAdmissionError):
+        mem1.admit("bad.fitted", law_family="int", status=EpistemicStatus.FITTED, spec={"delta": 3})
+    with pytest.raises(EpistemicAdmissionError):
+        mem1.admit("bad.tape", law_family="tape", status=EpistemicStatus.CERTIFIED_GROUND, spec={"values": [1, 2]})
+
+    g_dg = mem1.admit(
+        "orbit.test.1",
+        law_family="lcg",
+        status=EpistemicStatus.CERTIFIED_GROUND,
+        spec={"a": 17, "c": 29, "modulus": 257, "x0": 5},
+        signature_key="sig-orbit-1",
+    )
+    mem1.record_cache_hit(ops_saved=10_000.0)
+
+    mem2 = PersistentStructuralMemory(tmp_path / "mem", page_space=ps_clean)
+    assert mem2.stats()["session_count"] == 2
+    assert mem2.stats()["lifetime_hits"] == 1
+    assert mem2.stats()["grounds_admitted"] == 1
+    found = mem2.find_by_signature("sig-orbit-1")
+    assert found is not None and found[0] == "orbit.test.1" and found[1]["digest"] == g_dg
+
+    # Tampering ledger on disk MUST refuse replay!
+    ledger_txt = (tmp_path / "mem" / "structural_memory.jsonl").read_text(encoding="utf-8")
+    (tmp_path / "mem" / "structural_memory.jsonl").write_text(ledger_txt.replace('"a":17', '"a":19'), encoding="utf-8")
+    with pytest.raises(AuthorityRefusedError):
+        PersistentStructuralMemory(tmp_path / "mem", page_space=ps_clean)
+
+    # 3. PersistentCasRegister monotonic epoch + stale refusal + tamper refusal
+    cas1 = PersistentCasRegister(tmp_path / "cas.json")
+    st0 = cas1.state_digest
+    st1 = domain_digest("vl.test", "epoch1")
+    assert cas1.cas_advance(expected_epoch=0, expected_state_digest=st0, new_state_digest=st1) == 1
+    cas2 = PersistentCasRegister(tmp_path / "cas.json")
+    assert cas2.epoch == 1 and cas2.state_digest == st1
+    with pytest.raises(AuthorityRefusedError):
+        cas2.cas_advance(expected_epoch=0, expected_state_digest=st0, new_state_digest=domain_digest("vl.test", "stale"))
+
+
+def test_vl_ir_unified_self_router_and_cross_session_compounding(tmp_path: Path) -> None:
+    # Session 1
+    rt1 = VLDaemonRuntime(tmp_path / "rt")
+
+    # 1. Sequence navigation (certified LCG + cross-session cache hit + unwrapped FITTED refusal)
+    a, c, m, x0 = 17, 29, 257, 5
+    seq = [x0]
+    for _ in range(11):
+        seq.append((a * seq[-1] + c) % m)
+    r_seq1 = rt1.route_task({"kind": "auto", "payload": {"modulus": m, "samples": seq, "target_step": 10**12 + 7, "target_value": seq[5]}})
+    assert r_seq1["lift_applied"] is True and r_seq1["cache_hit"] is False
+    assert r_seq1["result"]["family"] == "lcg" and r_seq1["result"]["inverse_coordinate"] == 5
+
+    # Unwrapped monotonic prefix MUST refuse extrapolation!
+    r_fit = rt1.route_task({"kind": "auto", "payload": {"samples": [10, 13, 16, 19, 22, 25], "target_step": 100}})
+    assert r_fit["hypervisor_decision"] == "REFUSE" and r_fit["lift_applied"] is False
+    assert r_fit["result"]["refused_extrapolation"] is True
+    # In-window query returns observed value without claiming certification
+    r_obs = rt1.route_task({"kind": "auto", "payload": {"samples": [10, 13, 16, 19, 22, 25], "target_step": 3}})
+    assert r_obs["hypervisor_decision"] == "ALLOW" and r_obs["result"]["value"] == 19 and r_obs["lift_applied"] is False
+
+    # 2. CA navigation: Rule 90 lifts to Rust Frobenius; Rule 30 fails Putnam Guard -> bounded fallback or budget refusal!
+    r_ca90 = rt1.route_task({"kind": "auto", "payload": {"cells": 509, "rule": 90, "steps": 10**18}})
+    assert r_ca90["lift_applied"] is True and r_ca90["result"]["lucas_checked"] is True
+    r_ca30_small = rt1.route_task({"kind": "auto", "payload": {"cells": 31, "rule": 30, "steps": 10}})
+    assert r_ca30_small["lift_applied"] is False and r_ca30_small["route_chosen"] == "fallback:ca.direct_step_after_putnam"
+    r_ca30_huge = rt1.route_task({"kind": "auto", "payload": {"cells": 1000, "rule": 30, "steps": 10**9}})
+    assert r_ca30_huge["hypervisor_decision"] == "REFUSE"
+
+    # 3. Finite map -> native Rust O(N) Rho-Orbit Atlas
+    r_rho = rt1.route_task({"kind": "auto", "payload": {"state0": 3, "steps": 10**18, "target_obs": 7, "vm_reg_bits": 4}})
+    assert r_rho["lift_applied"] is True and isinstance(r_rho["result"]["forward_state"], int)
+
+    # 4. GF(2) byte program: below crossover (native Rust step) vs above crossover (Four-Russians persisted to DiskPageSpace) vs non-affine fallback
+    ops_aff = [{"dst": i, "op": "xor", "src": (i + 1) % 8} for i in range(8)]
+    in_hex = b"VL-IR-01".hex()
+    r_gf2_low = rt1.route_task({"kind": "auto", "payload": {"cycles": 10, "input_hex": in_hex, "ops": ops_aff, "size_bytes": 8}})
+    assert r_gf2_low["route_chosen"] == "native:gf2.rust_step_below_crossover"
+    r_gf2_hi = rt1.route_task({"kind": "auto", "payload": {"cycles": 400, "input_hex": in_hex, "ops": ops_aff, "size_bytes": 8}})
+    assert r_gf2_hi["lift_applied"] is True and r_gf2_hi["cache_hit"] is False
+    r_gf2_nonaff = rt1.route_task(
+        {"kind": "auto", "payload": {"cycles": 200, "input_hex": in_hex, "ops": [{"arg": 7, "dst": 0, "op": "add_const"}], "size_bytes": 8}}
+    )
+    assert r_gf2_nonaff["lift_applied"] is False and r_gf2_nonaff["route_chosen"] == "fallback:byte_exec_non_affine_refused"
+
+    # 5. RV32IM automatic basic-block lifting vs MUL fallback
+    rv_words = [
+        rv_enc_i(0x13, 10, 0, 0, 7),
+        rv_enc_i(0x13, 5, 0, 0, 500),
+        rv_enc_i(0x13, 10, 0, 10, 3),
+        rv_enc_i(0x13, 5, 0, 5, -1),
+        rv_enc_b(0x63, 1, 5, 0, -8),
+        rv_enc_i(0x13, 17, 0, 0, 93),
+        0x00000073,
+    ]
+    r_rv = rt1.route_task({"kind": "auto", "payload": {"rv32_words": rv_words}})
+    assert r_rv["lift_applied"] is True and r_rv["result"]["registers"][10] == 7 + 500 * 3
+
+    rv_mul_words = [
+        rv_enc_i(0x13, 10, 0, 0, 3),
+        rv_enc_i(0x13, 11, 0, 0, 5),
+        rv_enc_i(0x13, 5, 0, 0, 4),
+        rv_enc_r(0x33, 10, 0, 10, 11, 0x01),  # MUL -> non-affine, must refuse lifting!
+        rv_enc_i(0x13, 5, 0, 5, -1),
+        rv_enc_b(0x63, 1, 5, 0, -8),
+        rv_enc_i(0x13, 17, 0, 0, 93),
+        0x00000073,
+    ]
+    r_rv_mul = rt1.route_task({"kind": "auto", "payload": {"rv32_words": rv_mul_words}})
+    assert r_rv_mul["lift_applied"] is False and r_rv_mul["result"]["registers"][10] == 3 * (5**4)
+
+    # 6. Symplectic SL(2, F_p) + zero-import audit.py & audit.mjs + tampered rejection!
+    r_sym = rt1.route_task({"kind": "auto", "payload": {"find_inverse": True, "p": 101, "pattern": [3, 7, 11], "source": 4, "steps": 10**18 + 7}})
+    assert r_sym["lift_applied"] is True and r_sym["result"]["earliest_inverse_step"] is not None
+    sym_rcpt = r_sym["result"]["symplectic_receipt"]
+    py_sym, js_sym = _audit_both_languages(sym_rcpt, tmp_path, "symplectic_ok")
+    assert py_sym["status"] == "PASS" and js_sym["status"] == "PASS"
+    _assert_both_reject({**sym_rcpt, "steps_decimal": "12345"}, tmp_path, "symplectic_bad")
+
+    # 7. SAT A17 obstruction router
+    r_sat = rt1.route_task({"kind": "auto", "payload": {"clauses": [[1, 2], [3, 4], [-1, 3], [-2, -4]], "n_vars": 4}})
+    assert r_sat["result"]["status"] == "SAT" and r_sat["result"]["obstruction_certificate"] is not None
+
+    # 8. Tensor Pareto routing (`rms_norm` & `matmul`)
+    r_rms = rt1.route_task({"kind": "auto", "payload": {"tensor_op": "rms_norm", "weight": [1.0, 1.0, 1.0, 1.0], "x": [[1.0, 2.0, 3.0, 4.0]]}})
+    assert r_rms["hypervisor_decision"] == "ALLOW" and r_rms["result"]["output_shape"] == [1, 4]
+    r_mm = rt1.route_task({"kind": "auto", "payload": {"a": [[1.0, 2.0], [3.0, 4.0]], "b": [[5.0, 6.0], [7.0, 8.0]], "tensor_op": "matmul"}})
+    assert r_mm["result"]["sample"] == [19.0, 22.0, 43.0, 50.0]
+
+    # 9. Import-free WASM routing (when vl_wasm.wasm & node exist)
+    wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+    if wasm_path.is_file():
+        r_wasm = rt1.route_task({"kind": "auto", "payload": {"a": a, "c": c, "modulus": m, "steps": 10**12 + 7, "wasm_op": "lcg_jump", "x0": x0}})
+        assert r_wasm["backend_used"] == "wasm-vl-wasm" and r_wasm["result"]["imports_count"] == 0
+        assert r_wasm["result"]["value"] == r_seq1["result"]["value"]
+
+    # 10. DATA-GROUND-001 admission & negative control (duplicate JSON keys refused!)
+    r_dg_ok = rt1.route_task({"kind": "auto", "payload": {"lens": "json", "utf8": '{"alpha": 1, "beta": 2}'}})
+    assert r_dg_ok["hypervisor_decision"] == "ALLOW" and len(r_dg_ok["result"]["page_digests"]) == 1
+    r_dg_bad = rt1.route_task({"kind": "auto", "payload": {"lens": "json", "utf8": '{"a": 1, "a": 2}'}})
+    assert r_dg_bad["hypervisor_decision"] == "REFUSE"
+
+    # Negative controls: malformed VL-IR payloads
+    with pytest.raises(VLRouterError):
+        rt1.route_task({"kind": "auto", "payload": {"unknown_key": 123}})
+    with pytest.raises(VLRouterError):
+        rt1.route_task({"kind": "sequence_navigate", "payload": {"samples": []}})
+
+    # --- Session 2 on SAME data_dir: prove durable cross-session compounding (cache_hit == True, bit-exact parity)! ---
+    rt2 = VLDaemonRuntime(tmp_path / "rt")
+    assert rt2.memory.stats()["session_count"] == 2
+    r_seq2 = rt2.route_task({"kind": "auto", "payload": {"modulus": m, "samples": seq, "target_step": 10**12 + 7}})
+    assert r_seq2["cache_hit"] is True and r_seq2["result"]["value"] == r_seq1["result"]["value"]
+    assert r_seq2["cost_vector"]["probe_count"] == 0.0
+
+    r_gf2_2 = rt2.route_task({"kind": "auto", "payload": {"cycles": 400, "input_hex": in_hex, "ops": ops_aff, "size_bytes": 8}})
+    assert r_gf2_2["cache_hit"] is True and r_gf2_2["result"]["output_hex"] == r_gf2_hi["result"]["output_hex"]
+    assert rt2.memory.stats()["lifetime_hits"] >= 2
+
+
+def test_vl_daemon_http_and_real_mcp_jsonrpc_stdio(tmp_path: Path) -> None:
+    rt = VLDaemonRuntime(tmp_path / "daemon_data")
+    srv = VLDaemonHTTPServer(rt, host="127.0.0.1", port=0)
+    base_url = srv.start_background()
+    try:
+        client = VLDaemonClient(base_url)
+        st = client.status()
+        assert st["status"] == "OK"
+
+        # HTTP M1 PageSpace put/get roundtrip
+        p_put = client.put_page_b64(base64.b64encode(b"hello-vl-daemon").decode("ascii"))
+        p_get = client.get_page_b64(p_put["page_digest"])
+        assert base64.b64decode(p_get["data_b64"]) == b"hello-vl-daemon"
+
+        # Real child MCP JSON-RPC 2.0 stdio subprocess bridged to the live HTTP VL-Daemon!
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{WORKSPACE_ROOT / 'python'}{os.pathsep}{WORKSPACE_ROOT}"
+        mcp_messages = [
+            {"id": 1, "jsonrpc": "2.0", "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"id": 2, "jsonrpc": "2.0", "method": "ping"},
+            {"id": 3, "jsonrpc": "2.0", "method": "tools/list"},
+            {"id": 4, "jsonrpc": "2.0", "method": "resources/list"},
+            {"id": 5, "jsonrpc": "2.0", "method": "resources/read", "params": {"uri": "vl://status"}},
+            {
+                "id": 6,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "arguments": {"kind": "auto", "payload": {"cells": 127, "rule": 90, "steps": 10**12}},
+                    "name": "vl_route_task",
+                },
+            },
+            # Negative control: CERTIFIED_GROUND claim WITHOUT receipt_digest MUST be refused (`isError: true`)!
+            {
+                "id": 7,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "arguments": {
+                        "agent_id": "mcp-rogue",
+                        "epistemic_status": "certified_ground",
+                        "topic": "math.pi",
+                        "value": 3,
+                    },
+                    "name": "vl_vi_publish_claim",
+                },
+            },
+            # Publish 3 honest + 1 Byzantine claim over MCP and run sheaf consensus + standalone audit over MCP!
+            {
+                "id": 8,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"arguments": {"agent_id": "mcp-a1", "topic": "ans.42", "value": 42}, "name": "vl_vi_publish_claim"},
+            },
+            {
+                "id": 9,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"arguments": {"agent_id": "mcp-a2", "topic": "ans.42", "value": 42}, "name": "vl_vi_publish_claim"},
+            },
+            {
+                "id": 10,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"arguments": {"agent_id": "mcp-a3", "topic": "ans.42", "value": 42}, "name": "vl_vi_publish_claim"},
+            },
+            {
+                "id": 11,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"arguments": {"agent_id": "mcp-byz", "topic": "ans.42", "value": 999}, "name": "vl_vi_publish_claim"},
+            },
+            {
+                "id": 12,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"arguments": {"topic": "ans.42"}, "name": "vl_vi_consensus_audit"},
+            },
+            {"id": 13, "jsonrpc": "2.0", "method": "nonexistent/method"},
+        ]
+        stdin_blob = "\n".join(json.dumps(m) for m in mcp_messages) + "\n{broken json\n"
+        proc = subprocess.run(
+            [sys.executable, "-W", "error::RuntimeWarning", "-W", "error::SyntaxWarning", "-m", "vl", "mcp", "--daemon-url", base_url],
+            input=stdin_blob,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+            timeout=30,
+        )
+        lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        # Notification `notifications/initialized` emits NO response -> 13 requests + 1 broken JSON = 14 responses
+        assert len(lines) == 14
+        by_id = {m["id"]: m for m in lines if m["id"] is not None}
+        assert by_id[1]["result"]["protocolVersion"] == "2024-11-05"
+        assert by_id[2]["result"] == {}
+        assert len(by_id[3]["result"]["tools"]) >= 9
+        assert len(by_id[4]["result"]["resources"]) == 3
+        assert json.loads(by_id[5]["result"]["contents"][0]["text"])["status"] == "OK"
+        assert by_id[6]["result"]["structuredContent"]["lift_applied"] is True
+        assert by_id[7]["result"]["isError"] is True  # Refused uncertified certified_ground claim!
+        consensus_out = by_id[12]["result"]["structuredContent"]
+        assert consensus_out["decision"] == "CONSENSUS_CERTIFIED_WITH_QUARANTINE"
+        assert consensus_out["consensus_value"] == 42
+        assert consensus_out["quarantined_agents"] == ["mcp-byz"]
+        assert by_id[13]["error"]["code"] == -32601
+        parse_errs = [m for m in lines if m["id"] is None]
+        assert len(parse_errs) == 1 and parse_errs[0]["error"]["code"] == -32700
+
+        # Audit MCP-emitted consensus bundle via BOTH zero-import auditors!
+        py_aud, js_aud = _audit_both_languages(consensus_out, tmp_path, "mcp_consensus")
+        assert py_aud["status"] == "PASS" and js_aud["status"] == "PASS"
+        assert py_aud["bundle_digest"] == js_aud["bundle_digest"]
+    finally:
+        srv.stop()
+
+
+def test_cuda_resident_fp32_int8_weights_and_streaming_dense_moe_inference(tmp_path: Path) -> None:
+    rng = np.random.default_rng(73)
+
+    # 1. CUDA VRAM-resident FP32 & per-row INT8 linear kernels + exact Cauchy-Schwarz error verification
+    if CUDA_BRIDGE.supports_resident_weights:
+        w = (rng.standard_normal((128, 64)) * 0.1).astype(np.float32)
+        hf, n_out, _ = CUDA_BRIDGE.upload_weight_f32(w)
+        hi, _, _, frob_err, row_l2_err = CUDA_BRIDGE.upload_weight_i8(w)
+        try:
+            for m_rows in (1, 3, 12):  # Covers BOTH warp-GEMV (M<=4) AND 16x16 tiled GEMM (M>4)!
+                x = (rng.standard_normal((m_rows, 64)) * 0.5).astype(np.float32)
+                y_f32 = CUDA_BRIDGE.linear_resident(hf, n_out, x)
+                y_i8 = CUDA_BRIDGE.linear_resident(hi, n_out, x)
+                y_ref = x.astype(np.float64) @ w.astype(np.float64).T
+                assert float(np.max(np.abs(y_f32.astype(np.float64) - y_ref))) <= 1e-5
+                # Rigorous Cauchy-Schwarz check on EVERY output element!
+                x_norms = np.linalg.norm(x.astype(np.float64), axis=1)[:, None]
+                cs_bound = x_norms * row_l2_err[None, :] + 1e-4
+                assert np.all(np.abs(y_i8.astype(np.float64) - y_ref) <= cs_bound)
+            with pytest.raises(ValueError):
+                CUDA_BRIDGE.upload_weight_f32(np.array([[np.nan, 1.0]], dtype=np.float32))
+        finally:
+            CUDA_BRIDGE.free_weight(hf)
+            CUDA_BRIDGE.free_weight(hi)
+        # Freed handle MUST be rejected!
+        with pytest.raises(ValueError):
+            CUDA_BRIDGE.linear_resident(hf, n_out, np.ones((1, 64), dtype=np.float32))
+
+    # 2. Synthetic 3-layer BF16 dense transformer backed by DiskPageSpace:
+    #    - Row-sliced embeddings (< 15% of embed table)
+    #    - Adaptive Precision (`CERTIFIED_TOP1_INVARIANT` & `AMBIGUOUS_MARGIN_ESCALATE`) audited by audit.py & audit.mjs
+    #    - Certified Early Exit with deferred KV synchronization
+    #    - 0-byte network reuse on second cold session!
+    cfg, blob = _build_synthetic_dense_model(seed=17, n_layers=3, hidden=32, inter=64, vocab=48)
+    cfg_bytes = json.dumps(cfg).encode("utf-8")
+
+    def _file_fetch(fn: str) -> bytes:
+        if fn == "config.json":
+            return cfg_bytes
+        raise FileNotFoundError(fn)
+
+    def _shard_fetch(shard: str, lo: int, hi: int) -> tuple[bytes, int | None]:
+        assert shard == "model.safetensors"
+        return blob[lo:hi], len(blob)
+
+    ps = DiskPageSpace(tmp_path / "dense_ps")
+    mem1 = ShardedSafetensorsRangeMemory("offline/synth-dense", page_space=ps, file_fetcher=_file_fetch, shard_range_fetcher=_shard_fetch)
+    rows_arr, rows_meta = mem1.fetch_tensor_rows("model.embed_tokens.weight", [1, 5, 5, 9])
+    assert rows_arr.shape == (4, 32) and rows_meta["unique_rows_fetched"] == 3
+    assert rows_meta["bytes_sliced"] < rows_meta["full_tensor_bytes"] * 0.15
+
+    with StreamingTransformerEngine(mem1, use_cuda=CUDA_BRIDGE.supports_resident_weights) as eng1:
+        out_f32 = eng1.generate_dense("hello", max_new_tokens=4, adaptive_precision=False)
+        out_adapt = eng1.generate_dense("hello", max_new_tokens=4, adaptive_precision=True)
+        # Adaptive precision MUST produce the EXACT same argmax tokens as full FP32 (certified OR escalated)!
+        assert out_adapt["generated_token_ids"] == out_f32["generated_token_ids"]
+        assert out_adapt["sample_precision_bundle"] is not None
+        py_p, js_p = _audit_both_languages(out_adapt["sample_precision_bundle"], tmp_path, "prec_ok")
+        assert py_p["status"] == "PASS" and js_p["status"] == "PASS"
+        _assert_both_reject(
+            {**out_adapt["sample_precision_bundle"], "certified_invariant": not out_adapt["sample_precision_bundle"]["certified_invariant"]},
+            tmp_path,
+            "prec_bad",
+        )
+
+        # Certified Early Exit with tiny explicit eps -> proves deferred KV sync runs cleanly across steps!
+        out_ee = eng1.generate_dense(
+            "hello", max_new_tokens=3, adaptive_precision=False, early_exit=True, early_exit_layer=1, early_exit_residual_eps=Fraction(1, 10**6)
+        )
+        assert out_ee["status"] == "PASS" and len(out_ee["generated_token_ids"]) == 3
+
+    # Prove standalone PrecisionEnclosureBundle distinguishes wide-gap (CERTIFIED) vs tight-gap (ESCALATE)
+    w_head = np.eye(8, dtype=np.float32)
+    b_cert = build_precision_enclosure_bundle(
+        trajectory_id="t.wide",
+        approx_logits=np.array([10.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        lm_head_weight=w_head,
+        initial_eps=Fraction(1, 100),
+        layer_steps=[PrecisionStep("L0", Fraction(11, 10), Fraction(1, 1000))],
+    )
+    assert b_cert["certified_invariant"] is True and b_cert["decision"] == "CERTIFIED_TOP1_INVARIANT"
+    py_c, js_c = _audit_both_languages(b_cert, tmp_path, "prec_wide")
+    assert py_c["certified_invariant"] is True and js_c["certified_invariant"] is True
+
+    b_esc = build_precision_enclosure_bundle(
+        trajectory_id="t.tight",
+        approx_logits=np.array([5.0, 4.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        lm_head_weight=w_head,
+        initial_eps=Fraction(1, 10),
+        layer_steps=[PrecisionStep("L0", Fraction(1, 1), Fraction(1, 100))],
+    )
+    assert b_esc["certified_invariant"] is False and b_esc["decision"] == "AMBIGUOUS_MARGIN_ESCALATE"
+    py_e, js_e = _audit_both_languages(b_esc, tmp_path, "prec_tight")
+    assert py_e["certified_invariant"] is False and js_e["certified_invariant"] is False
+
+    # Session 2 on SAME DiskPageSpace MUST fetch 0 network bytes!
+    def _forbid_network(*args: object) -> object:
+        raise AssertionError("Network should NOT be touched on warm DiskPageSpace replay!")
+
+    mem2 = ShardedSafetensorsRangeMemory("offline/synth-dense", page_space=ps, file_fetcher=_forbid_network, shard_range_fetcher=_forbid_network)  # type: ignore[arg-type]
+    with StreamingTransformerEngine(mem2, use_cuda=CUDA_BRIDGE.supports_resident_weights) as eng2:
+        out2 = eng2.generate_dense("hello", max_new_tokens=4, adaptive_precision=True)
+    assert out2["generated_token_ids"] == out_f32["generated_token_ids"]
+    assert out2["range_memory_stats"]["network_bytes_fetched"] == 0
+    assert out2["range_memory_stats"]["disk_cas_hits"] > 0
+
+    # 3. Synthetic 2-shard, 16-expert Top-2 MoE model: verify ONLY active experts streamed + f64 parity + 0-byte reload!
+    h_moe, inter_moe, n_exp = 32, 48, 16
+    moe_cfg = {
+        "head_dim": 8,
+        "hidden_size": h_moe,
+        "model_type": "qwen3_moe",
+        "moe_intermediate_size": inter_moe,
+        "norm_topk_prob": True,
+        "num_attention_heads": 4,
+        "num_experts": n_exp,
+        "num_experts_per_tok": 2,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 100000.0,
+        "vocab_size": 32,
+    }
+    shard0_t: dict[str, np.ndarray] = {"model.embed_tokens.weight": (rng.standard_normal((32, h_moe)) * 0.2).astype(np.float32)}
+    shard1_t: dict[str, np.ndarray] = {}
+    for l_idx in range(2):
+        tgt = shard0_t if l_idx == 0 else shard1_t
+        p = f"model.layers.{l_idx}"
+        tgt[f"{p}.input_layernorm.weight"] = np.ones(h_moe, dtype=np.float32)
+        tgt[f"{p}.post_attention_layernorm.weight"] = np.ones(h_moe, dtype=np.float32)
+        tgt[f"{p}.self_attn.q_proj.weight"] = (rng.standard_normal((h_moe, h_moe)) * 0.08).astype(np.float32)
+        tgt[f"{p}.self_attn.k_proj.weight"] = (rng.standard_normal((h_moe // 2, h_moe)) * 0.08).astype(np.float32)
+        tgt[f"{p}.self_attn.v_proj.weight"] = (rng.standard_normal((h_moe // 2, h_moe)) * 0.08).astype(np.float32)
+        tgt[f"{p}.self_attn.o_proj.weight"] = (rng.standard_normal((h_moe, h_moe)) * 0.08).astype(np.float32)
+        tgt[f"{p}.self_attn.q_norm.weight"] = np.ones(8, dtype=np.float32)
+        tgt[f"{p}.self_attn.k_norm.weight"] = np.ones(8, dtype=np.float32)
+        tgt[f"{p}.mlp.gate.weight"] = (rng.standard_normal((n_exp, h_moe)) * 0.3).astype(np.float32)
+        for e in range(n_exp):
+            tgt[f"{p}.mlp.experts.{e}.gate_proj.weight"] = (rng.standard_normal((inter_moe, h_moe)) * 0.08).astype(np.float32)
+            tgt[f"{p}.mlp.experts.{e}.up_proj.weight"] = (rng.standard_normal((inter_moe, h_moe)) * 0.08).astype(np.float32)
+            tgt[f"{p}.mlp.experts.{e}.down_proj.weight"] = (rng.standard_normal((h_moe, inter_moe)) * 0.08).astype(np.float32)
+    s0_bytes = _pack_bf16_safetensors(shard0_t)
+    s1_bytes = _pack_bf16_safetensors(shard1_t)
+    wmap = {k: "model-00001-of-00002.safetensors" for k in shard0_t}
+    wmap.update({k: "model-00002-of-00002.safetensors" for k in shard1_t})
+    idx_bytes = json.dumps({"metadata": {"total_size": len(s0_bytes) + len(s1_bytes)}, "weight_map": wmap}).encode("utf-8")
+    moe_cfg_bytes = json.dumps(moe_cfg).encode("utf-8")
+
+    def _moe_file(fn: str) -> bytes:
+        if fn == "config.json":
+            return moe_cfg_bytes
+        if fn == "model.safetensors.index.json":
+            return idx_bytes
+        raise FileNotFoundError(fn)
+
+    def _moe_shard(shard: str, lo: int, hi: int) -> tuple[bytes, int | None]:
+        src = s0_bytes if shard == "model-00001-of-00002.safetensors" else s1_bytes
+        return src[lo:hi], len(src)
+
+    ps_moe = DiskPageSpace(tmp_path / "moe_ps")
+    mem_moe = ShardedSafetensorsRangeMemory("offline/synth-moe", page_space=ps_moe, file_fetcher=_moe_file, shard_range_fetcher=_moe_shard)
+    with StreamingTransformerEngine(mem_moe, use_cuda=CUDA_BRIDGE.supports_resident_weights) as eng_moe:
+        moe_res = eng_moe.run_sparse_moe_layers("ab", n_layers=2)
+    assert moe_res["status"] == "PASS"
+    assert moe_res["experts_fetched_fraction"] <= 0.35  # Majority of 16 experts NEVER fetched!
+    assert moe_res["layer0_moe_f64_max_diff"] is not None and moe_res["layer0_moe_f64_max_diff"] <= 1e-5
+
+    # Warm replay fetches 0 network bytes!
+    mem_moe2 = ShardedSafetensorsRangeMemory("offline/synth-moe", page_space=ps_moe, file_fetcher=_forbid_network, shard_range_fetcher=_forbid_network)  # type: ignore[arg-type]
+    with StreamingTransformerEngine(mem_moe2, use_cuda=CUDA_BRIDGE.supports_resident_weights) as eng_moe2:
+        moe_res2 = eng_moe2.run_sparse_moe_layers("ab", n_layers=2)
+    assert moe_res2["range_memory_stats"]["network_bytes_fetched"] == 0
+    assert moe_res2["layers"] == moe_res["layers"]
+
+
+def test_vi_cognitive_substrate_sheaf_consensus_cross_language_audit_and_cka(tmp_path: Path) -> None:
+    rt = VLDaemonRuntime(tmp_path / "vi_rt")
+
+    # 1. Connect a LocalModelVIAgent running our synthetic 3-layer model directly into CognitiveSubstrate!
+    cfg, blob = _build_synthetic_dense_model(seed=23, n_layers=2, hidden=32, inter=64, vocab=48)
+    cfg_bytes = json.dumps(cfg).encode("utf-8")
+    mem = ShardedSafetensorsRangeMemory(
+        "offline/local-vi-model",
+        page_space=rt.page_space,
+        file_fetcher=lambda fn: cfg_bytes if fn == "config.json" else (_ for _ in ()).throw(FileNotFoundError(fn)),
+        shard_range_fetcher=lambda sh, lo, hi: (blob[lo:hi], len(blob)),
+    )
+    with StreamingTransformerEngine(mem, use_cuda=False) as eng:
+        model_agent = LocalModelVIAgent("vi-local-model", eng, rt.vi)
+        pub_m = model_agent.infer_and_publish_claim(
+            topic="route.verdict",
+            prompt="hello",
+            max_new_tokens=2,
+            value_extractor=lambda _inf: "ALLOW",
+        )
+    assert pub_m["published"]["lane"] == "certified"
+
+    # 2. Register 3 more agents with explicit Ed25519 keys
+    k_sym = Ed25519Keypair.from_seed(bytes(range(1, 33)))
+    k_mcp = Ed25519Keypair.from_seed(bytes(range(33, 65)))
+    k_byz = Ed25519Keypair.from_seed(bytes(range(65, 97)))
+    rt.vi.register_agent("vi-symbolic", agent_kind="symbolic_router", public_key_hex=k_sym.public_key_hex)
+    rt.vi.register_agent("vi-mcp", agent_kind="mcp_external", public_key_hex=k_mcp.public_key_hex)
+    rt.vi.register_agent("vi-byz", agent_kind="mcp_external", public_key_hex=k_byz.public_key_hex)
+
+    # Negative controls: forged signature, dangling parent DAG digest, missing page_ref, unreceipted certified claim
+    good_sym = build_signed_vi_claim(
+        agent_id="vi-symbolic",
+        keypair=k_sym,
+        topic="route.verdict",
+        value="ALLOW",
+        epistemic_status=EpistemicStatus.OBSERVED,
+        parent_claim_digests=(pub_m["published"]["claim_digest"],),
+    )
+    forged = {**good_sym, "value": "TAMPERED"}
+    with pytest.raises(AuthorityRefusedError):
+        rt.vi.publish_claim(forged)
+    dangling = build_signed_vi_claim(
+        agent_id="vi-symbolic", keypair=k_sym, topic="route.verdict", value="ALLOW", parent_claim_digests=("0" * 64,)
+    )
+    with pytest.raises(AuthorityRefusedError):
+        rt.vi.publish_claim(dangling)
+    missing_page = build_signed_vi_claim(
+        agent_id="vi-symbolic", keypair=k_sym, topic="route.verdict", value="ALLOW", page_refs=("f" * 64,)
+    )
+    with pytest.raises(AuthorityRefusedError):
+        rt.vi.publish_claim(missing_page)
+
+    # Publish honest + Byzantine claims
+    rec_sym = rt.vi.publish_claim(good_sym)
+    assert rec_sym["lane"] == "hypothesis" and rec_sym["memory_digest"] is None
+    rt.vi.publish_claim(build_signed_vi_claim(agent_id="vi-mcp", keypair=k_mcp, topic="route.verdict", value="ALLOW"))
+    rt.vi.publish_claim(build_signed_vi_claim(agent_id="vi-byz", keypair=k_byz, topic="route.verdict", value="DENY"))
+
+    # Tie topic (2 vs 2) MUST refuse to guess (`REFUSED_NO_QUORUM`)!
+    rt.vi.publish_claim(build_signed_vi_claim(agent_id="vi-symbolic", keypair=k_sym, topic="tie.topic", value="X"))
+    rt.vi.publish_claim(build_signed_vi_claim(agent_id="vi-mcp", keypair=k_mcp, topic="tie.topic", value="Y"))
+    tie_res = rt.vi.audit_consensus_round("tie.topic")
+    assert tie_res["decision"] == "REFUSED_NO_QUORUM" and rt.cas_register.epoch == 0
+
+    # 3-honest vs 1-Byzantine consensus -> quarantines `vi-byz` & advances CAS epoch!
+    cons = rt.vi.audit_consensus_round("route.verdict")
+    assert cons["decision"] == "CONSENSUS_CERTIFIED_WITH_QUARANTINE"
+    assert cons["consensus_value"] == "ALLOW"
+    assert cons["quarantined_agents"] == ["vi-byz"]
+    assert rt.cas_register.epoch == 1
+
+    # Quarantined agent MUST be refused on future publications (even across a fresh daemon reload)!
+    rt_reloaded = VLDaemonRuntime(tmp_path / "vi_rt")
+    assert "vi-byz" in rt_reloaded.vi.quarantined_agents
+    with pytest.raises(AuthorityRefusedError):
+        rt_reloaded.vi.publish_claim(
+            build_signed_vi_claim(agent_id="vi-byz", keypair=k_byz, topic="new.topic", value="SNEAK")
+        )
+
+    # Standalone zero-import verification via BOTH audit.py AND audit.mjs + tamper rejection!
+    py_c, js_c = _audit_both_languages(cons, tmp_path, "vi_consensus_ok")
+    assert py_c["status"] == "PASS" and js_c["status"] == "PASS"
+    assert py_c["agents_verified"] == 4 and js_c["agents_verified"] == 4
+    tampered_claims = list(cons["claims"])
+    tampered_claims[0] = {**tampered_claims[0], "signature_hex": "00" * 64}
+    _assert_both_reject({**cons, "claims": tampered_claims}, tmp_path, "vi_consensus_bad_sig")
+
+    # 3. Cross-model basis-invariant Linear CKA (d_A = 32 != d_B = 96, structured geometry + permutation null!)
+    rng = np.random.default_rng(99)
+    # Build non-isotropic clustered representation (2 distinct semantic clusters of 4 statements each)
+    c1 = rng.standard_normal(32) * 3.0
+    c2 = rng.standard_normal(32) * 3.0
+    h_a = np.vstack([c1 + rng.standard_normal((4, 32)) * 0.25, c2 + rng.standard_normal((4, 32)) * 0.25])
+    # Embed h_a isometrically into R^96 via random orthogonal columns Q (Q^T Q = I_32)
+    q_mat, _ = np.linalg.qr(rng.standard_normal((96, 32)))
+    h_b_aligned = h_a @ q_mat.T
+    # Independent structured representation with DIFFERENT cluster geometry
+    d1, d2 = rng.standard_normal(96) * 3.0, rng.standard_normal(96) * 3.0
+    h_b_unaligned = np.vstack(
+        [(d1 if i % 2 == 0 else d2) + rng.standard_normal(96) * 0.25 for i in range(8)]
+    )
+
+    sk_a = CenteredGramRelationalSketch.from_hidden_states("model-d32", h_a.tolist())
+    sk_b_ok = CenteredGramRelationalSketch.from_hidden_states("model-d96-aligned", h_b_aligned.tolist())
+    sk_b_rand = CenteredGramRelationalSketch.from_hidden_states("model-d96-unaligned", h_b_unaligned.tolist())
+
+    rep_aligned = compare_relational_sketches(sk_a, sk_b_ok, num_permutations=32)
+    rep_unaligned = compare_relational_sketches(sk_a, sk_b_rand, num_permutations=32)
+    assert rep_aligned["linear_cka"] > 0.9999 and rep_aligned["exceeds_permutation_null"] is True
+    assert rep_unaligned["exceeds_permutation_null"] is False
+    assert rep_unaligned["linear_cka"] < 0.5

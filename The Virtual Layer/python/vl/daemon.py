@@ -1,0 +1,408 @@
+r"""Persistent Local Runtime Daemon (`VL-Daemon`) & Local HTTP JSON API (`vl.daemon`).
+
+Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
+- `DiskPageSpace` (crash-safe content-addressed 4 KiB M1 pages + persistent HTTP range index)
+- `PersistentStructuralMemory` (E0-gated certified Grounds compounding across sessions)
+- `EffectLedger` WAL (`Persist(Intent) < Execute(Effect) < Commit(Receipt)`)
+- `PersistentCasRegister` (monotonic M4 epoch state)
+- `VLRouter` (unified `VL-IR` automatic pocket lifter & Rust/CUDA/WASM router)
+- `CognitiveSubstrate` (Ed25519-signed VI Ground claims, sheaf $H^1$ consensus, $2q>N$ quorum)
+- Lazy `StreamingTransformerEngine` access for live open-model & MoE inference
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from vl.accel import BRIDGE
+from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
+from vl.canonical import parse_strict_json
+from vl.ground import NavigationCostVector
+from vl.ir import VLRouter, VLRouterError
+from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
+from vl.triad import EpistemicAdmissionError, EpistemicStatus
+from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
+
+
+def _ensure_workspace_root() -> None:
+    ws = str(WORKSPACE_ROOT)
+    if ws not in sys.path:
+        sys.path.insert(0, ws)
+
+
+class VLDaemonRuntime:
+    """Persistent single-node Virtual Layer runtime uniting Wedge A storage/routing and Wedge B VI protocol."""
+
+    def __init__(self, data_dir: Path | str, *, cost_ceiling: NavigationCostVector | None = None) -> None:
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.started_at = time.time()
+
+        self.page_space = DiskPageSpace(self.data_dir / "pagespace")
+        self.memory = PersistentStructuralMemory(self.data_dir / "memory", page_space=self.page_space)
+        self.cas_register = PersistentCasRegister(self.data_dir / "cas_epoch.json")
+        self.effect_ledger = EffectLedger(self.data_dir / "effect_wal.jsonl")
+        self.hypervisor = ReceiverHypervisor(
+            cost_ceiling=(
+                cost_ceiling
+                if cost_ceiling is not None
+                else NavigationCostVector(
+                    latency_ms=120_000.0,
+                    compute_ops=1e10,
+                    bytes_moved=2e9,
+                    verification_ops=1e7,
+                    probe_count=1e6,
+                    fallback_risk=1.0,
+                )
+            )
+        )
+        self.router = VLRouter(
+            page_space=self.page_space,
+            structural_memory=self.memory,
+            hypervisor=self.hypervisor,
+            effect_ledger=self.effect_ledger,
+        )
+        self.vi = CognitiveSubstrate(
+            self.data_dir / "vi",
+            page_space=self.page_space,
+            structural_memory=self.memory,
+            cas_register=self.cas_register,
+            hypervisor=self.hypervisor,
+        )
+
+    def status(self) -> dict[str, Any]:
+        _ensure_workspace_root()
+        cuda_info: dict[str, Any] = {"available": False}
+        try:
+            from adapters.cuda import CUDA_BRIDGE
+
+            cuda_info = CUDA_BRIDGE.device_info
+        except (ImportError, OSError, RuntimeError):
+            cuda_info = {"available": False}
+
+        wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+        return {
+            "cas_register": self.cas_register.snapshot(),
+            "cuda": cuda_info,
+            "data_dir": str(self.data_dir),
+            "native_vl_core_loaded": BRIDGE.is_native_loaded,
+            "page_space": self.page_space.stats(),
+            "platform": sys.platform,
+            "status": "OK",
+            "structural_memory": self.memory.stats(),
+            "uptime_seconds": round(time.time() - self.started_at, 3),
+            "vi_substrate": self.vi.stats(),
+            "wasm_built": wasm_path.is_file(),
+        }
+
+    def route_task(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.router.route(request).to_dict()
+
+    def put_page_b64(self, data_b64: str) -> dict[str, Any]:
+        raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+        dg = self.page_space.put_page(raw)
+        return {"byte_len": len(raw), "page_digest": dg}
+
+    def get_page_b64(self, page_digest: str) -> dict[str, Any]:
+        raw = self.page_space.get_page(page_digest)
+        return {
+            "byte_len": len(raw),
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "page_digest": page_digest,
+        }
+
+    def list_grounds(self) -> dict[str, Any]:
+        return {"grounds": self.memory.list_records(), "stats": self.memory.stats()}
+
+    def register_vi_agent(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        ident, kp = self.vi.register_agent(
+            str(payload["agent_id"]),
+            agent_kind=str(payload.get("agent_kind", "mcp_external")),
+            public_key_hex=payload.get("public_key_hex"),
+            capabilities=tuple(payload.get("capabilities", [])),
+            metadata=payload.get("metadata"),
+        )
+        return {"agent": ident.to_dict(), "managed_local_key": kp is not None}
+
+    def publish_vi_claim(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        # Accept either a pre-signed `vl.vi-claim.v1` packet OR an unsigned convenience payload for a daemon-managed agent
+        if payload.get("schema") == "vl.vi-claim.v1" and payload.get("signature_hex"):
+            claim = dict(payload)
+        else:
+            aid = str(payload["agent_id"])
+            kp = self.vi.get_local_keypair(aid)
+            if kp is None:
+                _, kp = self.vi.register_agent(
+                    aid, agent_kind=str(payload.get("agent_kind", "mcp_external"))
+                )
+            assert kp is not None
+            ep_raw = str(payload.get("epistemic_status", EpistemicStatus.OBSERVED.value)).strip().lower()
+            ep = EpistemicStatus(ep_raw)
+            claim = build_signed_vi_claim(
+                agent_id=aid,
+                keypair=kp,
+                topic=str(payload["topic"]),
+                value=payload["value"],
+                epistemic_status=ep,
+                ground_fingerprint=str(payload.get("ground_fingerprint", "")),
+                receipt_digest=str(payload.get("receipt_digest", "")),
+                page_refs=tuple(payload.get("page_refs", [])),
+                parent_claim_digests=tuple(payload.get("parent_claim_digests", [])),
+                claim_id=str(payload.get("claim_id", "")),
+            )
+        return self.vi.publish_claim(claim)
+
+    def audit_vi_consensus(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.vi.audit_consensus_round(
+            str(payload["topic"]),
+            claim_digests=payload.get("claim_digests"),
+            quarantine_dissenters=bool(payload.get("quarantine_dissenters", True)),
+        )
+
+    def list_vi_agents(self) -> dict[str, Any]:
+        return {"agents": self.vi.list_agents(), "stats": self.vi.stats()}
+
+    def get_vi_topic_claims(self, topic: str, *, lane: str | None = None) -> dict[str, Any]:
+        return {"claims": self.vi.get_topic_claims(topic, lane=lane), "topic": topic}
+
+    def run_vi_inference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run real open-model or MoE inference backed by this daemon's persistent `DiskPageSpace`."""
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import run_model_inference_live
+
+        return run_model_inference_live(
+            repo_id=str(payload.get("repo_id", "HuggingFaceTB/SmolLM2-135M-Instruct")),
+            prompt=str(payload.get("prompt", "The capital of France is")),
+            max_new_tokens=int(payload.get("max_new_tokens", 8)),
+            max_layers=(None if payload.get("max_layers") is None else int(payload["max_layers"])),
+            use_cuda=bool(payload.get("use_cuda", True)),
+            adaptive_precision=bool(payload.get("adaptive_precision", True)),
+            early_exit=bool(payload.get("early_exit", False)),
+            page_space=self.page_space,
+            mode=str(payload.get("mode", "dense")),
+        )
+
+    def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
+        """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            tf.write(json.dumps(bundle))
+            tmp_path = Path(tf.name)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(tmp_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                raise AuthorityRefusedError(f"Standalone audit.py failed: {(proc.stderr or proc.stdout).strip()}")
+            return json.loads(proc.stdout)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+# ============================================================================
+# Local Threaded HTTP JSON Server & Client
+# ============================================================================
+
+class VLDaemonHTTPServer:
+    """Threaded local HTTP JSON server exposing `VLDaemonRuntime` over `127.0.0.1`."""
+
+    def __init__(self, runtime: VLDaemonRuntime, *, host: str = "127.0.0.1", port: int = 7331) -> None:
+        self.runtime = runtime
+        self.host = host
+        self.port = port
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _build_handler(self) -> type[BaseHTTPRequestHandler]:
+        rt = self.runtime
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return  # Keep stdout/stderr clean during daemon & MCP operation
+
+            def _send_json(self, status_code: int, payload: Mapping[str, Any]) -> None:
+                raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json_body(self) -> dict[str, Any]:
+                cl_str = self.headers.get("Content-Length", "0")
+                cl = int(cl_str) if cl_str.isdigit() else 0
+                if cl < 0 or cl > MAX_HTTP_BODY_BYTES:
+                    raise VLRouterError(f"Request body {cl} bytes exceeds limit {MAX_HTTP_BODY_BYTES}.")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                doc = parse_strict_json(raw)
+                if not isinstance(doc, dict):
+                    raise VLRouterError("HTTP JSON request body must be an object.")
+                return doc
+
+            def do_GET(self) -> None:  # noqa: N802
+                try:
+                    path = self.path.split("?", 1)[0]
+                    if path in ("/health", "/status", "/v1/status"):
+                        self._send_json(200, rt.status())
+                    elif path == "/v1/memory/grounds":
+                        self._send_json(200, rt.list_grounds())
+                    elif path == "/v1/vi/agents":
+                        self._send_json(200, rt.list_vi_agents())
+                    elif path.startswith("/v1/pages/"):
+                        dg = path[len("/v1/pages/"):]
+                        self._send_json(200, rt.get_page_b64(dg))
+                    elif path.startswith("/v1/vi/claims/"):
+                        topic = path[len("/v1/vi/claims/"):]
+                        self._send_json(200, rt.get_vi_topic_claims(topic))
+                    else:
+                        self._send_json(404, {"error": f"Unknown GET route {path!r}"})
+                except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except (VLRouterError, ValueError, KeyError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:  # pragma: no cover
+                    self._send_json(500, {"error": str(exc)})
+
+            def do_POST(self) -> None:  # noqa: N802
+                try:
+                    path = self.path.split("?", 1)[0]
+                    body = self._read_json_body()
+                    if path == "/v1/route":
+                        self._send_json(200, rt.route_task(body))
+                    elif path == "/v1/pages":
+                        self._send_json(200, rt.put_page_b64(str(body["data_b64"])))
+                    elif path == "/v1/vi/register":
+                        self._send_json(200, rt.register_vi_agent(body))
+                    elif path == "/v1/vi/publish":
+                        self._send_json(200, rt.publish_vi_claim(body))
+                    elif path == "/v1/vi/consensus":
+                        self._send_json(200, rt.audit_vi_consensus(body))
+                    elif path == "/v1/vi/infer":
+                        self._send_json(200, rt.run_vi_inference(body))
+                    elif path == "/v1/audit":
+                        self._send_json(200, rt.audit_bundle(body))
+                    else:
+                        self._send_json(404, {"error": f"Unknown POST route {path!r}"})
+                except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except (VLRouterError, ValueError, KeyError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:  # pragma: no cover
+                    self._send_json(500, {"error": str(exc)})
+
+        return _Handler
+
+    @property
+    def bound_port(self) -> int:
+        if self._httpd is None:
+            return self.port
+        return int(self._httpd.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.bound_port}"
+
+    def start_background(self) -> str:
+        if self._httpd is not None:
+            return self.base_url
+        self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def serve_forever(self) -> None:
+        self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._httpd.server_close()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+class VLDaemonClient:
+    """Zero-dependency HTTP client for talking to a running `VL-Daemon`."""
+
+    def __init__(self, base_url: str, *, timeout_seconds: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    def _req(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"User-Agent": "VLDaemonClient/0.1"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            try:
+                msg = json.loads(raw_err).get("error", raw_err)
+            except Exception:
+                msg = raw_err
+            if exc.code == 403:
+                raise AuthorityRefusedError(str(msg)) from exc
+            raise VLRouterError(f"HTTP {exc.code}: {msg}") from exc
+
+    def status(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/status")
+
+    def route_task(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/route", request)
+
+    def list_grounds(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/memory/grounds")
+
+    def put_page_b64(self, data_b64: str) -> dict[str, Any]:
+        return self._req("POST", "/v1/pages", {"data_b64": data_b64})
+
+    def get_page_b64(self, page_digest: str) -> dict[str, Any]:
+        return self._req("GET", f"/v1/pages/{page_digest}")
+
+    def register_vi_agent(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/vi/register", payload)
+
+    def publish_vi_claim(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/vi/publish", payload)
+
+    def audit_vi_consensus(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/vi/consensus", payload)
+
+    def list_vi_agents(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/vi/agents")
+
+    def get_vi_topic_claims(self, topic: str) -> dict[str, Any]:
+        return self._req("GET", f"/v1/vi/claims/{topic}")
+
+    def run_vi_inference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/vi/infer", payload)
+
+    def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/audit", bundle)

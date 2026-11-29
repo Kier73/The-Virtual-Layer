@@ -1086,6 +1086,206 @@ export function auditSncCapsule(capsule) {
   return { capsule_digest: expDg, elementary_cells_verified: testSamples.length, status: "PASS" };
 }
 
+export function auditViConsensusBundle(bundle) {
+  if (bundle.schema !== "vl.vi-consensus.v1") throw new AuditError("Invalid VI consensus schema");
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) if (k !== "bundle_digest") body[k] = v;
+  const expDg = domainDigest("vl.vi-consensus.v1", body);
+  if (bundle.bundle_digest !== expDg) throw new AuditError("VI consensus bundle_digest mismatch");
+
+  const active = bundle.active_agents.map(String);
+  const honest = bundle.honest_agents.map(String);
+  const quarantined = bundle.quarantined_agents.map(String);
+  if (active.length < 2 || honest.length * 2 <= active.length) {
+    throw new AuditError("VI consensus lacks strict majority (2q > N) of honest agents");
+  }
+  const honestSet = new Set(honest);
+  const quarSet = new Set(quarantined);
+  for (const h of honestSet) if (quarSet.has(h)) throw new AuditError("Honest/quarantined overlap");
+  const unionSorted = Array.from(new Set([...honest, ...quarantined])).sort(compareCodePoints);
+  const activeSorted = [...active].sort(compareCodePoints);
+  if (JSON.stringify(unionSorted) !== JSON.stringify(activeSorted)) {
+    throw new AuditError("Honest and quarantined do not partition active_agents");
+  }
+
+  const pks = bundle.agent_public_keys;
+  const claims = bundle.claims;
+  if (!Array.isArray(claims) || claims.length !== active.length) {
+    throw new AuditError("Claims count mismatch");
+  }
+  const seen = new Set();
+  for (const cl of claims) {
+    if (cl.schema !== "vl.vi-claim.v1") throw new AuditError("Invalid embedded VI claim schema");
+    const aid = String(cl.agent_id);
+    if (!(aid in pks) || seen.has(aid)) throw new AuditError(`Unknown/dup agent ${aid}`);
+    seen.add(aid);
+    if (String(cl.topic) !== String(bundle.topic)) throw new AuditError("Claim topic mismatch");
+    const clBody = {
+      agent_id: aid,
+      claim_id: String(cl.claim_id),
+      epistemic_status: String(cl.epistemic_status),
+      ground_fingerprint: String(cl.ground_fingerprint ?? ""),
+      page_refs: (cl.page_refs ?? []).map(String),
+      parent_claim_digests: (cl.parent_claim_digests ?? []).map(String),
+      receipt_digest: String(cl.receipt_digest ?? ""),
+      schema: "vl.vi-claim.v1",
+      topic: String(cl.topic),
+      value: cl.value,
+    };
+    const expClDg = domainDigest("vl.vi-claim.v1", clBody);
+    if (cl.claim_digest !== expClDg) throw new AuditError(`Tampered claim_digest for ${aid}`);
+    if (String(cl.public_key_hex) !== String(pks[aid])) throw new AuditError(`Public key mismatch for ${aid}`);
+    const sigMsg = Buffer.from(
+      canonicalJson({ agent_id: aid, claim_digest: expClDg, domain: "vl.vi-claim-sig.v1" }),
+      "utf8"
+    );
+    if (!verifyEd25519Hex(String(pks[aid]), sigMsg, String(cl.signature_hex))) {
+      throw new AuditError(`Invalid Ed25519 claim signature for ${aid}`);
+    }
+  }
+
+  const sheafRes = auditSheafBundle(bundle.sheaf_bundle);
+  const expManifestDg = domainDigest("vl.vi-consensus-manifest.v1", {
+    active_agents: active,
+    consensus_value: bundle.consensus_value,
+    honest_agents: honest,
+    prev_state_digest: String(bundle.prev_state_digest),
+    quarantined_agents: quarantined,
+    sheaf_consistent: Boolean(sheafRes.consistent),
+    topic: String(bundle.topic),
+  });
+  if (bundle.consensus_manifest_digest !== expManifestDg) {
+    throw new AuditError("consensus_manifest_digest mismatch");
+  }
+  const qCert = bundle.quorum_certificate;
+  const qRes = auditQuorumCertificate(qCert);
+  if (qCert.proposal.state_manifest_digest !== expManifestDg) {
+    throw new AuditError("Quorum state_manifest_digest does not bind consensus manifest");
+  }
+  if (qCert.proposal.predecessor_manifest_digest !== String(bundle.prev_state_digest)) {
+    throw new AuditError("Quorum predecessor_manifest_digest mismatch");
+  }
+  return {
+    agents_verified: claims.length,
+    bundle_digest: expDg,
+    quorum_votes_verified: qRes.votes_verified,
+    sheaf_consistent: sheafRes.consistent,
+    status: "PASS",
+  };
+}
+
+export function auditPrecisionEnclosureBundle(bundle) {
+  if (bundle.schema !== "vl.precision-enclosure.v1") throw new AuditError("Invalid precision enclosure schema");
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) if (k !== "bundle_digest") body[k] = v;
+  const expDg = domainDigest("vl.precision-enclosure.v1", body);
+  if (bundle.bundle_digest !== expDg) throw new AuditError("Precision enclosure bundle_digest mismatch");
+
+  let eps = parseRatJs(String(bundle.initial_error_radius));
+  if (ratCmp(eps, [0n, 1n]) < 0) throw new AuditError("Negative initial_error_radius");
+  for (const st of bundle.steps) {
+    const lip = parseRatJs(String(st.lipschitz_upper));
+    const eta = parseRatJs(String(st.local_error_radius));
+    if (ratCmp(lip, [0n, 1n]) < 0 || ratCmp(eta, [0n, 1n]) < 0) {
+      throw new AuditError("Negative Lipschitz or local error");
+    }
+    eps = ratAdd(ratMul(lip, eps), eta);
+  }
+  const termEps = parseRatJs(String(bundle.terminal_error_radius));
+  if (ratCmp(termEps, eps) < 0) throw new AuditError("terminal_error_radius under-approximates propagated bound");
+
+  const obsGap = parseRatJs(String(bundle.observed_gap));
+  const diffN = parseRatJs(String(bundle.rival_diff_norm_upper));
+  const headP = parseRatJs(String(bundle.rival_head_perturbation_upper));
+  if (ratCmp(diffN, [0n, 1n]) < 0 || ratCmp(headP, [0n, 1n]) < 0) {
+    throw new AuditError("Negative norm or head perturbation");
+  }
+  const expMargin = ratSub(ratSub(obsGap, ratMul(diffN, termEps)), headP);
+  const declMargin = parseRatJs(String(bundle.certified_lower_margin));
+  if (ratCmp(declMargin, expMargin) !== 0) throw new AuditError("certified_lower_margin mismatch");
+  const expInv = ratCmp(expMargin, [0n, 1n]) > 0;
+  if (Boolean(bundle.certified_invariant) !== expInv) throw new AuditError("certified_invariant mismatch");
+  const expDec = expInv ? "CERTIFIED_TOP1_INVARIANT" : "AMBIGUOUS_MARGIN_ESCALATE";
+  if (bundle.decision !== expDec) throw new AuditError("decision mismatch");
+  return { bundle_digest: expDg, certified_invariant: expInv, decision: expDec, status: "PASS" };
+}
+
+function sl2MulMod(m1, m2, p) {
+  return [
+    [(m1[0][0] * m2[0][0] + m1[0][1] * m2[1][0]) % p, (m1[0][0] * m2[0][1] + m1[0][1] * m2[1][1]) % p],
+    [(m1[1][0] * m2[0][0] + m1[1][1] * m2[1][0]) % p, (m1[1][0] * m2[0][1] + m1[1][1] * m2[1][1]) % p],
+  ];
+}
+
+export function auditSymplecticRayBundle(bundle) {
+  if (bundle.schema !== "vl.symplectic-ray.v1") throw new AuditError("Invalid symplectic ray schema");
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) if (k !== "receipt_digest") body[k] = v;
+  const expDg = domainDigest("vl.symplectic-ray.v1", body);
+  if (bundle.receipt_digest !== expDg) throw new AuditError("Symplectic receipt_digest mismatch");
+  const pNum = Number(bundle.field_modulus);
+  if (!isPrimeJs(pNum) || pNum < 3) throw new AuditError("field_modulus must be odd prime");
+  const p = BigInt(pNum);
+  const rawSteps = String(bundle.steps_decimal);
+  if (!/^[0-9]{1,1000}$/.test(rawSteps)) throw new AuditError("Invalid steps_decimal");
+  const steps = BigInt(rawSteps);
+  const pattern = bundle.pattern.map((x) => ((BigInt(x) % p) + p) % p);
+  if (pattern.length === 0 || pattern.length > 256) throw new AuditError("Invalid pattern");
+
+  const stepM = (a) => [
+    [0n, p - 1n],
+    [1n, ((-2n * a) % p + p) % p],
+  ];
+  const plen = BigInt(pattern.length);
+  const q = steps / plen;
+  const r = Number(steps % plen);
+  const ident = [
+    [1n, 0n],
+    [0n, 1n],
+  ];
+  let cyc = ident;
+  for (const a of pattern) cyc = sl2MulMod(stepM(a), cyc, p);
+  let power = ident;
+  let base = cyc;
+  let e = q;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) power = sl2MulMod(base, power, p);
+    base = sl2MulMod(base, base, p);
+    e >>= 1n;
+  }
+  for (let i = 0; i < r; i++) power = sl2MulMod(stepM(pattern[i]), power, p);
+
+  const decl = bundle.matrix;
+  if (
+    BigInt(decl[0][0]) !== power[0][0] ||
+    BigInt(decl[0][1]) !== power[0][1] ||
+    BigInt(decl[1][0]) !== power[1][0] ||
+    BigInt(decl[1][1]) !== power[1][1]
+  ) {
+    throw new AuditError("SL(2, F_p) matrix mismatch");
+  }
+  const det = ((power[0][0] * power[1][1] - power[0][1] * power[1][0]) % p + p) % p;
+  if (det !== 1n) throw new AuditError("Matrix determinant !== 1 mod p");
+
+  const src = ((BigInt(bundle.source) % p) + p) % p;
+  const ray = bundle.ray;
+  if (power[0][1] === 0n) {
+    const expSite = Number((power[0][0] * src) % p);
+    if (ray.kind !== "delta" || Number(ray.site) !== expSite || ray.a !== null || ray.b !== null || Number(ray.p) !== pNum) {
+      throw new AuditError("Delta symplectic ray mismatch");
+    }
+  } else {
+    const invB = modInvBig(power[0][1], p);
+    const inv2 = modInvBig(2n, p);
+    const expA = Number((power[1][1] * invB * inv2) % p);
+    const expB = Number((((-src * invB) % p) + p) % p);
+    if (ray.kind !== "flat" || Number(ray.a) !== expA || Number(ray.b) !== expB || ray.site !== null || Number(ray.p) !== pNum) {
+      throw new AuditError("Flat symplectic ray mismatch");
+    }
+  }
+  return { field_modulus: pNum, ray_kind: ray.kind, receipt_digest: expDg, status: "PASS" };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -1100,6 +1300,12 @@ export function auditAnyBundle(bundle) {
       return auditKoopmanBundle(bundle);
     case "vl.pfg001-flow.v1":
       return auditPfg001FlowBundle(bundle);
+    case "vl.vi-consensus.v1":
+      return auditViConsensusBundle(bundle);
+    case "vl.precision-enclosure.v1":
+      return auditPrecisionEnclosureBundle(bundle);
+    case "vl.symplectic-ray.v1":
+      return auditSymplecticRayBundle(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

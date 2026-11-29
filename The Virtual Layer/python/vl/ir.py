@@ -1,0 +1,1217 @@
+r"""Unified Intermediate Representation (`VL-IR`) & Automatic Self-Routing Engine (`vl.ir`).
+
+Governing routing equation:
+$$\mathcal{R}_{\text{IR}}(Q) = \arg\min_{r \in \operatorname{Pareto}(\mathcal{A}(Q),\, B)} \mathbf{C}(r)
+\quad \text{subject to } \operatorname{Hypervisor}(r) = \texttt{ALLOW},$$
+where $\mathcal{A}(Q)$ automatically probes incoming streams, programs, sequences, clauses, and tensors:
+1. Checks `PersistentStructuralMemory` for previously certified Grounds across sessions ($\mathbf{C}_{k+1} \prec \mathbf{C}_k$).
+2. Lifts admissible algebraic pockets (6-rung laws, Rule 90 Frobenius, $O(N)$ Rho-Orbit Atlas,
+   Four-Russians $\mathbb{F}_2$ programs, RV32IM basic blocks, $\mathrm{SL}(2,\mathbb{F}_p)$ symplectic rays,
+   A17 2-SAT obstruction routing, Hankel predictive laws).
+3. Refuses uncertified/chaotic/mixed-ring pockets honestly (unwrapped prefixes $\to$ `FITTED` refusal,
+   Putnam Guard on Rule 30/110 $\to$ bounded step fallback, mixed-ring RV32 / `add_const` $\to$ exact fallback).
+4. Routes irreducible numeric/program work to native Rust `vl-core`, RTX CUDA `vl_cuda`, or import-free `vl_wasm.wasm`.
+"""
+
+from __future__ import annotations
+
+from array import array
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+from vl.accel import BRIDGE
+from vl.authority import AuthorityRefusedError, EffectLedger, PageSpace, ReceiverHypervisor
+from vl.canonical import domain_digest, sha256_hex
+from vl.causal_kernel import (
+    RhoOrbitAtlas,
+    build_ckn_nonlinear_vm_map,
+    causality_anf_profile,
+    rule90_lucas_oracle_cell,
+    rule90_navigate,
+)
+from vl.data_ground import DataGroundRefused, admit_byte_window
+from vl.ground import NavigationCostVector, StructuralMemory
+from vl.law import (
+    CertifiedLaw,
+    certify_sequence_law,
+    find_coordinate_int,
+    find_coordinate_lcg,
+)
+from vl.store import DiskPageSpace, PersistentStructuralMemory
+from vl.symplectic import SymplecticTransferGround, verify_symplectic_receipt
+from vl.triad import EpistemicStatus
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+GF2_COLD_CROSSOVER_CYCLES: int = 160
+MAX_CA_FALLBACK_CELL_STEPS: int = 2_000_000
+
+
+class VLRouterError(ValueError):
+    """Raised on malformed VL-IR task specifications."""
+
+
+def _ensure_workspace_on_path() -> None:
+    ws = str(WORKSPACE_ROOT)
+    if ws not in sys.path:
+        sys.path.insert(0, ws)
+
+
+def _step_elementary_ca(bits: list[int], rule: int, steps: int) -> list[int]:
+    n = len(bits)
+    cur = list(bits)
+    for _ in range(steps):
+        nxt = [0] * n
+        for i in range(n):
+            pat = (cur[(i - 1) % n] << 2) | (cur[i] << 1) | cur[(i + 1) % n]
+            nxt[i] = (rule >> pat) & 1
+        cur = nxt
+    return cur
+
+
+@dataclass(frozen=True)
+class VLTask:
+    """Canonical JSON-serializable VL-IR request."""
+
+    kind: str
+    payload: Mapping[str, Any]
+    task_id: str = ""
+    cost_ceiling: NavigationCostVector | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not str or not self.kind.strip():
+            raise VLRouterError("VLTask.kind must be a non-empty string.")
+        if not isinstance(self.payload, Mapping):
+            raise VLRouterError("VLTask.payload must be a JSON object/mapping.")
+        norm_payload = dict(self.payload)
+        object.__setattr__(self, "payload", norm_payload)
+        if not self.task_id:
+            tid = "vl-" + domain_digest("vl.ir-task.v1", {"kind": self.kind, "payload": norm_payload})[:16]
+            object.__setattr__(self, "task_id", tid)
+
+    @property
+    def task_digest(self) -> str:
+        return domain_digest("vl.ir-task.v1", {"kind": self.kind, "payload": self.payload, "task_id": self.task_id})
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VLTask:
+        if not isinstance(data, Mapping):
+            raise VLRouterError("VLTask dict must be a mapping.")
+        kind = str(data.get("kind", "auto"))
+        payload = data.get("payload")
+        if payload is None:
+            # Allow flat request dicts when `kind` is omitted or inline
+            payload = {k: v for k, v in data.items() if k not in ("kind", "task_id", "cost_ceiling")}
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("VLTask payload must be a mapping.")
+        ceiling_raw = data.get("cost_ceiling")
+        ceiling: NavigationCostVector | None = None
+        if isinstance(ceiling_raw, Mapping):
+            ceiling = NavigationCostVector(
+                latency_ms=float(ceiling_raw.get("latency_ms", 60_000.0)),
+                compute_ops=float(ceiling_raw.get("compute_ops", 1e9)),
+                bytes_moved=float(ceiling_raw.get("bytes_moved", 1e9)),
+                verification_ops=float(ceiling_raw.get("verification_ops", 1e7)),
+                probe_count=float(ceiling_raw.get("probe_count", 1e6)),
+                fallback_risk=float(ceiling_raw.get("fallback_risk", 1.0)),
+            )
+        return cls(
+            kind=kind,
+            payload=payload,
+            task_id=str(data.get("task_id", "")),
+            cost_ceiling=ceiling,
+        )
+
+
+@dataclass(frozen=True)
+class VLRouteReceipt:
+    """Content-addressed verifiable execution receipt emitted by `VLRouter`."""
+
+    task_id: str
+    task_digest: str
+    requested_kind: str
+    resolved_kind: str
+    route_chosen: str
+    backend_used: str
+    lift_applied: bool
+    cache_hit: bool
+    epistemic_status: str
+    hypervisor_decision: str
+    ground_fingerprint: str | None
+    cost_vector: dict[str, float]
+    result: Any
+    receipt_digest: str = ""
+
+    def __post_init__(self) -> None:
+        body = {
+            "backend_used": self.backend_used,
+            "cache_hit": self.cache_hit,
+            "cost_vector": self.cost_vector,
+            "epistemic_status": self.epistemic_status,
+            "ground_fingerprint": self.ground_fingerprint,
+            "hypervisor_decision": self.hypervisor_decision,
+            "lift_applied": self.lift_applied,
+            "requested_kind": self.requested_kind,
+            "resolved_kind": self.resolved_kind,
+            "result": self.result,
+            "route_chosen": self.route_chosen,
+            "schema": "vl.route-receipt.v1",
+            "task_digest": self.task_digest,
+            "task_id": self.task_id,
+        }
+        dg = domain_digest("vl.route-receipt.v1", body)
+        object.__setattr__(self, "receipt_digest", dg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend_used": self.backend_used,
+            "cache_hit": self.cache_hit,
+            "cost_vector": dict(self.cost_vector),
+            "epistemic_status": self.epistemic_status,
+            "ground_fingerprint": self.ground_fingerprint,
+            "hypervisor_decision": self.hypervisor_decision,
+            "lift_applied": self.lift_applied,
+            "receipt_digest": self.receipt_digest,
+            "requested_kind": self.requested_kind,
+            "resolved_kind": self.resolved_kind,
+            "result": self.result,
+            "route_chosen": self.route_chosen,
+            "schema": "vl.route-receipt.v1",
+            "task_digest": self.task_digest,
+            "task_id": self.task_id,
+        }
+
+
+class VLRouter:
+    r"""Self-routing `VL-IR` analyzer & executor backed by durable `PageSpace`, `StructuralMemory`,
+    `EffectLedger`, and `ReceiverHypervisor`.
+
+    Automatically detects liftable pockets across incoming tasks, caches certified Grounds durably
+    across sessions, and routes irreducible work to native Rust (`vl-core`), RTX CUDA (`vl_cuda`),
+    or import-free WASM (`vl_wasm.wasm`).
+    """
+
+    def __init__(
+        self,
+        *,
+        page_space: PageSpace | None = None,
+        structural_memory: StructuralMemory | None = None,
+        hypervisor: ReceiverHypervisor | None = None,
+        effect_ledger: EffectLedger | None = None,
+    ) -> None:
+        self.page_space: PageSpace = page_space if page_space is not None else PageSpace()
+        self.memory: StructuralMemory = structural_memory if structural_memory is not None else StructuralMemory()
+        self.hypervisor: ReceiverHypervisor = (
+            hypervisor
+            if hypervisor is not None
+            else ReceiverHypervisor(
+                cost_ceiling=NavigationCostVector(
+                    latency_ms=60_000.0,
+                    compute_ops=1e9,
+                    bytes_moved=5e8,
+                    verification_ops=1e7,
+                    probe_count=1e6,
+                    fallback_risk=1.0,
+                )
+            )
+        )
+        self.effect_ledger = effect_ledger
+        self._rho_cache: dict[str, RhoOrbitAtlas] = {}
+        self._gf2_mem_cache: dict[str, Any] = {}
+
+    def _effective_hypervisor(self, task: VLTask) -> ReceiverHypervisor:
+        if task.cost_ceiling is None:
+            return self.hypervisor
+        return ReceiverHypervisor(
+            cost_ceiling=task.cost_ceiling,
+            admitted_ground_fingerprints=self.hypervisor.admitted_grounds,
+        )
+
+    def _find_cached_ground(self, sig_key: str) -> tuple[str, dict[str, Any]] | None:
+        if isinstance(self.memory, PersistentStructuralMemory):
+            return self.memory.find_by_signature(sig_key)
+        for rid, rec in self.memory._records.items():
+            if rec.get("spec", {}).get("_signature_key") == sig_key:
+                return rid, dict(rec)
+        return None
+
+    def _admit_ground(
+        self,
+        record_id: str,
+        *,
+        law_family: str,
+        status: EpistemicStatus,
+        spec: Mapping[str, Any],
+        signature_key: str,
+    ) -> str:
+        spec_with_sig = dict(spec)
+        if isinstance(self.memory, PersistentStructuralMemory):
+            return self.memory.admit(
+                record_id,
+                law_family=law_family,
+                status=status,
+                spec=spec_with_sig,
+                signature_key=signature_key,
+            )
+        spec_with_sig["_signature_key"] = signature_key
+        return self.memory.admit(record_id, law_family=law_family, status=status, spec=spec_with_sig)
+
+    def _record_hit(self, ops_saved: float) -> None:
+        if isinstance(self.memory, PersistentStructuralMemory):
+            self.memory.record_cache_hit(ops_saved=ops_saved)
+
+    @staticmethod
+    def infer_kind(payload: Mapping[str, Any]) -> str:
+        """Inspect an untyped payload and infer its canonical VL-IR task kind."""
+        if "samples" in payload:
+            return "sequence_navigate"
+        if "rule" in payload and ("initial_bits" in payload or "cells" in payload):
+            return "ca_navigate"
+        if "f_next" in payload or "vm_reg_bits" in payload:
+            return "finite_map_navigate"
+        if "ops" in payload and "size_bytes" in payload:
+            return "gf2_program"
+        if "rv32_words" in payload or "elf_hex" in payload:
+            return "rv32_program"
+        if "p" in payload and "pattern" in payload:
+            return "symplectic_navigate"
+        if "clauses" in payload and "n_vars" in payload:
+            return "sat_solve"
+        if "tensor_op" in payload:
+            return "tensor_op"
+        if "wasm_op" in payload:
+            return "wasm_eval"
+        if "data_hex" in payload or "utf8" in payload:
+            return "data_ground"
+        raise VLRouterError(
+            "Unable to infer VL-IR kind from payload keys: "
+            f"{sorted(payload.keys())}. Supply an explicit 'kind'."
+        )
+
+    def route(self, request: VLTask | Mapping[str, Any]) -> VLRouteReceipt:
+        """Analyze, lift/route, verify, and emit a canonical `VLRouteReceipt`."""
+        task = request if isinstance(request, VLTask) else VLTask.from_dict(request)
+        resolved = self.infer_kind(task.payload) if task.kind == "auto" else task.kind
+        hv = self._effective_hypervisor(task)
+
+        dispatch = {
+            "sequence_navigate": self._route_sequence,
+            "ca_navigate": self._route_ca,
+            "finite_map_navigate": self._route_finite_map,
+            "gf2_program": self._route_gf2_program,
+            "rv32_program": self._route_rv32_program,
+            "symplectic_navigate": self._route_symplectic,
+            "sat_solve": self._route_sat,
+            "tensor_op": self._route_tensor_op,
+            "wasm_eval": self._route_wasm,
+            "data_ground": self._route_data_ground,
+        }
+        handler = dispatch.get(resolved)
+        if handler is None:
+            raise VLRouterError(f"Unknown VL-IR task kind {resolved!r}.")
+
+        rcpt = handler(task, resolved, hv)
+        if self.effect_ledger is not None:
+            op_id = f"vl-ir:{task.task_id}:{rcpt.receipt_digest[:12]}"
+            self.effect_ledger.execute_idempotent(
+                op_id,
+                {"kind": resolved, "route": rcpt.route_chosen, "task_digest": task.task_digest},
+                lambda: {
+                    "epistemic_status": rcpt.epistemic_status,
+                    "receipt_digest": rcpt.receipt_digest,
+                    "route_chosen": rcpt.route_chosen,
+                },
+            )
+        return rcpt
+
+    # ------------------------------------------------------------------
+    # Route 1: Sequence 6-Rung Law Certification & Navigation
+    # ------------------------------------------------------------------
+    def _route_sequence(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        raw_samples = p.get("samples")
+        if not isinstance(raw_samples, Sequence) or isinstance(raw_samples, (str, bytes)) or len(raw_samples) == 0:
+            raise VLRouterError("sequence_navigate requires non-empty integer list 'samples'.")
+        samples = [int(x) for x in raw_samples]
+        declared_mod = None if p.get("modulus") is None else int(p["modulus"])
+        target_step = None if p.get("target_step") is None else int(p["target_step"])
+        target_value = None if p.get("target_value") is None else int(p["target_value"])
+        if target_step is not None and target_step < 0:
+            raise VLRouterError("target_step must be >= 0.")
+
+        sig_key = domain_digest("vl.sig.seq.v1", {"modulus": declared_mod, "samples": samples})
+        cached = self._find_cached_ground(sig_key)
+        cache_hit = False
+        if cached is not None:
+            _, rec = cached
+            law = CertifiedLaw(
+                rung=int(rec["spec"]["rung"]),
+                family=str(rec["law_family"]),
+                status=EpistemicStatus(str(rec["status"])),
+                params=dict(rec["spec"]["params"]),
+            )
+            ground_fp = str(rec["digest"])
+            cache_hit = True
+        else:
+            law = certify_sequence_law(samples, declared_modulus=declared_mod)
+            ground_fp = law.fingerprint
+            if law.status.is_admissible_ground and law.family != "tape":
+                rid = f"seq.{law.family}.{sig_key[:12]}"
+                ground_fp = self._admit_ground(
+                    rid,
+                    law_family=law.family,
+                    status=law.status,
+                    spec={"params": dict(law.params), "rung": law.rung},
+                    signature_key=sig_key,
+                )
+
+        # Epistemic Honesty Gate: NEVER extrapolate uncertified FITTED/OBSERVED/tape laws beyond observed samples!
+        if not law.status.is_admissible_ground or law.family == "tape":
+            if target_step is not None and target_step < len(samples):
+                elapsed_ms = (time.perf_counter() - t0) * 1e3
+                cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(len(samples)), probe_count=float(len(samples)))
+                return VLRouteReceipt(
+                    task_id=task.task_id,
+                    task_digest=task.task_digest,
+                    requested_kind=task.kind,
+                    resolved_kind=resolved,
+                    route_chosen=f"observed:in_prefix.{law.family}",
+                    backend_used="python-exact",
+                    lift_applied=False,
+                    cache_hit=False,
+                    epistemic_status=law.status.value,
+                    hypervisor_decision="ALLOW",
+                    ground_fingerprint=None,
+                    cost_vector=cost.to_dict(),
+                    result={
+                        "family": law.family,
+                        "in_observed_window": True,
+                        "note": "Uncertified law; returned exact observed prefix value without extrapolation.",
+                        "target_step": target_step,
+                        "value": samples[target_step],
+                    },
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(len(samples)), fallback_risk=1.0)
+            verdict = hv.evaluate(
+                proposal_id=task.task_id,
+                ground_fingerprint=ground_fp,
+                epistemic_status=law.status,
+                cost=cost,
+            )
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen=f"refused:epistemic_{law.status.value.lower()}",
+                backend_used="none",
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=law.status.value,
+                hypervisor_decision=verdict.decision,
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={
+                    "family": law.family,
+                    "reason": verdict.reason,
+                    "refused_extrapolation": True,
+                    "rung": law.rung,
+                },
+            )
+
+        # Certified Ground navigation
+        step_val = None
+        if target_step is not None:
+            step_val = law.evaluate_step(target_step)
+        inv_coord = None
+        if target_value is not None:
+            if law.family == "int" and law.params.get("modulus") is not None:
+                inv_coord = find_coordinate_int(
+                    int(law.params["x0"]), int(law.params["delta"]), int(law.params["modulus"]), target_value
+                )
+            elif law.family == "lcg":
+                inv_coord = find_coordinate_lcg(
+                    int(law.params["a"]), int(law.params["c"]), int(law.params["modulus"]), int(law.params["x0"]), target_value
+                )
+
+        ops = float(max(1, (target_step or 1).bit_length() if law.family in ("lcg", "gf2", "kreg") else 1))
+        naive_ops = float(max(len(samples), target_step or len(samples)))
+        if cache_hit:
+            self._record_hit(ops_saved=max(0.0, naive_ops - ops))
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=ops,
+            bytes_moved=float(8 * len(samples)),
+            verification_ops=2.0 if law.family == "lcg" else 1.0,
+            probe_count=0.0 if cache_hit else float(len(samples)),
+            fallback_risk=0.0,
+        )
+        verdict = hv.evaluate(
+            proposal_id=task.task_id,
+            ground_fingerprint=ground_fp,
+            epistemic_status=law.status,
+            cost=cost,
+        )
+        if verdict.decision != "ALLOW":
+            raise AuthorityRefusedError(f"Hypervisor refused sequence_navigate: {verdict.reason}")
+
+        backend = "cached-ground" if cache_hit else ("rust-vl-core" if (law.family == "lcg" and BRIDGE.is_native_loaded) else "python-exact")
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"lift:law.{law.family}+{'cache' if cache_hit else backend}",
+            backend_used=backend,
+            lift_applied=True,
+            cache_hit=cache_hit,
+            epistemic_status=law.status.value,
+            hypervisor_decision=verdict.decision,
+            ground_fingerprint=ground_fp,
+            cost_vector=cost.to_dict(),
+            result={
+                "family": law.family,
+                "inverse_coordinate": inv_coord,
+                "params": dict(law.params),
+                "rung": law.rung,
+                "target_step": target_step,
+                "value": step_val,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 2: Cellular Automaton + Tier C Putnam Guard + Rust Frobenius
+    # ------------------------------------------------------------------
+    def _route_ca(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        rule = int(p["rule"])
+        if not (0 <= rule <= 255):
+            raise VLRouterError("CA rule must be in 0..255.")
+        steps = int(p.get("steps", 1))
+        if steps < 0:
+            raise VLRouterError("steps must be >= 0.")
+
+        import numpy as np
+
+        if "initial_bits" in p:
+            init_bits = [int(b) & 1 for b in p["initial_bits"]]
+            x0 = np.asarray(init_bits, dtype=np.uint8)
+        else:
+            cells = int(p.get("cells", 1009))
+            seed = int(p.get("seed", 90))
+            if cells <= 0:
+                raise VLRouterError("cells must be >= 1.")
+            x0 = np.random.default_rng(seed).integers(0, 2, cells, dtype=np.uint8)
+        n_cells = int(x0.size)
+
+        putnam = causality_anf_profile(rule, max_t=5)
+        if rule == 90 and putnam["admitted_for_sparse_kernel"]:
+            y, rec = rule90_navigate(x0, steps)
+            lucas_checked = False
+            if steps.bit_count() <= 24:
+                bit0, _ = rule90_lucas_oracle_cell(x0, steps, 0)
+                if bit0 != int(y[0]):
+                    raise AuthorityRefusedError("Rule 90 Lucas oracle mismatch!")
+                lucas_checked = True
+            sig_key = domain_digest("vl.sig.ca.v1", {"cells": n_cells, "rule": rule})
+            cached = self._find_cached_ground(sig_key)
+            cache_hit = cached is not None
+            if cached is None:
+                ground_fp = self._admit_ground(
+                    f"ca.rule90.{n_cells}",
+                    law_family="gf2",
+                    status=EpistemicStatus.CERTIFIED_GROUND,
+                    spec={"cells": n_cells, "putnam": putnam["decision"], "rule": rule},
+                    signature_key=sig_key,
+                )
+            else:
+                ground_fp = str(cached[1]["digest"])
+                self._record_hit(ops_saved=float(max(0, n_cells * steps - rec.bit_ops_navigate)))
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(
+                latency_ms=elapsed_ms,
+                compute_ops=float(rec.bit_ops_navigate),
+                bytes_moved=float(n_cells),
+                verification_ops=1.0 if lucas_checked else 0.0,
+                fallback_risk=0.0,
+            )
+            verdict = hv.evaluate(
+                proposal_id=task.task_id,
+                ground_fingerprint=ground_fp,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+                cost=cost,
+            )
+            if verdict.decision != "ALLOW":
+                raise AuthorityRefusedError(f"Hypervisor refused ca_navigate: {verdict.reason}")
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="lift:ca.rule90_frobenius",
+                backend_used="rust-vl-core" if BRIDGE.is_native_loaded else "python-exact",
+                lift_applied=True,
+                cache_hit=cache_hit,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision=verdict.decision,
+                ground_fingerprint=ground_fp,
+                cost_vector=cost.to_dict(),
+                result={
+                    "bit_ops_navigate": rec.bit_ops_navigate,
+                    "cells": n_cells,
+                    "lucas_checked": lucas_checked,
+                    "popcount": rec.popcount,
+                    "putnam_decision": putnam["decision"],
+                    "result_digest": rec.result_digest,
+                    "sample_prefix": [int(v) for v in y[:16]],
+                    "steps": str(steps),
+                },
+            )
+
+        # Putnam Guard refused sparse lifting (e.g., Rule 30 / Rule 110) -> bounded direct execution or budget refusal!
+        work = n_cells * steps
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        if work > MAX_CA_FALLBACK_CELL_STEPS:
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(work), fallback_risk=1.0)
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="refused:putnam_irreducible_over_budget",
+                backend_used="none",
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.OBSERVED.value,
+                hypervisor_decision="REFUSE",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={
+                    "max_fallback_cell_steps": MAX_CA_FALLBACK_CELL_STEPS,
+                    "putnam_decision": putnam["decision"],
+                    "reason": f"Rule {rule} failed Putnam Guard; direct work {work} exceeds fallback ceiling.",
+                    "required_cell_steps": work,
+                    "rule": rule,
+                },
+            )
+
+        out_bits = _step_elementary_ca([int(v) for v in x0.tolist()], rule, steps)
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, work)), bytes_moved=float(n_cells))
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="fallback:ca.direct_step_after_putnam",
+            backend_used="python-exact",
+            lift_applied=False,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.OBSERVED.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=None,
+            cost_vector=cost.to_dict(),
+            result={
+                "cells": n_cells,
+                "putnam_decision": putnam["decision"],
+                "result_digest": sha256_hex(bytes(out_bits)),
+                "rule": rule,
+                "sample_prefix": out_bits[:16],
+                "steps": str(steps),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 3: Finite Deterministic Map -> Native Rust O(N) Rho-Orbit Atlas
+    # ------------------------------------------------------------------
+    def _route_finite_map(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        import numpy as np
+
+        if "vm_reg_bits" in p:
+            bits = int(p["vm_reg_bits"])
+            sig_key = domain_digest("vl.sig.rho.vm.v1", {"vm_reg_bits": bits})
+            cache_hit = sig_key in self._rho_cache
+            if not cache_hit:
+                f_map, obs_mod = build_ckn_nonlinear_vm_map(reg_bits=bits)
+                self._rho_cache[sig_key] = RhoOrbitAtlas.build(f_map, observer_mask=obs_mod - 1)
+            atlas = self._rho_cache[sig_key]
+        else:
+            f_list = [int(v) for v in p["f_next"]]
+            obs_mask = None if p.get("observer_mask") is None else int(p["observer_mask"])
+            sig_key = domain_digest("vl.sig.rho.map.v1", {"f_next": f_list, "observer_mask": obs_mask})
+            cache_hit = sig_key in self._rho_cache
+            if not cache_hit:
+                self._rho_cache[sig_key] = RhoOrbitAtlas.build(np.asarray(f_list, dtype=np.int32), observer_mask=obs_mask)
+            atlas = self._rho_cache[sig_key]
+
+        ground_fp = self._admit_ground(
+            f"rho.atlas.{sig_key[:12]}",
+            law_family="fgraph",
+            status=EpistemicStatus.CERTIFIED_GROUND,
+            spec=atlas.summary(),
+            signature_key=sig_key,
+        )
+        state0 = int(p.get("state0", 0))
+        steps = None if p.get("steps") is None else int(p["steps"])
+        target_obs = None if p.get("target_obs") is None else int(p["target_obs"])
+        fwd = atlas.forward(state0, steps) if steps is not None else None
+        hit = atlas.first_hit(state0, target_obs) if target_obs is not None else None
+        if cache_hit:
+            self._record_hit(ops_saved=float(atlas.n_states))
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=1.0 if cache_hit else float(atlas.n_states),
+            bytes_moved=float(4 * atlas.n_states),
+        )
+        verdict = hv.evaluate(
+            proposal_id=task.task_id,
+            ground_fingerprint=ground_fp,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+            cost=cost,
+        )
+        if verdict.decision != "ALLOW":
+            raise AuthorityRefusedError(f"Hypervisor refused finite_map_navigate: {verdict.reason}")
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="lift:rho_orbit_atlas",
+            backend_used="cached-ground" if cache_hit else ("rust-vl-core" if BRIDGE.is_native_loaded else "python-exact"),
+            lift_applied=True,
+            cache_hit=cache_hit,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision=verdict.decision,
+            ground_fingerprint=ground_fp,
+            cost_vector=cost.to_dict(),
+            result={
+                "atlas_summary": atlas.summary(),
+                "first_hit_step": hit,
+                "forward_state": fwd,
+                "proved_never": (target_obs is not None and hit is None),
+                "state0": state0,
+                "steps": None if steps is None else str(steps),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 4: GF(2) Byte Program -> Crossover-Guided Four-Russians vs Native Step
+    # ------------------------------------------------------------------
+    def _route_gf2_program(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        from adapters.algebra_sat import (
+            ByteOp,
+            CompiledGf2Ground,
+            Gf2ByteProgram,
+            UnsupportedGroundError,
+            compile_gf2_byte_ground,
+        )
+
+        t0 = time.perf_counter()
+        p = task.payload
+        size_bytes = int(p["size_bytes"])
+        ops_spec = [
+            {"arg": int(o.get("arg", o.get("src", 0))), "dst": int(o["dst"]), "op": str(o["op"])}
+            for o in p["ops"]
+        ]
+        byte_ops = [ByteOp(o["op"], o["dst"], o["arg"]) for o in ops_spec]
+        prog = Gf2ByteProgram(size_bytes, byte_ops)
+        raw_in = bytes.fromhex(str(p["input_hex"]))
+        cycles = int(p.get("cycles", 1))
+        if len(raw_in) != size_bytes or cycles < 0:
+            raise VLRouterError("Invalid input_hex length or negative cycles for gf2_program.")
+
+        sig_key = domain_digest("vl.sig.gf2.v1", {"ops": ops_spec, "size_bytes": size_bytes})
+        cached_rec = self._find_cached_ground(sig_key)
+        compiled: CompiledGf2Ground | None = self._gf2_mem_cache.get(sig_key)
+
+        # Rehydrate CompiledGf2Ground from DiskPageSpace across sessions if previously compiled!
+        if compiled is None and cached_rec is not None:
+            spec = cached_rec[1]["spec"]
+            a_pages = spec.get("a_cols_pages")
+            b_pages = spec.get("b_words_pages")
+            if a_pages and b_pages and isinstance(self.page_space, DiskPageSpace):
+                a_raw = self.page_space.get_blob(a_pages)
+                b_raw = self.page_space.get_blob(b_pages)
+                a_arr = array("Q")
+                a_arr.frombytes(a_raw)
+                b_arr = array("Q")
+                b_arr.frombytes(b_raw)
+                compiled = CompiledGf2Ground(size_bytes, int(spec["n_words"]), a_arr, b_arr)
+                self._gf2_mem_cache[sig_key] = compiled
+
+        if compiled is not None:
+            out_bytes = compiled.jump(raw_in, cycles)
+            ground_fp = str(cached_rec[1]["digest"]) if cached_rec is not None else sig_key
+            log_ops = float(max(1, cycles.bit_length()) * size_bytes)
+            self._record_hit(ops_saved=float(max(0, cycles * len(byte_ops) - log_ops)))
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=log_ops, bytes_moved=float(size_bytes))
+            verdict = hv.evaluate(
+                proposal_id=task.task_id,
+                ground_fingerprint=ground_fp,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+                cost=cost,
+            )
+            if verdict.decision != "ALLOW":
+                raise AuthorityRefusedError(f"Hypervisor refused gf2_program: {verdict.reason}")
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="lift:gf2.four_russians+cached_ground",
+                backend_used="rust-vl-core" if BRIDGE.is_native_loaded else "python-exact",
+                lift_applied=True,
+                cache_hit=True,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision=verdict.decision,
+                ground_fingerprint=ground_fp,
+                cost_vector=cost.to_dict(),
+                result={"cycles": cycles, "output_hex": out_bytes.hex()},
+            )
+
+        # Below cold crossover: execute directly in Rust native byte executor (faster than compiling!)
+        if cycles < GF2_COLD_CROSSOVER_CYCLES and prog._packed_u32 is not None and BRIDGE.is_native_loaded:
+            out_bytes = prog.execute_native(raw_in, cycles=cycles)
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(
+                latency_ms=elapsed_ms, compute_ops=float(max(1, cycles * len(byte_ops))), bytes_moved=float(size_bytes)
+            )
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="native:gf2.rust_step_below_crossover",
+                backend_used="rust-vl-core",
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision="ALLOW",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={"crossover_threshold": GF2_COLD_CROSSOVER_CYCLES, "cycles": cycles, "output_hex": out_bytes.hex()},
+            )
+
+        # Try GF(2) lift; if non-affine (e.g. `add_const`), refuse lift cleanly and fall back to exact execution!
+        try:
+            compiled = compile_gf2_byte_ground(prog)
+        except UnsupportedGroundError as exc:
+            out_bytes = prog.execute(raw_in, cycles=cycles)
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(
+                latency_ms=elapsed_ms,
+                compute_ops=float(max(1, cycles * len(byte_ops))),
+                bytes_moved=float(size_bytes),
+                fallback_risk=0.1,
+            )
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="fallback:byte_exec_non_affine_refused",
+                backend_used="python-exact",
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.OBSERVED.value,
+                hypervisor_decision="ALLOW",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={"cycles": cycles, "lift_refusal_reason": str(exc), "output_hex": out_bytes.hex()},
+            )
+
+        # Persist compiled GF(2) operator in DiskPageSpace + PersistentStructuralMemory!
+        self._gf2_mem_cache[sig_key] = compiled
+        spec_dict: dict[str, Any] = {"n_words": compiled.n_words, "size_bytes": size_bytes}
+        if isinstance(self.page_space, DiskPageSpace):
+            _, a_pages = self.page_space.put_blob(compiled.a_cols.tobytes())
+            _, b_pages = self.page_space.put_blob(compiled.b_words.tobytes())
+            spec_dict["a_cols_pages"] = list(a_pages)
+            spec_dict["b_words_pages"] = list(b_pages)
+        ground_fp = self._admit_ground(
+            f"gf2.op.{sig_key[:12]}",
+            law_family="gf2",
+            status=EpistemicStatus.CERTIFIED_GROUND,
+            spec=spec_dict,
+            signature_key=sig_key,
+        )
+        out_bytes = compiled.jump(raw_in, cycles)
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, cycles.bit_length()) * size_bytes),
+            bytes_moved=float(size_bytes),
+        )
+        verdict = hv.evaluate(
+            proposal_id=task.task_id,
+            ground_fingerprint=ground_fp,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+            cost=cost,
+        )
+        if verdict.decision != "ALLOW":
+            raise AuthorityRefusedError(f"Hypervisor refused gf2_program: {verdict.reason}")
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="lift:gf2.four_russians",
+            backend_used="rust-vl-core" if BRIDGE.is_native_loaded else "python-exact",
+            lift_applied=True,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision=verdict.decision,
+            ground_fingerprint=ground_fp,
+            cost_vector=cost.to_dict(),
+            result={"cycles": cycles, "output_hex": out_bytes.hex()},
+        )
+
+    # ------------------------------------------------------------------
+    # Route 5: RV32IM Program -> Automatic Basic-Block Lifter
+    # ------------------------------------------------------------------
+    def _route_rv32_program(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        from adapters.rv32_boot import Rv32Machine, build_rv32_elf
+
+        t0 = time.perf_counter()
+        p = task.payload
+        if "elf_hex" in p:
+            elf = bytes.fromhex(str(p["elf_hex"]))
+        elif "rv32_words" in p:
+            elf = build_rv32_elf([int(w) & 0xFFFF_FFFF for w in p["rv32_words"]])
+        else:
+            raise VLRouterError("rv32_program requires 'elf_hex' or 'rv32_words'.")
+
+        rep = Rv32Machine(elf).run(enable_lifting=True)
+        lifted = rep.lifts_applied > 0
+        sig_key = domain_digest("vl.sig.rv32.v1", {"elf_sha": sha256_hex(elf)})
+        ground_fp = None
+        if lifted:
+            ground_fp = self._admit_ground(
+                f"rv32.bb.{sig_key[:12]}",
+                law_family="lcg",
+                status=EpistemicStatus.CERTIFIED_GROUND,
+                spec={"elf_sha": sha256_hex(elf), "lifts_applied": rep.lifts_applied},
+                signature_key=sig_key,
+            )
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms, compute_ops=float(rep.work_units), bytes_moved=float(len(elf))
+        )
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="lift:rv32.basic_block_ground" if lifted else "fallback:rv32.step_interpreter",
+            backend_used="python-exact",
+            lift_applied=lifted,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=ground_fp,
+            cost_vector=cost.to_dict(),
+            result={
+                "last_lift_status": rep.last_lift_status,
+                "lifts_applied": rep.lifts_applied,
+                "lifts_refused": rep.lifts_refused,
+                "registers": [int(r) for r in rep.registers[:18]],
+                "work_units": rep.work_units,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 6: Symplectic SL(2, F_p) Metaplectic Transfer Ground
+    # ------------------------------------------------------------------
+    def _route_symplectic(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        prime = int(p["p"])
+        pattern = tuple(int(v) for v in p["pattern"])
+        steps = int(p.get("steps", 1))
+        source = int(p.get("source", 0))
+        g = SymplecticTransferGround(prime, pattern)
+        receipt = g.receipt(steps, source=source)
+        if not verify_symplectic_receipt(receipt):
+            raise AuthorityRefusedError("Internal symplectic receipt verification failed.")
+        inv = None
+        if bool(p.get("find_inverse", False)):
+            mat = ((receipt["matrix"][0][0], receipt["matrix"][0][1]), (receipt["matrix"][1][0], receipt["matrix"][1][1]))
+            inv = g.find_operator_coordinate(mat)
+        sig_key = domain_digest("vl.sig.symplectic.v1", {"p": prime, "pattern": list(pattern)})
+        cached = self._find_cached_ground(sig_key)
+        cache_hit = cached is not None
+        ground_fp = (
+            str(cached[1]["digest"])
+            if cached is not None
+            else self._admit_ground(
+                f"symplectic.p{prime}.{sig_key[:10]}",
+                law_family="lcg",
+                status=EpistemicStatus.CERTIFIED_GROUND,
+                spec={"p": prime, "pattern": list(pattern), "period_bound": g.operator_period_bound()},
+                signature_key=sig_key,
+            )
+        )
+        if cache_hit:
+            self._record_hit(ops_saved=float(prime))
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, steps.bit_length())))
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="lift:symplectic.sl2_fp",
+            backend_used="cached-ground" if cache_hit else "python-exact",
+            lift_applied=True,
+            cache_hit=cache_hit,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=ground_fp,
+            cost_vector=cost.to_dict(),
+            result={"earliest_inverse_step": inv, "symplectic_receipt": receipt},
+        )
+
+    # ------------------------------------------------------------------
+    # Route 7: SAT A17 Obstruction Router
+    # ------------------------------------------------------------------
+    def _route_sat(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        from adapters.algebra_sat import ObstructionRouter
+
+        t0 = time.perf_counter()
+        p = task.payload
+        n_vars = int(p["n_vars"])
+        clauses = [[int(lit) for lit in cl] for cl in p["clauses"]]
+        budget = int(p.get("work_budget", 5_000))
+        allowance = int(p.get("horn_backdoor_allowance", 1))
+        res = ObstructionRouter().solve(
+            n_vars, clauses, horn_backdoor_allowance=allowance, shared_work_budget=budget
+        )
+        # Canonical JSON requires exact string keys (ObstructionRouter returns int variable keys)
+        canon_res = dict(res)
+        if isinstance(canon_res.get("model"), Mapping):
+            canon_res["model"] = {str(k): bool(v) for k, v in sorted(canon_res["model"].items())}
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(canon_res["work"]))
+        ep = EpistemicStatus.CERTIFIED_GROUND if canon_res["status"] in ("SAT", "UNSAT") else EpistemicStatus.OBSERVED
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"sat:{canon_res['route']}",
+            backend_used="python-exact",
+            lift_applied=canon_res["obstruction_certificate"] is not None,
+            cache_hit=False,
+            epistemic_status=ep.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=None,
+            cost_vector=cost.to_dict(),
+            result=canon_res,
+        )
+
+    # ------------------------------------------------------------------
+    # Route 8: Tensor Operations -> Pareto Hardware Router (CUDA vs Rust AVX2 vs NumPy)
+    # ------------------------------------------------------------------
+    def _route_tensor_op(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        import numpy as np
+
+        t0 = time.perf_counter()
+        p = task.payload
+        op = str(p["tensor_op"])
+        prefer_cuda = bool(p.get("prefer_cuda", True))
+
+        cuda_bridge = None
+        if prefer_cuda:
+            try:
+                from adapters.cuda import CUDA_BRIDGE
+
+                if CUDA_BRIDGE.available:
+                    cuda_bridge = CUDA_BRIDGE
+            except (ImportError, OSError, RuntimeError):
+                cuda_bridge = None
+
+        if op == "rms_norm":
+            x = np.asarray(p["x"], dtype=np.float32)
+            w = np.asarray(p["weight"], dtype=np.float32)
+            eps = float(p.get("eps", 1e-6))
+            use_cuda = cuda_bridge is not None and (x.size >= 65_536 or bool(p.get("force_cuda", False)))
+            if use_cuda and cuda_bridge is not None:
+                y = cuda_bridge.rms_norm_f32(x, w, eps=eps)
+                backend = "cuda-rtx"
+                route = "native:cuda.rms_norm_f32"
+            else:
+                y = BRIDGE.rms_norm_f32(x, w, eps=eps)
+                backend = "rust-vl-core" if BRIDGE.is_native_loaded else "python-exact"
+                route = "native:rust.avx2_rms_norm_f32" if BRIDGE.is_native_loaded else "native:numpy.rms_norm_f32"
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(3 * x.size), bytes_moved=float(4 * x.size))
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen=route,
+                backend_used=backend,
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision="ALLOW",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={"output_digest": sha256_hex(y.tobytes()), "output_shape": list(y.shape), "sample": [round(float(v), 6) for v in y.ravel()[:8]]},
+            )
+
+        if op == "matmul":
+            a = np.asarray(p["a"], dtype=np.float32)
+            b = np.asarray(p["b"], dtype=np.float32)
+            m, k = int(a.shape[0]), int(a.shape[1])
+            n = int(b.shape[1])
+            use_cuda = cuda_bridge is not None and (
+                bool(p.get("force_cuda", False)) or (m >= 8 and m * k * n >= 262_144)
+            )
+            if use_cuda and cuda_bridge is not None:
+                c = cuda_bridge.tiled_matmul_f32(a, b)
+                backend = "cuda-rtx"
+                route = "native:cuda.tiled_matmul_f32"
+            else:
+                c = (a @ b).astype(np.float32)
+                backend = "numpy-blas"
+                route = "native:numpy.matmul_f32"
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(
+                latency_ms=elapsed_ms, compute_ops=float(2 * m * k * n), bytes_moved=float(4 * (a.size + b.size + c.size))
+            )
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen=route,
+                backend_used=backend,
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision="ALLOW",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={"output_digest": sha256_hex(c.tobytes()), "output_shape": list(c.shape), "sample": [round(float(v), 6) for v in c.ravel()[:8]]},
+            )
+
+        raise VLRouterError(f"Unsupported tensor_op {op!r}.")
+
+    # ------------------------------------------------------------------
+    # Route 9: Import-Free WASM Nucleus (`vl_wasm.wasm`)
+    # ------------------------------------------------------------------
+    def _route_wasm(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+        if not wasm_path.is_file():
+            raise VLRouterError(f"vl_wasm.wasm not built at {wasm_path}.")
+        op = str(p["wasm_op"])
+        if op == "lcg_jump":
+            a, c, m, x0, steps = int(p["a"]), int(p["c"]), int(p["modulus"]), int(p["x0"]), int(p["steps"])
+            js = (
+                "const fs=require('fs');"
+                f"const buf=fs.readFileSync({json.dumps(str(wasm_path))});"
+                "const mod=new WebAssembly.Module(buf);"
+                "if(WebAssembly.Module.imports(mod).length!==0) throw new Error('imports!=0');"
+                "const inst=new WebAssembly.Instance(mod);"
+                f"const y=inst.exports.vl_wasm_lcg_jump_u64({a}n,{c}n,{m}n,{x0}n,{steps}n);"
+                "console.log(JSON.stringify({imports:0,value:y.toString()}));"
+            )
+            proc = subprocess.run(["node", "-e", js], check=True, capture_output=True, text=True, timeout=10)
+            out = json.loads(proc.stdout)
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(max(1, steps.bit_length())))
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="native:wasm.vl_wasm_lcg_jump",
+                backend_used="wasm-vl-wasm",
+                lift_applied=True,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+                hypervisor_decision="ALLOW",
+                ground_fingerprint=domain_digest("vl.wasm.module.v1", sha256_hex(wasm_path.read_bytes())),
+                cost_vector=cost.to_dict(),
+                result={"imports_count": out["imports"], "value": int(out["value"])},
+            )
+        raise VLRouterError(f"Unsupported wasm_op {op!r}.")
+
+    # ------------------------------------------------------------------
+    # Route 10: DATA-GROUND-001 Byte Window Admission into DiskPageSpace
+    # ------------------------------------------------------------------
+    def _route_data_ground(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        raw = bytes.fromhex(str(p["data_hex"])) if "data_hex" in p else str(p["utf8"]).encode("utf-8")
+        req_lens = p.get("lens")
+        try:
+            env = admit_byte_window(raw, requested_lens=req_lens)
+        except DataGroundRefused as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            cost = NavigationCostVector(latency_ms=elapsed_ms, bytes_moved=float(len(raw)), fallback_risk=1.0)
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen="refused:data_ground_lens",
+                backend_used="python-exact",
+                lift_applied=False,
+                cache_hit=False,
+                epistemic_status=EpistemicStatus.REFUSED.value,
+                hypervisor_decision="REFUSE",
+                ground_fingerprint=None,
+                cost_vector=cost.to_dict(),
+                result={"reason": str(exc)},
+            )
+
+        page_digests: list[str] = []
+        if isinstance(self.page_space, DiskPageSpace):
+            _, p_digs = self.page_space.put_blob(raw)
+            page_digests = list(p_digs)
+        elif len(raw) <= 4096:
+            page_digests = [self.page_space.put_page(raw)]
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(latency_ms=elapsed_ms, bytes_moved=float(len(raw)))
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"admit:data_ground.{req_lens or 'multi_view'}",
+            backend_used="python-exact",
+            lift_applied=False,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.OBSERVED.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=env.raw_sha256,
+            cost_vector=cost.to_dict(),
+            result={
+                "admitted_lenses": sorted(env.candidate_views.keys()),
+                "byte_len": len(raw),
+                "page_digests": page_digests,
+                "raw_sha256": env.raw_sha256,
+            },
+        )

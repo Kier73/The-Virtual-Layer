@@ -146,6 +146,28 @@ class CudaKernelBridge:
         lib.vl_cuda_stream_pool_size.argtypes = []
         lib.vl_cuda_stream_pool_size.restype = ctypes.c_int32
 
+        if hasattr(lib, "vl_cuda_weight_upload_f32"):
+            lib.vl_cuda_weight_upload_f32.argtypes = [
+                ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ]
+            lib.vl_cuda_weight_upload_f32.restype = ctypes.c_int32
+
+            lib.vl_cuda_weight_upload_i8.argtypes = [
+                ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+            ]
+            lib.vl_cuda_weight_upload_i8.restype = ctypes.c_int32
+
+            lib.vl_cuda_weight_free.argtypes = [ctypes.c_uint64]
+            lib.vl_cuda_weight_free.restype = ctypes.c_int32
+
+            lib.vl_cuda_weight_free_all.argtypes = []
+            lib.vl_cuda_weight_free_all.restype = ctypes.c_int32
+
+            lib.vl_cuda_linear_resident.argtypes = [
+                ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.vl_cuda_linear_resident.restype = ctypes.c_int32
+
     def _query_device(self) -> dict[str, Any]:
         assert self._lib is not None
         name_buf = ctypes.create_string_buffer(128)
@@ -233,6 +255,73 @@ class CudaKernelBridge:
             rc = self._lib.vl_cuda_release_arena()
             if rc != 0:
                 raise RuntimeError(f"vl_cuda_release_arena failed (rc={rc}).")
+
+    @property
+    def supports_resident_weights(self) -> bool:
+        return bool(self.available and self._lib is not None and hasattr(self._lib, "vl_cuda_weight_upload_f32"))
+
+    def upload_weight_f32(self, weight_nk: np.ndarray) -> tuple[int, int, int]:
+        """Upload `[N, K]` float32 weight matrix once into RTX VRAM. Returns `(handle, N, K)`."""
+        if not self.supports_resident_weights or self._lib is None:
+            raise RuntimeError("CUDA resident weight substrate unavailable.")
+        w_arr = np.ascontiguousarray(weight_nk, dtype=np.float32)
+        if w_arr.ndim != 2 or w_arr.shape[0] == 0 or w_arr.shape[1] == 0:
+            raise ValueError("weight_nk must be non-empty 2D float32 array [N, K].")
+        n_out, k_in = int(w_arr.shape[0]), int(w_arr.shape[1])
+        h = ctypes.c_uint64(0)
+        rc = self._lib.vl_cuda_weight_upload_f32(n_out, k_in, w_arr.ctypes.data, ctypes.byref(h))
+        if rc != 0:
+            raise ValueError(f"vl_cuda_weight_upload_f32 failed (rc={rc}).")
+        return int(h.value), n_out, k_in
+
+    def upload_weight_i8(self, weight_nk: np.ndarray) -> tuple[int, int, int, float, np.ndarray]:
+        """Per-row symmetric INT8 quantize `[N, K]` weight and upload into VRAM.
+        Returns `(handle, N, K, frobenius_quant_err, per_row_l2_err)` for exact ErrorEnclosureCertificate bounds!
+        """
+        if not self.supports_resident_weights or self._lib is None:
+            raise RuntimeError("CUDA resident weight substrate unavailable.")
+        w_arr = np.ascontiguousarray(weight_nk, dtype=np.float32)
+        if w_arr.ndim != 2 or w_arr.shape[0] == 0 or w_arr.shape[1] == 0:
+            raise ValueError("weight_nk must be non-empty 2D float32 array [N, K].")
+        if not np.isfinite(w_arr).all():
+            raise ValueError("Non-finite weight in upload_weight_i8.")
+        n_out, k_in = int(w_arr.shape[0]), int(w_arr.shape[1])
+        max_abs = np.max(np.abs(w_arr), axis=1).astype(np.float32)
+        scales = np.where(max_abs > 0.0, max_abs / np.float32(127.0), np.float32(1.0)).astype(np.float32)
+        q_i8 = np.clip(np.rint(w_arr / scales[:, None]), -127, 127).astype(np.int8)
+        w_deq = q_i8.astype(np.float64) * scales[:, None].astype(np.float64)
+        diff = w_arr.astype(np.float64) - w_deq
+        row_l2_err = np.linalg.norm(diff, axis=1)
+        frob_err = float(np.linalg.norm(row_l2_err))
+        q_c = np.ascontiguousarray(q_i8, dtype=np.int8)
+        s_c = np.ascontiguousarray(scales, dtype=np.float32)
+        h = ctypes.c_uint64(0)
+        rc = self._lib.vl_cuda_weight_upload_i8(n_out, k_in, q_c.ctypes.data, s_c.ctypes.data, ctypes.byref(h))
+        if rc != 0:
+            raise ValueError(f"vl_cuda_weight_upload_i8 failed (rc={rc}).")
+        return int(h.value), n_out, k_in, frob_err, row_l2_err
+
+    def linear_resident(self, handle: int, n_out: int, x_mk: np.ndarray) -> np.ndarray:
+        """Compute `Y[M, N] = X[M, K] @ W[N, K]^T` using VRAM-resident weight handle `handle`."""
+        if not self.supports_resident_weights or self._lib is None:
+            raise RuntimeError("CUDA resident weight substrate unavailable.")
+        x_arr = np.ascontiguousarray(x_mk, dtype=np.float32)
+        if x_arr.ndim != 2 or x_arr.shape[0] == 0 or x_arr.shape[1] == 0:
+            raise ValueError("x_mk must be non-empty 2D float32 array [M, K].")
+        m_rows = int(x_arr.shape[0])
+        out = np.empty((m_rows, int(n_out)), dtype=np.float32)
+        rc = self._lib.vl_cuda_linear_resident(ctypes.c_uint64(handle), m_rows, x_arr.ctypes.data, out.ctypes.data)
+        if rc != 0:
+            raise ValueError(f"vl_cuda_linear_resident failed (rc={rc}).")
+        return out
+
+    def free_weight(self, handle: int) -> None:
+        if self.supports_resident_weights and self._lib is not None:
+            self._lib.vl_cuda_weight_free(ctypes.c_uint64(handle))
+
+    def free_all_weights(self) -> None:
+        if self.supports_resident_weights and self._lib is not None:
+            self._lib.vl_cuda_weight_free_all()
 
 
 CUDA_BRIDGE = CudaKernelBridge()

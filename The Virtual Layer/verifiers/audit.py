@@ -1019,6 +1019,219 @@ def audit_pfg001_flow_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7B. Wedge B Standalone Auditors (`vl.vi-consensus.v1`, `vl.precision-enclosure.v1`,
+#     `vl.symplectic-ray.v1`)
+# ============================================================================
+
+def audit_vi_consensus_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    r"""Verify a Wedge B multi-VI sheaf-audited consensus bundle (`vl.vi-consensus.v1`):
+    1. Canonical `bundle_digest`
+    2. Every participating VI agent's `vl.vi-claim.v1` digest and RFC 8032 Ed25519 signature
+    3. Embedded exact $\mathbb{Q}$ `CellularSheaf` $H^1$ section or Fredholm dual cocycle witness
+    4. Strict majority ($2q > N$) of honest agents
+    5. `consensus_manifest_digest` binding and embedded $2q > N$ Ed25519 quorum certificate
+    """
+    if bundle.get("schema") != "vl.vi-consensus.v1":
+        raise AuditError("Invalid VI consensus bundle schema.")
+    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
+    exp_dg = domain_digest("vl.vi-consensus.v1", body)
+    if bundle.get("bundle_digest") != exp_dg:
+        raise AuditError("VI consensus bundle_digest mismatch.")
+
+    active = [str(a) for a in bundle["active_agents"]]
+    honest = [str(a) for a in bundle["honest_agents"]]
+    quarantined = [str(a) for a in bundle["quarantined_agents"]]
+    if len(active) < 2 or len(honest) * 2 <= len(active):
+        raise AuditError("VI consensus lacks strict majority (2q > N) of honest agents.")
+    if sorted(set(honest) | set(quarantined)) != sorted(active) or (set(honest) & set(quarantined)):
+        raise AuditError("Honest and quarantined agents do not partition active_agents.")
+
+    pks = {str(k): str(v) for k, v in bundle["agent_public_keys"].items()}
+    claims = list(bundle["claims"])
+    if len(claims) != len(active):
+        raise AuditError("Claim count must match active_agents.")
+    seen_agents: set[str] = set()
+    for cl in claims:
+        if cl.get("schema") != "vl.vi-claim.v1":
+            raise AuditError("Invalid embedded VI claim schema.")
+        aid = str(cl["agent_id"])
+        if aid not in pks or aid in seen_agents:
+            raise AuditError(f"Unknown or duplicate claim agent {aid!r}.")
+        seen_agents.add(aid)
+        if str(cl["topic"]) != str(bundle["topic"]):
+            raise AuditError("Embedded claim topic mismatch.")
+        cl_body = {
+            "agent_id": aid,
+            "claim_id": str(cl["claim_id"]),
+            "epistemic_status": str(cl["epistemic_status"]),
+            "ground_fingerprint": str(cl.get("ground_fingerprint", "")),
+            "page_refs": [str(p) for p in cl.get("page_refs", [])],
+            "parent_claim_digests": [str(p) for p in cl.get("parent_claim_digests", [])],
+            "receipt_digest": str(cl.get("receipt_digest", "")),
+            "schema": "vl.vi-claim.v1",
+            "topic": str(cl["topic"]),
+            "value": cl["value"],
+        }
+        exp_cl_dg = domain_digest("vl.vi-claim.v1", cl_body)
+        if cl.get("claim_digest") != exp_cl_dg:
+            raise AuditError(f"Tampered claim_digest for agent {aid!r}.")
+        if str(cl.get("public_key_hex")) != pks[aid]:
+            raise AuditError(f"Claim public_key_hex mismatch for agent {aid!r}.")
+        sig_msg = canonical_bytes(
+            {"agent_id": aid, "claim_digest": exp_cl_dg, "domain": "vl.vi-claim-sig.v1"}
+        )
+        if not verify_ed25519(pks[aid], sig_msg, str(cl.get("signature_hex", ""))):
+            raise AuditError(f"Invalid Ed25519 signature on VI claim from {aid!r}.")
+
+    sheaf_res = audit_sheaf_bundle(bundle["sheaf_bundle"])
+    exp_manifest_dg = domain_digest(
+        "vl.vi-consensus-manifest.v1",
+        {
+            "active_agents": active,
+            "consensus_value": bundle["consensus_value"],
+            "honest_agents": honest,
+            "prev_state_digest": str(bundle["prev_state_digest"]),
+            "quarantined_agents": quarantined,
+            "sheaf_consistent": bool(sheaf_res["consistent"]),
+            "topic": str(bundle["topic"]),
+        },
+    )
+    if bundle.get("consensus_manifest_digest") != exp_manifest_dg:
+        raise AuditError("consensus_manifest_digest mismatch.")
+
+    q_cert = bundle["quorum_certificate"]
+    q_res = audit_quorum_certificate(q_cert)
+    prop = q_cert["proposal"]
+    if prop["state_manifest_digest"] != exp_manifest_dg:
+        raise AuditError("Quorum proposal does not bind consensus_manifest_digest.")
+    if prop["predecessor_manifest_digest"] != str(bundle["prev_state_digest"]):
+        raise AuditError("Quorum proposal predecessor_manifest_digest mismatch.")
+
+    return {
+        "agents_verified": len(claims),
+        "bundle_digest": exp_dg,
+        "quorum_votes_verified": q_res["votes_verified"],
+        "sheaf_consistent": sheaf_res["consistent"],
+        "status": "PASS",
+    }
+
+
+def audit_precision_enclosure_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    r"""Verify exact rational `vl.precision-enclosure.v1` propagation and top-1 invariance verdict."""
+    if bundle.get("schema") != "vl.precision-enclosure.v1":
+        raise AuditError("Invalid precision enclosure schema.")
+    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
+    exp_dg = domain_digest("vl.precision-enclosure.v1", body)
+    if bundle.get("bundle_digest") != exp_dg:
+        raise AuditError("Precision enclosure bundle_digest mismatch.")
+
+    eps = _parse_rat(str(bundle["initial_error_radius"]))
+    if eps < 0:
+        raise AuditError("initial_error_radius must be >= 0.")
+    for st in bundle["steps"]:
+        lip = _parse_rat(str(st["lipschitz_upper"]))
+        eta = _parse_rat(str(st["local_error_radius"]))
+        if lip < 0 or eta < 0:
+            raise AuditError("Negative Lipschitz or local_error_radius.")
+        eps = lip * eps + eta
+    term_eps = _parse_rat(str(bundle["terminal_error_radius"]))
+    if term_eps < eps:
+        raise AuditError("Declared terminal_error_radius under-approximates propagated bound!")
+
+    obs_gap = _parse_rat(str(bundle["observed_gap"]))
+    diff_n = _parse_rat(str(bundle["rival_diff_norm_upper"]))
+    head_p = _parse_rat(str(bundle["rival_head_perturbation_upper"]))
+    if diff_n < 0 or head_p < 0:
+        raise AuditError("Negative norm or head perturbation bound.")
+    expected_margin = obs_gap - diff_n * term_eps - head_p
+    declared_margin = _parse_rat(str(bundle["certified_lower_margin"]))
+    if declared_margin != expected_margin:
+        raise AuditError("certified_lower_margin mismatch with exact rational formula.")
+    expected_inv = expected_margin > 0
+    if bool(bundle["certified_invariant"]) != expected_inv:
+        raise AuditError("certified_invariant flag disagrees with sign of certified_lower_margin.")
+    expected_dec = "CERTIFIED_TOP1_INVARIANT" if expected_inv else "AMBIGUOUS_MARGIN_ESCALATE"
+    if bundle.get("decision") != expected_dec:
+        raise AuditError("decision string disagrees with certified_invariant.")
+    return {
+        "bundle_digest": exp_dg,
+        "certified_invariant": expected_inv,
+        "decision": expected_dec,
+        "status": "PASS",
+    }
+
+
+def _sl2_mul_mod(m1: tuple[tuple[int, int], tuple[int, int]], m2: tuple[tuple[int, int], tuple[int, int]], p: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    return (
+        ((m1[0][0] * m2[0][0] + m1[0][1] * m2[1][0]) % p, (m1[0][0] * m2[0][1] + m1[0][1] * m2[1][1]) % p),
+        ((m1[1][0] * m2[0][0] + m1[1][1] * m2[1][0]) % p, (m1[1][0] * m2[0][1] + m1[1][1] * m2[1][1]) % p),
+    )
+
+
+def audit_symplectic_ray_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    r"""Verify exact `SL(2, F_p)` quadratic Fourier transfer receipt (`vl.symplectic-ray.v1`)."""
+    if bundle.get("schema") != "vl.symplectic-ray.v1":
+        raise AuditError("Invalid symplectic ray schema.")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_dg = domain_digest("vl.symplectic-ray.v1", body)
+    if bundle.get("receipt_digest") != exp_dg:
+        raise AuditError("Symplectic receipt_digest mismatch.")
+    p = int(bundle["field_modulus"])
+    if p < 3 or not _is_prime_audit(p):
+        raise AuditError("field_modulus must be an odd prime.")
+    raw_steps = str(bundle["steps_decimal"])
+    if not raw_steps.isdigit() or len(raw_steps) > 1000:
+        raise AuditError("Invalid steps_decimal.")
+    steps = int(raw_steps)
+    pattern = [int(a) % p for a in bundle["pattern"]]
+    if not pattern or len(pattern) > 256:
+        raise AuditError("Invalid symplectic pattern.")
+
+    def _step_m(a: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        return ((0, p - 1), (1, (-2 * a) % p))
+
+    q, r = divmod(steps, len(pattern))
+    ident = ((1, 0), (0, 1))
+    cyc = ident
+    for a in pattern:
+        cyc = _sl2_mul_mod(_step_m(a), cyc, p)
+    power = ident
+    base = cyc
+    e = q
+    while e > 0:
+        if e & 1:
+            power = _sl2_mul_mod(base, power, p)
+        base = _sl2_mul_mod(base, base, p)
+        e >>= 1
+    for a in pattern[:r]:
+        power = _sl2_mul_mod(_step_m(a), power, p)
+
+    decl_mat = bundle["matrix"]
+    if [[power[0][0], power[0][1]], [power[1][0], power[1][1]]] != decl_mat:
+        raise AuditError("SL(2, F_p) recomputed matrix mismatch.")
+    if (power[0][0] * power[1][1] - power[0][1] * power[1][0]) % p != 1:
+        raise AuditError("Symplectic matrix determinant != 1 mod p.")
+    src = int(bundle["source"]) % p
+    ray = bundle["ray"]
+    if power[0][1] % p == 0:
+        exp_ray = {"a": None, "b": None, "global_phase": "unobserved", "kind": "delta", "p": p, "site": (power[0][0] * src) % p}
+    else:
+        inv_b = pow(power[0][1], -1, p)
+        inv_2 = pow(2, -1, p)
+        exp_ray = {
+            "a": (power[1][1] * inv_b * inv_2) % p,
+            "b": (-src * inv_b) % p,
+            "global_phase": "unobserved",
+            "kind": "flat",
+            "p": p,
+            "site": None,
+        }
+    if dict(ray) != exp_ray:
+        raise AuditError("Symplectic ray parameters disagree with SL(2, F_p) matrix.")
+    return {"field_modulus": p, "ray_kind": exp_ray["kind"], "receipt_digest": exp_dg, "status": "PASS"}
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -1092,6 +1305,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_koopman_bundle(bundle)
         elif schema == "vl.pfg001-flow.v1":
             res = audit_pfg001_flow_bundle(bundle)
+        elif schema == "vl.vi-consensus.v1":
+            res = audit_vi_consensus_bundle(bundle)
+        elif schema == "vl.precision-enclosure.v1":
+            res = audit_precision_enclosure_bundle(bundle)
+        elif schema == "vl.symplectic-ray.v1":
+            res = audit_symplectic_ray_bundle(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

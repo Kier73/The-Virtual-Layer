@@ -10,6 +10,11 @@ Subcommands:
 - `discover`    — Auto-certify an integer sequence across the 6-rung law ladder (`--seq 3,10,17,24,31` `[--mod M]`).
 - `compile-fsm` — Minimize a Moore machine (`INTENT-001`), compile zero-training ReLU net, widen dyadically, verify.
 - `inspect-hf`  — Stream real Layer 0 pretrained weights via bounded HTTP `Range:` into `PageSpace` + AVX2/CUDA/NOC-001/SHAPE-010.
+- `daemon`      — Start persistent `VL-Daemon` HTTP JSON runtime (`DiskPageSpace` + `PersistentStructuralMemory` + `VLRouter` + `VL-VI`).
+- `mcp`         — Start live Model Context Protocol (`MCP` JSON-RPC 2.0 over stdio) server for external VIs / AI agents.
+- `route`       — Route any `VL-IR` JSON task (auto-analyzed or explicit) through persistent `VLRouter` & print verified receipt.
+- `infer`       — Run real end-to-end multi-layer inference (`SmolLM2-135M-Instruct` etc.) over `DiskPageSpace` + RTX CUDA + `ErrorEnclosureCertificate`.
+- `infer-moe`   — Run real sharded sparse Top-K MoE inference (`Qwen/Qwen3-30B-A3B`, `OLMoE`) streaming ONLY active experts over HTTP `Range:`.
 """
 
 from __future__ import annotations
@@ -80,6 +85,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_hf = sub.add_parser("inspect-hf", help="Live bounded HTTP Range inspection & Layer-0 execution of a HF safetensors model.")
     p_hf.add_argument("--repo", type=str, default="HuggingFaceTB/SmolLM2-135M")
     p_hf.add_argument("--seq-len", type=int, default=8)
+
+    default_data_dir = str(Path.home() / ".virtual_layer")
+    p_daemon = sub.add_parser("daemon", help="Start persistent VL-Daemon HTTP JSON runtime.")
+    p_daemon.add_argument("--host", type=str, default="127.0.0.1")
+    p_daemon.add_argument("--port", type=int, default=7331)
+    p_daemon.add_argument("--data-dir", type=str, default=default_data_dir)
+
+    p_mcp = sub.add_parser("mcp", help="Start MCP JSON-RPC 2.0 stdio server (standalone or bridged to VL-Daemon).")
+    p_mcp.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_mcp.add_argument("--daemon-url", type=str, default=None, help="Optional running VL-Daemon URL (e.g. http://127.0.0.1:7331).")
+
+    p_route = sub.add_parser("route", help="Route a VL-IR JSON task through persistent VLRouter.")
+    p_route.add_argument("--json", dest="task_json", type=str, default=None, help="Inline VL-IR JSON task object.")
+    p_route.add_argument("--file", dest="task_file", type=str, default=None, help="Path to VL-IR JSON task file.")
+    p_route.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_route.add_argument("--daemon-url", type=str, default=None)
+
+    p_inf = sub.add_parser("infer", help="Run real multi-layer inference via DiskPageSpace + RTX CUDA + ErrorEnclosureCertificate.")
+    p_inf.add_argument("--repo", type=str, default="HuggingFaceTB/SmolLM2-135M-Instruct")
+    p_inf.add_argument("--prompt", type=str, default="The capital of France is")
+    p_inf.add_argument("--max-new-tokens", type=int, default=12)
+    p_inf.add_argument("--max-layers", type=int, default=None)
+    p_inf.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_inf.add_argument("--no-cuda", action="store_true")
+    p_inf.add_argument("--no-adaptive", action="store_true")
+    p_inf.add_argument("--early-exit", action="store_true")
+
+    p_moe = sub.add_parser("infer-moe", help="Stream ONLY active Top-K MoE experts of a sharded HF checkpoint via DiskPageSpace + RTX CUDA.")
+    p_moe.add_argument("--repo", type=str, default="Qwen/Qwen3-30B-A3B")
+    p_moe.add_argument("--prompt", type=str, default="The Virtual Layer navigates state spaces")
+    p_moe.add_argument("--layers", type=int, default=2)
+    p_moe.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_moe.add_argument("--no-cuda", action="store_true")
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -268,6 +306,88 @@ def main(argv: Sequence[str] | None = None) -> int:
         from adapters.intelligence import inspect_hf_layer0_live
 
         res = inspect_hf_layer0_live(repo_id=ns.repo, seq_len=ns.seq_len)
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "daemon":
+        from vl.daemon import VLDaemonHTTPServer, VLDaemonRuntime
+
+        rt = VLDaemonRuntime(ns.data_dir)
+        srv = VLDaemonHTTPServer(rt, host=ns.host, port=ns.port)
+        print(
+            json.dumps(
+                {
+                    "data_dir": str(rt.data_dir),
+                    "listen": f"http://{ns.host}:{ns.port}",
+                    "status": "LISTENING",
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            srv.stop()
+        return 0
+
+    if cmd == "mcp":
+        from vl.daemon import VLDaemonClient, VLDaemonRuntime
+        from vl.mcp_server import VLMcpServer
+
+        backend: Any = VLDaemonClient(ns.daemon_url) if ns.daemon_url else VLDaemonRuntime(ns.data_dir)
+        return VLMcpServer(backend).serve_stdio()
+
+    if cmd == "route":
+        from vl.daemon import VLDaemonClient, VLDaemonRuntime
+
+        if ns.task_file:
+            req_obj = json.loads(Path(ns.task_file).read_text(encoding="utf-8"))
+        elif ns.task_json:
+            req_obj = json.loads(ns.task_json)
+        else:
+            raise SystemExit("vl route requires --json <str> or --file <path>.")
+        if ns.daemon_url:
+            res = VLDaemonClient(ns.daemon_url).route_task(req_obj)
+        else:
+            res = VLDaemonRuntime(ns.data_dir).route_task(req_obj)
+        _print_json(res)
+        return 0 if res.get("hypervisor_decision") == "ALLOW" else 1
+
+    if cmd == "infer":
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import run_model_inference_live
+        from vl.store import DiskPageSpace
+
+        ps = DiskPageSpace(Path(ns.data_dir) / "pagespace")
+        res = run_model_inference_live(
+            repo_id=ns.repo,
+            prompt=ns.prompt,
+            max_new_tokens=ns.max_new_tokens,
+            max_layers=ns.max_layers,
+            use_cuda=not ns.no_cuda,
+            adaptive_precision=not ns.no_adaptive,
+            early_exit=ns.early_exit,
+            page_space=ps,
+            mode="dense",
+        )
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "infer-moe":
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import run_model_inference_live
+        from vl.store import DiskPageSpace
+
+        ps = DiskPageSpace(Path(ns.data_dir) / "pagespace")
+        res = run_model_inference_live(
+            repo_id=ns.repo,
+            prompt=ns.prompt,
+            max_layers=ns.layers,
+            use_cuda=not ns.no_cuda,
+            page_space=ps,
+            mode="moe",
+        )
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 

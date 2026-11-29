@@ -9,10 +9,12 @@
 #include <atomic>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <memory>
 #include <mutex>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <unordered_map>
 
 #ifdef _WIN32
 #define VL_CUDA_EXPORT extern "C" __declspec(dllexport)
@@ -540,5 +542,373 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
         }
     }
     if (has_nonfinite_f32(h_out, elems_out)) return -2;
+    return 0;
+}
+
+// ============================================================================
+// 4. VRAM-Resident Weight Cache + Fast SM 8.9 Warp-Reduced GEMV & Tiled Linear
+//    Computes Y[M, N] = X[M, K] @ W[N, K]^T with ZERO PCIe weight traffic!
+//    Supports both full FP32 weights and per-row symmetric INT8 weights (for
+//    ErrorEnclosureCertificate adaptive precision fast-path / escalation).
+// ============================================================================
+
+__global__ void kernel_gemv_resident_f32(
+    size_t M,
+    size_t K,
+    size_t N,
+    const float* __restrict__ X,  // [M, K]
+    const float* __restrict__ W,  // [N, K]
+    float* __restrict__ Y         // [M, N]
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_blk = threadIdx.x >> 5;
+    size_t warps_per_blk = blockDim.x >> 5;
+    size_t n_start = (size_t)blockIdx.x * warps_per_blk + warp_in_blk;
+    size_t n_stride = (size_t)gridDim.x * warps_per_blk;
+
+    for (size_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const float* x_row = X + m * K;
+        for (size_t n = n_start; n < N; n += n_stride) {
+            const float* w_row = W + n * K;
+            float acc = 0.0f;
+            for (size_t k = lane; k < K; k += 32u) {
+                acc = fmaf(x_row[k], w_row[k], acc);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0u) {
+                Y[m * N + n] = acc;
+            }
+        }
+    }
+}
+
+__global__ void kernel_gemv_resident_i8(
+    size_t M,
+    size_t K,
+    size_t N,
+    const float* __restrict__ X,        // [M, K]
+    const int8_t* __restrict__ W_i8,    // [N, K]
+    const float* __restrict__ W_scales, // [N]
+    float* __restrict__ Y               // [M, N]
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_blk = threadIdx.x >> 5;
+    size_t warps_per_blk = blockDim.x >> 5;
+    size_t n_start = (size_t)blockIdx.x * warps_per_blk + warp_in_blk;
+    size_t n_stride = (size_t)gridDim.x * warps_per_blk;
+
+    for (size_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const float* x_row = X + m * K;
+        for (size_t n = n_start; n < N; n += n_stride) {
+            const int8_t* w_row = W_i8 + n * K;
+            float acc = 0.0f;
+            for (size_t k = lane; k < K; k += 32u) {
+                acc = fmaf(x_row[k], (float)w_row[k], acc);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0u) {
+                Y[m * N + n] = acc * W_scales[n];
+            }
+        }
+    }
+}
+
+__global__ void kernel_linear_tiled_f32(
+    size_t M,
+    size_t K,
+    size_t N,
+    const float* __restrict__ X, // [M, K]
+    const float* __restrict__ W, // [N, K]
+    float* __restrict__ Y        // [M, N]
+) {
+    __shared__ float sX[TILE_DIM][TILE_DIM];
+    __shared__ float sW[TILE_DIM][TILE_DIM];
+
+    size_t tiles_M = (M + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_N = (N + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_K = (K + TILE_DIM - 1) / TILE_DIM;
+
+    for (size_t tm = blockIdx.y; tm < tiles_M; tm += gridDim.y) {
+        size_t row = tm * TILE_DIM + threadIdx.y;
+        for (size_t tn = blockIdx.x; tn < tiles_N; tn += gridDim.x) {
+            size_t col = tn * TILE_DIM + threadIdx.x;
+            size_t w_row_load = tn * TILE_DIM + threadIdx.y;
+            float acc = 0.0f;
+
+            for (size_t tk = 0; tk < tiles_K; ++tk) {
+                size_t k_load = tk * TILE_DIM + threadIdx.x;
+                sX[threadIdx.y][threadIdx.x] = (row < M && k_load < K) ? X[row * K + k_load] : 0.0f;
+                sW[threadIdx.y][threadIdx.x] = (w_row_load < N && k_load < K) ? W[w_row_load * K + k_load] : 0.0f;
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < TILE_DIM; ++k) {
+                    acc = fmaf(sX[threadIdx.y][k], sW[threadIdx.x][k], acc);
+                }
+                __syncthreads();
+            }
+
+            if (row < M && col < N) {
+                Y[row * N + col] = acc;
+            }
+        }
+    }
+}
+
+__global__ void kernel_linear_tiled_i8(
+    size_t M,
+    size_t K,
+    size_t N,
+    const float* __restrict__ X,        // [M, K]
+    const int8_t* __restrict__ W_i8,    // [N, K]
+    const float* __restrict__ W_scales, // [N]
+    float* __restrict__ Y               // [M, N]
+) {
+    __shared__ float sX[TILE_DIM][TILE_DIM];
+    __shared__ float sW[TILE_DIM][TILE_DIM];
+
+    size_t tiles_M = (M + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_N = (N + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_K = (K + TILE_DIM - 1) / TILE_DIM;
+
+    for (size_t tm = blockIdx.y; tm < tiles_M; tm += gridDim.y) {
+        size_t row = tm * TILE_DIM + threadIdx.y;
+        for (size_t tn = blockIdx.x; tn < tiles_N; tn += gridDim.x) {
+            size_t col = tn * TILE_DIM + threadIdx.x;
+            size_t w_row_load = tn * TILE_DIM + threadIdx.y;
+            float acc = 0.0f;
+
+            for (size_t tk = 0; tk < tiles_K; ++tk) {
+                size_t k_load = tk * TILE_DIM + threadIdx.x;
+                sX[threadIdx.y][threadIdx.x] = (row < M && k_load < K) ? X[row * K + k_load] : 0.0f;
+                sW[threadIdx.y][threadIdx.x] = (w_row_load < N && k_load < K) ? (float)W_i8[w_row_load * K + k_load] : 0.0f;
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < TILE_DIM; ++k) {
+                    acc = fmaf(sX[threadIdx.y][k], sW[threadIdx.x][k], acc);
+                }
+                __syncthreads();
+            }
+
+            if (row < M && col < N) {
+                Y[row * N + col] = acc * W_scales[col];
+            }
+        }
+    }
+}
+
+struct ResidentWeight {
+    size_t N = 0;
+    size_t K = 0;
+    bool is_i8 = false;
+    void* d_weight = nullptr;
+    float* d_scales = nullptr;
+
+    ~ResidentWeight() {
+        if (d_weight != nullptr || d_scales != nullptr) {
+            (void)cudaSetDevice(0);
+            if (d_weight != nullptr) {
+                (void)cudaFree(d_weight);
+                d_weight = nullptr;
+            }
+            if (d_scales != nullptr) {
+                (void)cudaFree(d_scales);
+                d_scales = nullptr;
+            }
+            (void)cudaGetLastError();
+        }
+    }
+};
+
+static std::mutex g_weights_mtx;
+static std::unordered_map<uint64_t, std::shared_ptr<ResidentWeight>> g_weights;
+static std::atomic<uint64_t> g_next_weight_handle{1};
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_f32(
+    size_t N,
+    size_t K,
+    const float* h_W,
+    uint64_t* handle_out
+) {
+    if (N == 0 || K == 0 || !h_W || !handle_out) return -1;
+    size_t elems = 0, nbytes = 0;
+    if (!checked_mul_size(N, K, &elems) || !checked_mul_size(elems, sizeof(float), &nbytes)) return -1;
+    if (has_nonfinite_f32(h_W, elems)) return -2;
+
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    auto rw = std::make_shared<ResidentWeight>();
+    rw->N = N;
+    rw->K = K;
+    rw->is_i8 = false;
+    if (cudaMalloc(&rw->d_weight, nbytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    if (cudaMemcpy(rw->d_weight, h_W, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -4;
+    }
+    uint64_t hid = g_next_weight_handle.fetch_add(1u, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        g_weights[hid] = std::move(rw);
+    }
+    *handle_out = hid;
+    return 0;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_i8(
+    size_t N,
+    size_t K,
+    const int8_t* h_W_i8,
+    const float* h_scales,
+    uint64_t* handle_out
+) {
+    if (N == 0 || K == 0 || !h_W_i8 || !h_scales || !handle_out) return -1;
+    size_t elems = 0, sbytes = 0;
+    if (!checked_mul_size(N, K, &elems) || !checked_mul_size(N, sizeof(float), &sbytes)) return -1;
+    if (has_nonfinite_f32(h_scales, N)) return -2;
+
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    auto rw = std::make_shared<ResidentWeight>();
+    rw->N = N;
+    rw->K = K;
+    rw->is_i8 = true;
+    if (cudaMalloc(&rw->d_weight, elems) != cudaSuccess ||
+        cudaMalloc((void**)&rw->d_scales, sbytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    if (cudaMemcpy(rw->d_weight, h_W_i8, elems, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(rw->d_scales, h_scales, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -4;
+    }
+    uint64_t hid = g_next_weight_handle.fetch_add(1u, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        g_weights[hid] = std::move(rw);
+    }
+    *handle_out = hid;
+    return 0;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_free(uint64_t handle) {
+    std::shared_ptr<ResidentWeight> victim;
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        auto it = g_weights.find(handle);
+        if (it == g_weights.end()) return -1;
+        victim = std::move(it->second);
+        g_weights.erase(it);
+    }
+    return 0;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_free_all(void) {
+    std::unordered_map<uint64_t, std::shared_ptr<ResidentWeight>> victims;
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        victims.swap(g_weights);
+    }
+    return 0;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
+    uint64_t handle,
+    size_t M,
+    const float* h_X,
+    float* h_Y
+) {
+    if (M == 0 || !h_X || !h_Y) return -1;
+    std::shared_ptr<ResidentWeight> rw;
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        auto it = g_weights.find(handle);
+        if (it == g_weights.end()) return -1;
+        rw = it->second;
+    }
+    size_t N = rw->N;
+    size_t K = rw->K;
+    size_t elemsX = 0, elemsY = 0, bytesX = 0, bytesY = 0, alignX = 0, alignY = 0, total_arena = 0;
+    if (!checked_mul_size(M, K, &elemsX) || !checked_mul_size(M, N, &elemsY) ||
+        !checked_mul_size(elemsX, sizeof(float), &bytesX) ||
+        !checked_mul_size(elemsY, sizeof(float), &bytesY) ||
+        !checked_align256(bytesX, &alignX) || !checked_align256(bytesY, &alignY) ||
+        !checked_add_size(alignX, alignY, &total_arena)) {
+        return -1;
+    }
+    if (host_ranges_overlap(h_Y, bytesY, h_X, bytesX)) return -1;
+    if (has_nonfinite_f32(h_X, elemsX)) return -2;
+
+    {
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -3;
+        }
+        (void)cudaGetLastError();
+        uint8_t* base = ensure_slot_ready_locked(slot, total_arena);
+        if (!base) return -3;
+
+        float* d_X = (float*)base;
+        float* d_Y = (float*)(base + alignX);
+        if (cudaMemcpyAsync(d_X, h_X, bytesX, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -4;
+        }
+
+        if (M <= 4u) {
+            // 8 warps = 256 threads per block -> 8 output rows per block
+            size_t blocks_x = (N + 7u) / 8u;
+            dim3 grid(clamp_grid_dim(blocks_x), clamp_grid_dim(M));
+            if (rw->is_i8) {
+                kernel_gemv_resident_i8<<<grid, 256, 0, slot.stream>>>(
+                    M, K, N, d_X, (const int8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else {
+                kernel_gemv_resident_f32<<<grid, 256, 0, slot.stream>>>(
+                    M, K, N, d_X, (const float*)rw->d_weight, d_Y
+                );
+            }
+        } else {
+            dim3 block(TILE_DIM, TILE_DIM);
+            dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
+                      clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
+            if (rw->is_i8) {
+                kernel_linear_tiled_i8<<<grid, block, 0, slot.stream>>>(
+                    M, K, N, d_X, (const int8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else {
+                kernel_linear_tiled_f32<<<grid, block, 0, slot.stream>>>(
+                    M, K, N, d_X, (const float*)rw->d_weight, d_Y
+                );
+            }
+        }
+
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(h_Y, d_Y, bytesY, cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -5;
+        }
+    }
+    if (has_nonfinite_f32(h_Y, elemsY)) return -2;
     return 0;
 }
