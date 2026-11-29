@@ -28,6 +28,7 @@ from vl.authority import (
     AuthorityRefusedError,
     Ed25519QuorumCluster,
     ReceiverHypervisor,
+    _iter_jsonl_raw_lines,
 )
 from vl.canonical import (
     Ed25519Keypair,
@@ -345,6 +346,14 @@ class CognitiveSubstrate:
 
     def _load_or_create_workspace_salt(self) -> bytes:
         with self._lock, advisory_file_lock(self._lock_path):
+            if self._salt_path.is_symlink():
+                raise AuthorityRefusedError(
+                    f"Refusing symlink workspace salt at {self._salt_path.name} in VI workspace {self.data_dir!r}."
+                )
+            if self._salt_path.exists() and not self._salt_path.is_file():
+                raise AuthorityRefusedError(
+                    f"Invalid non-regular workspace salt path {self._salt_path.name} in VI workspace {self.data_dir!r}."
+                )
             if self._salt_path.is_file():
                 salt = self._salt_path.read_bytes()
                 if len(salt) != 32:
@@ -352,7 +361,10 @@ class CognitiveSubstrate:
                         f"Corrupted workspace salt in {self._salt_path.name}: expected 32 bytes, got {len(salt)}."
                     )
                 return salt
-            if any(p.is_file() for p in (self._agents_path, self._claims_path, self._consensus_path)):
+            if any(
+                p.is_file()
+                for p in (self._agents_path, self._claims_path, self._quarantine_path, self._consensus_path)
+            ):
                 raise AuthorityRefusedError(
                     f"Missing {self._salt_path.name} in non-empty VI workspace {self.data_dir!r}; "
                     "refusing to regenerate workspace secret salt."
@@ -364,7 +376,12 @@ class CognitiveSubstrate:
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
             fd = os.open(os.fspath(tmp), flags, 0o600)
             try:
-                with os.fdopen(fd, "wb") as fh:
+                try:
+                    fh = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with fh:
                     fh.write(salt)
                     fh.flush()
                     os.fsync(fh.fileno())
@@ -415,10 +432,8 @@ class CognitiveSubstrate:
                     chunk = fh.read()
                     new_end = fh.tell()
                 parsed_claims: list[tuple[str, str, dict[str, Any]]] = []
-                for line in chunk.decode("utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = parse_strict_json(line)
+                for raw_line in _iter_jsonl_raw_lines(chunk):
+                    rec = parse_strict_json(raw_line)
                     claim = rec["claim"]
                     aid = str(claim["agent_id"])
                     if aid not in self._agents:
@@ -445,10 +460,8 @@ class CognitiveSubstrate:
                     chunk = fh.read()
                     new_end = fh.tell()
                 parsed_bundles: list[dict[str, Any]] = []
-                for line in chunk.decode("utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    bundle = parse_strict_json(line)
+                for raw_line in _iter_jsonl_raw_lines(chunk):
+                    bundle = parse_strict_json(raw_line)
                     if not isinstance(bundle, dict) or bundle.get("schema") != "vl.vi-consensus.v1":
                         raise AuthorityRefusedError("Malformed consensus bundle in vi_consensus.jsonl!")
                     body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
@@ -719,8 +732,9 @@ class CognitiveSubstrate:
             claims_list = [latest_by_agent[u] for u in active_agents]
             agent_pubkeys = {u: self._agents[u].public_key_hex for u in active_agents}
 
-            prev_epoch = self.cas_register.epoch
-            prev_state = self.cas_register.state_digest
+            cas_snap = self.cas_register.snapshot()
+            prev_epoch = int(cas_snap["epoch"])
+            prev_state = str(cas_snap["state_digest"])
             consensus_manifest_dg = domain_digest(
                 "vl.vi-consensus-manifest.v1",
                 {

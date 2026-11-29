@@ -827,7 +827,7 @@ class SimpleBpeTokenizer:
         except FileNotFoundError:
             mem._mark_repo_file_missing("tokenizer.json")
             return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
-        except (ImportError, IntelligenceError, UnicodeDecodeError, ValueError, OSError):
+        except (ImportError, IntelligenceError, KeyError, UnicodeDecodeError, ValueError, OSError):
             return cls(hf_tokenizer=None, vocab_size=int(mem.config.get("vocab_size", 256)))
         try:
             tok = Tokenizer.from_str(text)

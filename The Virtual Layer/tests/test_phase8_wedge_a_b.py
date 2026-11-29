@@ -24,9 +24,12 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -1129,6 +1132,26 @@ def test_workspace_salt_key_isolation_and_persistence(tmp_path: Path) -> None:
     with pytest.raises(AuthorityRefusedError):
         VLDaemonRuntime(ws_corrupt)
 
+    # Deleted .workspace_salt when ONLY vi_quarantine.json exists MUST also fail closed
+    ws_qonly = tmp_path / "ws_qonly"
+    VLDaemonRuntime(ws_qonly)
+    (ws_qonly / "vi" / "vi_quarantine.json").write_text('{"quarantined_agents":["bad-peer"]}\n', encoding="utf-8")
+    (ws_qonly / "vi" / ".workspace_salt").unlink()
+    with pytest.raises(AuthorityRefusedError):
+        VLDaemonRuntime(ws_qonly)
+
+    # Non-regular directory or POSIX symlink at .workspace_salt MUST fail closed with AuthorityRefusedError
+    ws_saltdir = tmp_path / "ws_saltdir"
+    (ws_saltdir / "vi" / ".workspace_salt").mkdir(parents=True)
+    with pytest.raises(AuthorityRefusedError):
+        VLDaemonRuntime(ws_saltdir)
+    if os.name != "nt":
+        ws_sym = tmp_path / "ws_sym"
+        (ws_sym / "vi").mkdir(parents=True)
+        os.symlink(salt_a_path, ws_sym / "vi" / ".workspace_salt")
+        with pytest.raises(AuthorityRefusedError):
+            VLDaemonRuntime(ws_sym)
+
 
 def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
     """Verify non-loopback bind refusal without auth_token and constant-time Bearer enforcement."""
@@ -1138,9 +1161,22 @@ def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
     for bad_host in ("0.0.0.0", "::", "", "192.168.1.50", "10.0.0.1", "example.com"):
         with pytest.raises(AuthorityRefusedError):
             VLDaemonHTTPServer(rt, host=bad_host, port=0)
+    with pytest.raises(ValueError):
+        VLDaemonHTTPServer(rt, host=None, port=0)  # type: ignore[arg-type]
 
-    # Empty, whitespace-only, or header-injecting tokens MUST be rejected
-    for bad_tok in ("", "   ", "tok\r\nX-Inject: 1", "tok\nnext"):
+    # Empty, whitespace-padded, control-char, header-injecting, or non-ASCII tokens MUST be rejected
+    for bad_tok in (
+        "",
+        "   ",
+        "secret ",
+        " secret",
+        "sec\tret",
+        "sec\x00ret",
+        "tok\r\nX-Inject: 1",
+        "tok\nnext",
+        "secr\xe9t",
+        "secret-\U0001f511",
+    ):
         with pytest.raises(ValueError):
             VLDaemonHTTPServer(rt, host="127.0.0.1", port=0, auth_token=bad_tok)
         with pytest.raises(ValueError):
@@ -1152,12 +1188,24 @@ def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
     with pytest.raises(AuthorityRefusedError):
         non_lb.bind()
 
-    # Loopback `localhost` binds cleanly without auth_token
+    # Loopback `localhost` and IPv6 `::1` bind & round-trip cleanly (including bracketed IPv6 URL)
     lb_srv = VLDaemonHTTPServer(rt, host="localhost", port=0)
     try:
-        lb_srv.bind()
+        lb_url = lb_srv.start_background()
+        assert VLDaemonClient(lb_url).status()["status"] == "OK"
     finally:
         lb_srv.stop()
+
+    if socket.has_ipv6:
+        v6_srv = VLDaemonHTTPServer(rt, host="::1", port=0, auth_token="v6-loopback-secret")
+        try:
+            v6_url = v6_srv.start_background()
+            assert v6_url.startswith("http://[::1]:")
+            with pytest.raises(AuthorityRefusedError):
+                VLDaemonClient(v6_url).status()
+            assert VLDaemonClient(v6_url, auth_token="v6-loopback-secret").status()["status"] == "OK"
+        finally:
+            v6_srv.stop()
 
     # CLI `vl daemon --host 0.0.0.0` without token MUST refuse to start
     env_no_tok = {k: v for k, v in os.environ.items() if k != "VL_DAEMON_TOKEN"}
@@ -1171,6 +1219,28 @@ def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
         timeout=15,
     )
     assert proc_refuse.returncode != 0
+
+    # CLI `vl daemon` honors VL_DAEMON_TOKEN without leaking the secret to stdout
+    cli_env_secret = "vl-cli-env-secret-99"
+    proc_env_daemon = subprocess.Popen(
+        [sys.executable, "-m", "vl", "daemon", "--host", "127.0.0.1", "--port", "0", "--data-dir", str(tmp_path / "cli_env_d")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**env_no_tok, "VL_DAEMON_TOKEN": cli_env_secret},
+    )
+    try:
+        assert proc_env_daemon.stdout is not None
+        startup_line = proc_env_daemon.stdout.readline().strip()
+        startup_info = json.loads(startup_line)
+        assert startup_info["auth_enabled"] is True
+        assert cli_env_secret not in startup_line
+        with pytest.raises(AuthorityRefusedError):
+            VLDaemonClient(startup_info["listen"]).status()
+        assert VLDaemonClient(startup_info["listen"], auth_token=cli_env_secret).status()["status"] == "OK"
+    finally:
+        proc_env_daemon.terminate()
+        proc_env_daemon.wait(timeout=10)
 
     # 2. Loopback server WITH auth_token enforces Bearer auth on GET & POST before parsing body
     secret = "vl-bearer-secret-73"
@@ -1193,6 +1263,23 @@ def test_http_bearer_auth_and_non_loopback_bind_guard(tmp_path: Path) -> None:
             conn.close()
             assert resp.status == 401
             assert resp.getheader("WWW-Authenticate") == "Bearer"
+
+        # Duplicate conflicting Authorization headers MUST be refused with HTTP 401
+        with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5) as sock:
+            raw_req = (
+                f"GET /v1/status HTTP/1.1\r\n"
+                f"Host: 127.0.0.1\r\n"
+                f"Authorization: Bearer {secret}\r\n"
+                f"Authorization: Bearer wrong-second\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_req)
+            raw_resp = b""
+            while chunk := sock.recv(4096):
+                raw_resp += chunk
+        resp_text = raw_resp.decode("utf-8", errors="replace")
+        assert resp_text.startswith(("HTTP/1.0 401 ", "HTTP/1.1 401 "))
+        assert "WWW-Authenticate: Bearer" in resp_text
 
         # VLDaemonClient without token or with wrong token -> AuthorityRefusedError
         with pytest.raises(AuthorityRefusedError):
@@ -1382,3 +1469,158 @@ def test_multiprocess_shared_data_dir_advisory_locking(tmp_path: Path) -> None:
     py_b, js_b = _audit_both_languages(bundles[-1], tmp_path, "mp_cons_last")
     assert py_a["status"] == "PASS" and js_a["status"] == "PASS"
     assert py_b["status"] == "PASS" and js_b["status"] == "PASS"
+
+
+def test_jsonl_unicode_framing_lock_timeouts_memory_sync_and_byzantine_mp_race(tmp_path: Path) -> None:
+    """Verify LF-only JSONL framing with U+2028/U+2029/U+0085, advisory_file_lock timeout validation
+    & intra-process thread deadlines, PersistentStructuralMemory cross-handle get()/len()/rollback/ops precision,
+    truncated JSONL fail-closed recovery, and 4-process same-topic Byzantine consensus racing."""
+    # 1. advisory_file_lock timeout validation + intra-process thread timeout enforcement
+    lp = tmp_path / "timeout_val.lock"
+    for bad_to in (float("nan"), float("inf"), float("-inf"), -0.1, True):
+        with pytest.raises(ValueError):
+            with advisory_file_lock(lp, timeout_seconds=bad_to):  # type: ignore[arg-type]
+                pass
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with advisory_file_lock(lp, timeout_seconds=5.0):
+            entered.set()
+            release.wait(2.0)
+
+    holder_t = threading.Thread(target=_hold_lock)
+    holder_t.start()
+    try:
+        assert entered.wait(2.0)
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with advisory_file_lock(lp, timeout_seconds=0.05):
+                pass
+        assert time.monotonic() - t0 < 0.75
+    finally:
+        release.set()
+        holder_t.join(timeout=5.0)
+
+    # 2. Legal Unicode line separators (U+2028, U+2029, U+0085) MUST round-trip cleanly across all JSONL stores
+    for idx, ch in enumerate(("\u2028", "\u2029", "\x85")):
+        u_dir = tmp_path / f"unicode_sep_{idx}"
+        rt_u = VLDaemonRuntime(u_dir)
+        val_str = f"prefix{ch}suffix"
+        rt_u.effect_ledger.execute_idempotent("u-op", {"msg": val_str}, lambda s=val_str: {"out": s})
+        rt_u.memory.admit(
+            "u-ground",
+            law_family="lcg",
+            status=EpistemicStatus.CERTIFIED_GROUND,
+            spec={"note": val_str},
+            signature_key=f"u-sig-{idx}",
+        )
+        pg = rt_u.page_space.put_page(b"unicode-range-page")
+        rt_u.page_space.record_range_entry(
+            sha256_hex(f"u-range-{idx}".encode()),
+            lo=0,
+            hi=18,
+            page_digests=(pg,),
+            byte_len=18,
+            raw_sha256=sha256_hex(b"unicode-range-page"),
+            total_shard_bytes=18,
+            storage_mode=f"pages{ch}meta",
+        )
+        rt_u.publish_vi_claim({"agent_id": "u-a1", "topic": f"u-topic-{idx}", "value": val_str})
+        rt_u.publish_vi_claim({"agent_id": "u-a2", "topic": f"u-topic-{idx}", "value": val_str})
+        rt_u.vi.audit_consensus_round(f"u-topic-{idx}")
+
+        rt_u2 = VLDaemonRuntime(u_dir)
+        assert rt_u2.effect_ledger.get_committed_result("u-op") == {"out": val_str}
+        assert rt_u2.memory.get("u-ground")["spec"]["note"] == val_str
+        r_loaded, _ = rt_u2.page_space.load_range_index(sha256_hex(f"u-range-{idx}".encode()))
+        assert r_loaded[(0, 18)][3] == f"pages{ch}meta"
+        assert rt_u2.vi.get_topic_claims(f"u-topic-{idx}")[0]["claim"]["value"] == val_str
+        assert rt_u2.vi.stats()["consensus_rounds"] == 1
+
+    # 3. PersistentStructuralMemory get()/len() cross-handle sync, atomic rollback on failure, & ops precision
+    m_dir = tmp_path / "mem_sync_atomic"
+    mem_a = PersistentStructuralMemory(m_dir)
+    mem_b = PersistentStructuralMemory(m_dir)
+    mem_a.admit("sync-g1", law_family="lcg", status=EpistemicStatus.CERTIFIED_GROUND, spec={"a": 3})
+    assert len(mem_b) == 1
+    assert mem_b.get("sync-g1")["spec"] == {"a": 3}
+
+    for _ in range(10):
+        mem_a.record_cache_hit(ops_saved=0.0004)
+    assert mem_b.stats()["lifetime_ops_saved"] == pytest.approx(0.004, abs=1e-6)
+    with pytest.raises(ValueError):
+        mem_a.record_cache_hit(ops_saved=float("nan"))
+
+    class _FailingPageSpace:
+        def put_blob(self, data: bytes) -> tuple[str, tuple[str, ...]]:
+            raise OSError("simulated disk full")
+
+    mem_fail = PersistentStructuralMemory(tmp_path / "mem_rollback", page_space=_FailingPageSpace())  # type: ignore[arg-type]
+    with pytest.raises(OSError):
+        mem_fail.admit("ghost-ground", law_family="lcg", status=EpistemicStatus.CERTIFIED_GROUND, spec={"a": 1})
+    assert len(mem_fail) == 0
+    with pytest.raises(KeyError):
+        mem_fail.get("ghost-ground")
+
+    # 4. Truncated trailing JSONL line MUST fail closed cleanly without corrupting state
+    wal_trunc = tmp_path / "trunc_wal.jsonl"
+    el = EffectLedger(wal_trunc)
+    el.execute_idempotent("ok-op", {"x": 1}, lambda: 42)
+    with wal_trunc.open("ab") as fh:
+        fh.write(b'{"op_id":"partial","phase":"INT')
+    with pytest.raises(CanonicalError):
+        el.is_committed("ok-op")
+
+    # 5. 4-process same-topic concurrent Byzantine consensus race + cross-language audit of all rounds
+    byz_dir = tmp_path / "same_topic_byz_mp"
+    rt_byz = VLDaemonRuntime(byz_dir)
+    for aid in ("honest-1", "honest-2", "honest-3"):
+        rt_byz.publish_vi_claim({"agent_id": aid, "topic": "shared.byz.topic", "value": "TRUTH"})
+    rt_byz.publish_vi_claim({"agent_id": "byz-peer", "topic": "shared.byz.topic", "value": "FORGERY"})
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{WORKSPACE_ROOT / 'python'}{os.pathsep}{WORKSPACE_ROOT}"
+    byz_worker = (
+        "import json, sys\n"
+        "from vl.daemon import VLDaemonRuntime\n"
+        "rt = VLDaemonRuntime(sys.argv[1])\n"
+        "bundle = rt.vi.audit_consensus_round('shared.byz.topic')\n"
+        "print(json.dumps({'decision': bundle['decision'], 'epoch': bundle['cas_epoch'], 'quarantined': bundle['quarantined_agents']}), flush=True)\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", byz_worker, str(byz_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for _ in range(4)
+    ]
+    worker_res: list[dict[str, object]] = []
+    for p in procs:
+        out, err = p.communicate(timeout=45)
+        assert p.returncode == 0, err
+        worker_res.append(json.loads(out.strip()))
+    worker_res.sort(key=lambda item: int(item["epoch"]))  # type: ignore[arg-type]
+    assert [int(r["epoch"]) for r in worker_res] == [1, 2, 3, 4]  # type: ignore[arg-type]
+    assert worker_res[0]["decision"] == "CONSENSUS_CERTIFIED_WITH_QUARANTINE"
+    assert worker_res[0]["quarantined"] == ["byz-peer"]
+    for later in worker_res[1:]:
+        assert later["decision"] == "CONSENSUS_CERTIFIED"
+        assert later["quarantined"] == []
+
+    rt_byz_reload = VLDaemonRuntime(byz_dir)
+    assert rt_byz_reload.cas_register.epoch == 4
+    assert rt_byz_reload.vi.quarantined_agents == ("byz-peer",)
+    raw_bundles = [
+        json.loads(ln)
+        for ln in (byz_dir / "vi" / "vi_consensus.jsonl").read_bytes().split(b"\n")
+        if ln.strip()
+    ]
+    assert len(raw_bundles) == 4
+    for i, bundle in enumerate(raw_bundles):
+        py_ok, js_ok = _audit_both_languages(bundle, tmp_path, f"byz_mp_round_{i}")
+        assert py_ok["status"] == "PASS" and js_ok["status"] == "PASS"

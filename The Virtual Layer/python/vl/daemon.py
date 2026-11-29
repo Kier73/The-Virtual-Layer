@@ -48,8 +48,15 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 def _validate_auth_token(auth_token: str | None) -> str | None:
     if auth_token is None:
         return None
-    if type(auth_token) is not str or not auth_token.strip() or any(ch in auth_token for ch in ("\r", "\n")):
-        raise ValueError("auth_token must be a non-empty single-line string when provided.")
+    if (
+        type(auth_token) is not str
+        or not auth_token
+        or auth_token != auth_token.strip()
+        or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in auth_token)
+    ):
+        raise ValueError(
+            "auth_token must be a non-empty printable ASCII string with no leading/trailing whitespace or control characters."
+        )
     return auth_token
 
 
@@ -254,6 +261,8 @@ class VLDaemonHTTPServer:
         port: int = 7331,
         auth_token: str | None = None,
     ) -> None:
+        if type(host) is not str:
+            raise ValueError("host must be a string.")
         self.runtime = runtime
         self.host = host.strip()
         self.port = port
@@ -299,7 +308,15 @@ class VLDaemonHTTPServer:
             def _check_auth(self) -> bool:
                 if expected_token is None:
                     return True
-                auth_hdr = self.headers.get("Authorization")
+                auth_hdrs = self.headers.get_all("Authorization")
+                if not auth_hdrs or len(auth_hdrs) != 1:
+                    self._send_json(
+                        401,
+                        {"error": "Missing or duplicate Authorization: Bearer token."},
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+                auth_hdr = auth_hdrs[0]
                 if not isinstance(auth_hdr, str) or not auth_hdr.startswith("Bearer "):
                     self._send_json(
                         401,

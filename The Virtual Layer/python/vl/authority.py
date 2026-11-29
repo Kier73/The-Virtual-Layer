@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+import math
 import os
 from pathlib import Path
 import threading
@@ -56,8 +57,16 @@ _LOCK_REGISTRY_GUARD = threading.Lock()
 _LOCK_REGISTRY: dict[str, _PathLockEntry] = {}
 
 
-def _acquire_os_lock(fh: Any, lock_path: Path, timeout_seconds: float | None) -> None:
-    deadline = None if timeout_seconds is None else (time.monotonic() + float(timeout_seconds))
+def _iter_jsonl_raw_lines(chunk: bytes) -> Iterator[bytes]:
+    """Split LF-framed JSONL bytes strictly on ASCII LF (`0x0A`) so UTF-8 U+2028/U+2029/U+0085 never split a record."""
+    for raw_line in chunk.split(b"\n"):
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if raw_line.strip():
+            yield raw_line
+
+
+def _acquire_os_lock(fh: Any, lock_path: Path, deadline: float | None) -> None:
     sleep_s = 0.001
     if os.name == "nt":
         import msvcrt
@@ -70,9 +79,11 @@ def _acquire_os_lock(fh: Any, lock_path: Path, timeout_seconds: float | None) ->
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
                     raise
-                if deadline is not None and time.monotonic() >= deadline:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
                     raise TimeoutError(f"Timed out acquiring advisory file lock {lock_path!r}.") from exc
-                time.sleep(sleep_s)
+                delay = sleep_s if deadline is None else min(sleep_s, max(0.0, deadline - now))
+                time.sleep(delay)
                 sleep_s = min(sleep_s * 1.5, 0.02)
     else:
         import fcntl
@@ -93,9 +104,10 @@ def _acquire_os_lock(fh: Any, lock_path: Path, timeout_seconds: float | None) ->
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                     raise
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     raise TimeoutError(f"Timed out acquiring advisory file lock {lock_path!r}.") from exc
-                time.sleep(sleep_s)
+                time.sleep(min(sleep_s, max(0.0, deadline - now)))
                 sleep_s = min(sleep_s * 1.5, 0.02)
 
 
@@ -122,6 +134,16 @@ def advisory_file_lock(lock_path: Path | str, *, timeout_seconds: float | None =
     process-local `threading.RLock` so threads serialize cleanly and nested acquisitions
     on the same thread do not self-deadlock.
     """
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+            raise ValueError("timeout_seconds must be None or a finite non-negative number.")
+        timeout_val = float(timeout_seconds)
+        if not math.isfinite(timeout_val) or timeout_val < 0.0:
+            raise ValueError("timeout_seconds must be None or a finite non-negative number.")
+        deadline: float | None = time.monotonic() + timeout_val
+    else:
+        deadline = None
+
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     key = os.path.realpath(os.fspath(path))
@@ -135,12 +157,19 @@ def advisory_file_lock(lock_path: Path | str, *, timeout_seconds: float | None =
             _LOCK_REGISTRY[key] = entry
         entry.refs += 1
 
-    entry.rlock.acquire()
+    acquired_rlock = False
     try:
+        if deadline is None:
+            acquired_rlock = entry.rlock.acquire()
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            acquired_rlock = entry.rlock.acquire(timeout=remaining)
+        if not acquired_rlock:
+            raise TimeoutError(f"Timed out acquiring advisory file lock {path!r}.")
         if entry.depth == 0:
             fh = path.open("a+b")
             try:
-                _acquire_os_lock(fh, path, timeout_seconds)
+                _acquire_os_lock(fh, path, deadline)
             except BaseException:
                 fh.close()
                 raise
@@ -156,7 +185,8 @@ def advisory_file_lock(lock_path: Path | str, *, timeout_seconds: float | None =
                 if fh_to_close is not None:
                     _release_os_lock(fh_to_close)
     finally:
-        entry.rlock.release()
+        if acquired_rlock:
+            entry.rlock.release()
         with _LOCK_REGISTRY_GUARD:
             entry.refs -= 1
             if entry.refs == 0 and _LOCK_REGISTRY.get(key) is entry:
@@ -267,10 +297,8 @@ class EffectLedger:
             new_end = fh.tell()
         new_intents: dict[str, dict[str, Any]] = {}
         new_committed: dict[str, dict[str, Any]] = {}
-        for line in chunk.decode("utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = parse_strict_json(line)
+        for raw_line in _iter_jsonl_raw_lines(chunk):
+            rec = parse_strict_json(raw_line)
             op_id = str(rec["op_id"])
             phase = rec["phase"]
             if phase == "INTENT":
@@ -290,6 +318,7 @@ class EffectLedger:
     def _append_record(self, rec: Mapping[str, Any]) -> None:
         raw_line = canonical_bytes(rec) + b"\n"
         with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
             with self.wal_path.open("ab") as fh:
                 fh.write(raw_line)
                 fh.flush()

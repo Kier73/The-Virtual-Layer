@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ from vl.authority import (
     AuthorityRefusedError,
     CasQuantumRegister,
     PageSpace,
+    _iter_jsonl_raw_lines,
     advisory_file_lock,
 )
 from vl.canonical import (
@@ -48,10 +50,14 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Crash-safe atomic file write via sibling temp file + flush + fsync + `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    with tmp.open("wb") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     # Brief retry loop for transient Windows file-replace contention (antivirus / concurrent readers)
     for attempt in range(10):
         try:
@@ -319,10 +325,8 @@ class DiskPageSpace(PageSpace):
         with self._lock, advisory_file_lock(self._lock_path):
             if not path.is_file():
                 return ranges, total_sz
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                rec = parse_strict_json(line)
+            for raw_line in _iter_jsonl_raw_lines(path.read_bytes()):
+                rec = parse_strict_json(raw_line)
                 body = {k: v for k, v in rec.items() if k != "entry_digest"}
                 if rec.get("entry_digest") != domain_digest("vl.range-index-entry.v1", body):
                     raise AuthorityRefusedError(f"Corrupted range index entry in {path.name}!")
@@ -420,10 +424,8 @@ class PersistentStructuralMemory(StructuralMemory):
             chunk = fh.read()
             new_end = fh.tell()
         parsed_records: list[tuple[str, dict[str, Any], str | None]] = []
-        for line in chunk.decode("utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = parse_strict_json(line)
+        for raw_line in _iter_jsonl_raw_lines(chunk):
+            rec = parse_strict_json(raw_line)
             status = EpistemicStatus(str(rec["status"]))
             status.require_certified("PersistentStructuralMemory replay")
             law_family = str(rec["law_family"])
@@ -457,6 +459,11 @@ class PersistentStructuralMemory(StructuralMemory):
                 )
             )
         for record_id, entry, sig_str in parsed_records:
+            prev = self._records.get(record_id)
+            if prev is not None:
+                old_sig = prev.get("signature_key")
+                if isinstance(old_sig, str) and old_sig != sig_str and self._by_signature.get(old_sig) == record_id:
+                    del self._by_signature[old_sig]
             self._records[record_id] = entry
             if sig_str is not None:
                 self._by_signature[sig_str] = record_id
@@ -487,7 +494,7 @@ class PersistentStructuralMemory(StructuralMemory):
         doc = {
             "grounds_admitted": len(self._records),
             "lifetime_hits": self._lifetime_hits,
-            "lifetime_ops_saved": round(self._lifetime_ops_saved, 3),
+            "lifetime_ops_saved": float(self._lifetime_ops_saved),
             "session_count": self._session_count,
         }
         _atomic_write_bytes(self.stats_path, canonical_bytes(doc) + b"\n")
@@ -501,16 +508,26 @@ class PersistentStructuralMemory(StructuralMemory):
         spec: Mapping[str, Any],
         signature_key: str | None = None,
     ) -> str:
+        if type(record_id) is not str or not record_id.strip():
+            raise ValueError("record_id must be a non-empty string.")
+        status.require_certified("StructuralMemory E0 admission")
+        if law_family in ("tape", "fitted", "raw_tape"):
+            raise EpistemicAdmissionError(
+                f"StructuralMemory refuses uncertified fallback family {law_family!r}."
+            )
+        spec_copy = dict(spec)
+        dg = domain_digest(
+            "vl.structural-memory.v1",
+            {"law_family": law_family, "record_id": record_id, "spec": spec_copy, "status": status.value},
+        )
         with self._lock, advisory_file_lock(self._lock_path):
             self._sync_ledger_locked()
             prev_rec = self._records.get(record_id)
-            dg = super().admit(record_id, law_family=law_family, status=status, spec=spec)
             if (
                 prev_rec is not None
                 and prev_rec.get("digest") == dg
                 and prev_rec.get("signature_key") == signature_key
             ):
-                self._records[record_id] = prev_rec
                 if signature_key:
                     self._by_signature[signature_key] = record_id
                 return dg
@@ -522,7 +539,7 @@ class PersistentStructuralMemory(StructuralMemory):
                         "digest": dg,
                         "law_family": law_family,
                         "record_id": record_id,
-                        "spec": dict(spec),
+                        "spec": spec_copy,
                         "status": status.value,
                     }
                 )
@@ -535,29 +552,44 @@ class PersistentStructuralMemory(StructuralMemory):
                 "page_digests": page_digests,
                 "record_id": record_id,
                 "signature_key": signature_key,
-                "spec": dict(spec),
+                "spec": spec_copy,
                 "status": status.value,
             }
-            self._records[record_id] = {
-                "digest": dg,
-                "law_family": law_family,
-                "page_digests": page_digests,
-                "signature_key": signature_key,
-                "spec": dict(spec),
-                "status": status.value,
-            }
-            if signature_key:
-                self._by_signature[signature_key] = record_id
-
             raw_line = canonical_bytes(full_rec) + b"\n"
             with self.ledger_path.open("ab") as fh:
                 fh.write(raw_line)
                 fh.flush()
                 os.fsync(fh.fileno())
                 self._ledger_offset = os.fstat(fh.fileno()).st_size
+
+            if prev_rec is not None:
+                old_sig = prev_rec.get("signature_key")
+                if isinstance(old_sig, str) and old_sig != signature_key and self._by_signature.get(old_sig) == record_id:
+                    del self._by_signature[old_sig]
+            self._records[record_id] = {
+                "digest": dg,
+                "law_family": law_family,
+                "page_digests": page_digests,
+                "signature_key": signature_key,
+                "spec": spec_copy,
+                "status": status.value,
+            }
+            if signature_key:
+                self._by_signature[signature_key] = record_id
+
             self._sync_stats_from_disk_locked()
             self._persist_stats_locked()
             return dg
+
+    def get(self, record_id: str) -> dict[str, Any]:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
+            return super().get(record_id)
+
+    def __len__(self) -> int:
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_ledger_locked()
+            return len(self._records)
 
     def find_by_signature(self, signature_key: str) -> tuple[str, dict[str, Any]] | None:
         with self._lock, advisory_file_lock(self._lock_path):
@@ -568,12 +600,15 @@ class PersistentStructuralMemory(StructuralMemory):
             return rid, dict(self._records[rid])
 
     def record_cache_hit(self, *, ops_saved: float = 0.0) -> None:
+        ops_val = float(ops_saved)
+        if not math.isfinite(ops_val) or ops_val < 0.0:
+            raise ValueError(f"ops_saved must be finite and >= 0, got {ops_saved!r}.")
         with self._lock, advisory_file_lock(self._lock_path):
             self._sync_ledger_locked()
             self._sync_stats_from_disk_locked()
             self._lifetime_hits += 1
-            if ops_saved > 0.0:
-                self._lifetime_ops_saved += float(ops_saved)
+            if ops_val > 0.0:
+                self._lifetime_ops_saved += ops_val
             self._persist_stats_locked()
 
     def list_records(self) -> list[dict[str, Any]]:
