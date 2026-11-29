@@ -304,6 +304,37 @@ def test_zero_copy_rms_norm_crossover_beats_numpy() -> None:
     with pytest.raises(ValueError):
         BRIDGE.rms_norm_f32(x_bad, w, eps)
 
+    # 3D batch tensor parity on both rms_norm_f32 and centered_rms_norm_f32 (regression for 3D row-count bug!)
+    x3 = rng.standard_normal((3, 5, 64)).astype(np.float32)
+    w3 = rng.uniform(0.6, 1.4, size=(64,)).astype(np.float32)
+    out3_rms = BRIDGE.rms_norm_f32(x3, w3, eps)
+    ref3_rms = numpy_rms_norm(x3, w3)
+    assert out3_rms.shape == (3, 5, 64)
+    assert float(np.max(np.abs(out3_rms - ref3_rms))) <= 1e-6
+
+    out3_crms = BRIDGE.centered_rms_norm_f32(x3, w3, eps, unit_offset=True)
+    x3_64 = x3.astype(np.float64)
+    c3_64 = x3_64 - np.mean(x3_64, axis=-1, keepdims=True)
+    ref3_crms = (c3_64 / np.sqrt(np.mean(c3_64 * c3_64, axis=-1, keepdims=True) + eps) * (1.0 + w3.astype(np.float64))).astype(np.float32)
+    assert out3_crms.shape == (3, 5, 64)
+    assert float(np.max(np.abs(out3_crms - ref3_crms))) <= 1e-6
+
+    # Negative steps on gf2_affine_pow_u64 must raise ValueError (never wrap -1 to 2^64-1!)
+    from array import array
+    with pytest.raises(ValueError):
+        BRIDGE.gf2_affine_pow_u64(array("Q", [1] + [0] * 63), array("Q", [1]), array("Q", [0]), 1, -1)
+
+    # Supplementary Unicode key code-point sort parity between Python and Node (U+FF00 < U+10000)
+    from vl.canonical import domain_digest
+    supp_payload = {"\U00010000": 1, "\uff00": 2}
+    py_supp_dg = domain_digest("vl.unicode-sort.v1", supp_payload)
+    node_js = (
+        f"import {{ domainDigest }} from {(WORKSPACE_ROOT / 'verifiers' / 'audit.mjs').as_uri()!r}; "
+        "console.log(domainDigest('vl.unicode-sort.v1', {'\\u{10000}': 1, '\\uff00': 2}));"
+    )
+    r_supp = subprocess.run(["node", "--input-type=module", "-e", node_js], check=True, capture_output=True, text=True)
+    assert r_supp.stdout.strip() == py_supp_dg
+
 
 def test_wasm_zero_imports_and_1000_random_parity() -> None:
     """Phase 0 WASM Gate: `WebAssembly.Module.imports(mod).length === 0` + 1,000-input bit-exact parity."""

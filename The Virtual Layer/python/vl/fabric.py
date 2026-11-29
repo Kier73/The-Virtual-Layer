@@ -217,14 +217,19 @@ def generate_ephemeral_mtls_certs(cert_dir: Path) -> dict[str, Path]:
     )
     _write_atomic_0600(ca_key, b"")
     subprocess.run([exe, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(ca_key)], check=True, capture_output=True)
-    subprocess.run(
-        [
-            exe, "req", "-new", "-x509", "-key", str(ca_key), "-out", str(ca_crt),
-            "-config", str(ca_cnf), "-extensions", "v3_ca", "-days", "1",
-        ],
-        check=True,
-        capture_output=True,
-    )
+    ca_cmd_32 = [
+        exe, "req", "-new", "-x509", "-key", str(ca_key), "-out", str(ca_crt),
+        "-config", str(ca_cnf), "-extensions", "v3_ca", "-not_before", not_before, "-not_after", not_after,
+    ]
+    if subprocess.run(ca_cmd_32, capture_output=True).returncode != 0:
+        subprocess.run(
+            [
+                exe, "req", "-new", "-x509", "-key", str(ca_key), "-out", str(ca_crt),
+                "-config", str(ca_cnf), "-extensions", "v3_ca", "-days", "1",
+            ],
+            check=True,
+            capture_output=True,
+        )
 
     out_paths = {"ca_crt": ca_crt}
     for role in ("server", "client"):
@@ -277,19 +282,23 @@ def mtls_roundtrip_exchange(certs: Mapping[str, Path], request_obj: Any, handler
     port = listener.getsockname()[1]
     srv_err: list[BaseException] = []
 
+    def _recv_exact(sock_obj: ssl.SSLSocket, n_bytes: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n_bytes:
+            chunk = sock_obj.recv(n_bytes - len(buf))
+            if not chunk:
+                raise FabricTransportError("Unexpected EOF on mTLS stream.")
+            buf.extend(chunk)
+        return bytes(buf)
+
     def _serve() -> None:
         try:
             conn, _ = listener.accept()
             with conn:
                 with srv_ctx.wrap_socket(conn, server_side=True) as tls_conn:
-                    hdr = tls_conn.recv(4)
+                    hdr = _recv_exact(tls_conn, 4)
                     length = struct.unpack("!I", hdr)[0]
-                    buf = b""
-                    while len(buf) < length:
-                        chunk = tls_conn.recv(length - len(buf))
-                        if not chunk:
-                            break
-                        buf += chunk
+                    buf = _recv_exact(tls_conn, length)
                     req = parse_strict_json(buf)
                     resp_bytes = canonical_bytes(handler(req))
                     tls_conn.sendall(struct.pack("!I", len(resp_bytes)) + resp_bytes)
@@ -305,14 +314,9 @@ def mtls_roundtrip_exchange(certs: Mapping[str, Path], request_obj: Any, handler
             with cli_ctx.wrap_socket(raw_cli, server_hostname="127.0.0.1") as tls_cli:
                 req_b = canonical_bytes(request_obj)
                 tls_cli.sendall(struct.pack("!I", len(req_b)) + req_b)
-                rhdr = tls_cli.recv(4)
+                rhdr = _recv_exact(tls_cli, 4)
                 rlen = struct.unpack("!I", rhdr)[0]
-                rbuf = b""
-                while len(rbuf) < rlen:
-                    ch = tls_cli.recv(rlen - len(rbuf))
-                    if not ch:
-                        break
-                    rbuf += ch
+                rbuf = _recv_exact(tls_cli, rlen)
                 resp = parse_strict_json(rbuf)
     finally:
         t.join(timeout=5.0)

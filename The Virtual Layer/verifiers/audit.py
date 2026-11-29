@@ -438,6 +438,9 @@ def audit_continuity_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     prev_manifest_dg = GENESIS_DIGEST
     expected_stages = bundle.get("expected_stages")
 
+    if expected_stages is not None and len(receipts) != len(expected_stages):
+        raise AuditError(f"Continuity receipt count {len(receipts)} != expected_stages {len(expected_stages)}.")
+
     for idx, rcpt in enumerate(receipts):
         if rcpt.get("pipeline_id") != pipeline_id or int(rcpt.get("stage_index", -1)) != idx:
             raise AuditError(f"Stage {idx} identity/index mismatch.")
@@ -543,11 +546,69 @@ def _replace_at_path(expr: Any, path: Sequence[int], new_sub: Any) -> tuple[Any,
     return old_sub, out
 
 
+def _collect_pat_vars(pat: Any, out: set[str]) -> None:
+    if type(pat) is str and pat.startswith("?"):
+        out.add(pat)
+    elif type(pat) is list:
+        if not pat or type(pat[0]) is not str:
+            raise AuditError("Malformed AST pattern list.")
+        for item in pat[1:]:
+            _collect_pat_vars(item, out)
+
+
+def _eval_word32_rule_pat(expr: Any, env: Mapping[str, int]) -> int:
+    mask = 0xFFFF_FFFF
+    if type(expr) is int:
+        return expr & mask
+    if type(expr) is str:
+        if expr not in env:
+            raise AuditError(f"Unexpected free symbol {expr!r} in rewrite rule.")
+        return env[expr] & mask
+    if type(expr) is list and expr:
+        op = expr[0]
+        if op == "add" and len(expr) == 3:
+            return (_eval_word32_rule_pat(expr[1], env) + _eval_word32_rule_pat(expr[2], env)) & mask
+        if op == "sub" and len(expr) == 3:
+            return (_eval_word32_rule_pat(expr[1], env) - _eval_word32_rule_pat(expr[2], env)) & mask
+        if op == "mul" and len(expr) == 3:
+            return (_eval_word32_rule_pat(expr[1], env) * _eval_word32_rule_pat(expr[2], env)) & mask
+        if op == "xor" and len(expr) == 3:
+            return _eval_word32_rule_pat(expr[1], env) ^ _eval_word32_rule_pat(expr[2], env)
+        if op == "and" and len(expr) == 3:
+            return _eval_word32_rule_pat(expr[1], env) & _eval_word32_rule_pat(expr[2], env)
+        if op == "shl1" and len(expr) == 2:
+            return (_eval_word32_rule_pat(expr[1], env) << 1) & mask
+    raise AuditError(f"Unsupported word32 rule pattern node {expr!r}.")
+
+
+def _audit_rule_soundness(rule: Mapping[str, Any]) -> None:
+    lhs, rhs = rule["lhs"], rule["rhs"]
+    lhs_vars: set[str] = set()
+    rhs_vars: set[str] = set()
+    _collect_pat_vars(lhs, lhs_vars)
+    _collect_pat_vars(rhs, rhs_vars)
+    all_vars = sorted(lhs_vars | rhs_vars)
+    if len(all_vars) > 3:
+        raise AuditError("Admitted rewrite rule exceeds 3-variable audit bound.")
+    sample_vals = (0, 1, 2, 7, 0xFFFF, 0x8000_0000, 0xDEAD_BEEF, 0xFFFF_FFFF)
+    from itertools import product as _prod
+    for tup in _prod(sample_vals, repeat=len(all_vars)):
+        env = dict(zip(all_vars, tup))
+        if _eval_word32_rule_pat(lhs, env) != _eval_word32_rule_pat(rhs, env):
+            raise AuditError(f"Unsound admitted rewrite rule {rule.get('rule_id')!r} falsified at {env}!")
+
+
 def audit_rewrite_proof(bundle: Mapping[str, Any]) -> dict[str, Any]:
-    """Independently verify every AST rewrite step against declared sound algebraic rule schemas."""
+    """Independently verify every AST rewrite step AND semantic soundness of all declared rules."""
     if bundle.get("schema") != "vl.rewrite-proof.v1":
         raise AuditError("Invalid rewrite proof schema.")
-    rules = {str(r["rule_id"]): r for r in bundle["admitted_rules"]}
+    rules: dict[str, Mapping[str, Any]] = {}
+    for r in bundle["admitted_rules"]:
+        rid = str(r["rule_id"])
+        if rid in rules:
+            raise AuditError(f"Duplicate rule_id {rid!r}.")
+        _audit_rule_soundness(r)
+        rules[rid] = r
     cur = bundle["source_expr"]
     steps = list(bundle["steps"])
     for idx, st in enumerate(steps):
@@ -556,6 +617,8 @@ def audit_rewrite_proof(bundle: Mapping[str, Any]) -> dict[str, Any]:
             raise AuditError(f"Step {idx} uses unadmitted rule {rid!r}.")
         rule = rules[rid]
         direction = str(st.get("direction", "ltr"))
+        if direction not in ("ltr", "rtl"):
+            raise AuditError(f"Step {idx} invalid direction {direction!r}.")
         lhs_pat = rule["lhs"] if direction == "ltr" else rule["rhs"]
         rhs_pat = rule["rhs"] if direction == "ltr" else rule["lhs"]
         path = [int(p) for p in st["path"]]
@@ -599,17 +662,50 @@ def _parse_rat(tok: str | int) -> Fraction:
     return f
 
 
+def _is_prime_audit(n: int) -> bool:
+    if n < 2:
+        return False
+    if n in (2, 3):
+        return True
+    if n % 2 == 0:
+        return False
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _mod_p_rat(val: Fraction, p: int) -> int:
+    if val.denominator % p == 0:
+        raise AuditError(f"Denominator {val.denominator} is non-invertible mod {p}.")
+    return (val.numerator * pow(val.denominator, -1, p)) % p
+
+
 def audit_sheaf_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     r"""Verify `vl.sheaf-bundle.v1` in $O(N_1)$ operations:
+    - Verify `bundle_digest` integrity.
     - If `consistent == True`: verify $\delta^0 x^* = c$.
     - If `consistent == False`: verify Fredholm dual 1-cocycle $(\delta^0)^\top y = \mathbf{0} \land \langle y, c \rangle \neq 0$.
     """
     if bundle.get("schema") != "vl.sheaf-bundle.v1":
         raise AuditError("Invalid sheaf bundle schema.")
+    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
+    exp_dg = domain_digest("vl.sheaf-bundle.v1", body)
+    if bundle.get("bundle_digest") != exp_dg:
+        raise AuditError("Sheaf bundle_digest mismatch.")
     n0 = int(bundle["n0_dim"])
     n1 = int(bundle["n1_dim"])
+    if n0 <= 0 or n1 < 0:
+        raise AuditError("Invalid sheaf dimensions.")
     modulus = bundle.get("modulus")
-    delta0_raw = bundle["delta0"]  # list of [row, col, val] sparse entries or dense rows
+    p_mod: int | None = None
+    if modulus is not None:
+        if type(modulus) is not int or not _is_prime_audit(modulus):
+            raise AuditError(f"Sheaf modulus must be a prime integer >= 2, got {modulus!r}.")
+        p_mod = modulus
+    delta0_raw = bundle["delta0"]  # list of [row, col, val] sparse entries
     c_vec = [_parse_rat(v) for v in bundle["cochain_c"]]
     if len(c_vec) != n1:
         raise AuditError("cochain_c length != n1_dim.")
@@ -626,39 +722,49 @@ def audit_sheaf_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         sec = [_parse_rat(v) for v in bundle["global_section"]]
         if len(sec) != n0:
             raise AuditError("global_section length != n0_dim.")
-        lhs = [Fraction(0, 1) for _ in range(n1)]
-        for ri, ci, val in entries:
-            lhs[ri] += val * sec[ci]
-        for ri in range(n1):
-            diff = lhs[ri] - c_vec[ri]
-            if modulus is not None:
-                p = int(modulus)
-                if (diff.numerator % p) != 0:
-                    raise AuditError(f"Sheaf section fails mod {p} at row {ri}.")
-            elif diff != 0:
-                raise AuditError(f"Sheaf section fails over Q at row {ri}: {lhs[ri]} != {c_vec[ri]}.")
+        if p_mod is not None:
+            sec_p = [_mod_p_rat(v, p_mod) for v in sec]
+            c_p = [_mod_p_rat(v, p_mod) for v in c_vec]
+            lhs_p = [0] * n1
+            for ri, ci, val in entries:
+                lhs_p[ri] = (lhs_p[ri] + _mod_p_rat(val, p_mod) * sec_p[ci]) % p_mod
+            for ri in range(n1):
+                if lhs_p[ri] != c_p[ri]:
+                    raise AuditError(f"Sheaf section fails mod {p_mod} at row {ri}.")
+        else:
+            lhs = [Fraction(0, 1) for _ in range(n1)]
+            for ri, ci, val in entries:
+                lhs[ri] += val * sec[ci]
+            for ri in range(n1):
+                if lhs[ri] != c_vec[ri]:
+                    raise AuditError(f"Sheaf section fails over Q at row {ri}: {lhs[ri]} != {c_vec[ri]}.")
         return {"consistent": True, "status": "PASS"}
 
     witness_y = [_parse_rat(v) for v in bundle["obstruction_witness_y"]]
     if len(witness_y) != n1:
         raise AuditError("obstruction_witness_y length != n1_dim.")
-    dt_y = [Fraction(0, 1) for _ in range(n0)]
-    for ri, ci, val in entries:
-        dt_y[ci] += val * witness_y[ri]
-    dot_yc = sum((witness_y[i] * c_vec[i] for i in range(n1)), Fraction(0, 1))
-
-    if modulus is not None:
-        p = int(modulus)
-        if any((v.numerator % p) != 0 for v in dt_y):
+    if p_mod is not None:
+        y_p = [_mod_p_rat(v, p_mod) for v in witness_y]
+        c_p = [_mod_p_rat(v, p_mod) for v in c_vec]
+        dt_y_p = [0] * n0
+        for ri, ci, val in entries:
+            dt_y_p[ci] = (dt_y_p[ci] + _mod_p_rat(val, p_mod) * y_p[ri]) % p_mod
+        dot_yc_p = sum(y_p[i] * c_p[i] for i in range(n1)) % p_mod
+        if any(v != 0 for v in dt_y_p):
             raise AuditError("Fredholm witness fails (delta^0)^T y == 0 mod p.")
-        if (dot_yc.numerator % p) == 0:
+        if dot_yc_p == 0:
             raise AuditError("Fredholm witness fails <y, c> != 0 mod p.")
+        supp = [i for i, v in enumerate(y_p) if v != 0]
     else:
+        dt_y = [Fraction(0, 1) for _ in range(n0)]
+        for ri, ci, val in entries:
+            dt_y[ci] += val * witness_y[ri]
+        dot_yc = sum((witness_y[i] * c_vec[i] for i in range(n1)), Fraction(0, 1))
         if any(v != 0 for v in dt_y):
             raise AuditError("Fredholm witness fails (delta^0)^T y == 0 over Q.")
         if dot_yc == 0:
             raise AuditError("Fredholm witness fails <y, c> != 0 over Q.")
-    supp = [i for i, v in enumerate(witness_y) if (v.numerator % int(modulus) != 0 if modulus else v != 0)]
+        supp = [i for i, v in enumerate(witness_y) if v != 0]
     return {"consistent": False, "support_size": len(supp), "status": "PASS"}
 
 
@@ -769,21 +875,46 @@ def audit_snc_capsule(capsule: Mapping[str, Any]) -> dict[str, Any]:
 # 7. `NCR-007` Non-Linear Boolean ANF Koopman Pullback Verifier
 # ============================================================================
 
-def _anf_mul(left: tuple[int, ...], right: tuple[int, ...]) -> tuple[int, ...]:
+def _parse_canonical_anf(raw_poly: Sequence[Any], width: int) -> tuple[int, ...]:
+    limit = 1 << width
+    out: list[int] = []
+    for m in raw_poly:
+        if type(m) is not int or not (0 <= m < limit):
+            raise AuditError(f"Invalid ANF monomial mask {m!r} for width={width}.")
+        if out and m <= out[-1]:
+            raise AuditError("ANF monomials must be strictly sorted without duplicates.")
+        out.append(m)
+    return tuple(out)
+
+
+def _anf_mul(left: tuple[int, ...], right: tuple[int, ...], *, max_terms: int = 16384) -> tuple[int, ...]:
+    total_pairs = len(left) * len(right)
+    if total_pairs > max(max_terms * 64, 262_144):
+        raise AuditError("ANF product pair budget exceeded during audit.")
     prod: set[int] = set()
+    rem = total_pairs
     for a in left:
         for b in right:
+            rem -= 1
             m = a | b
             if m in prod:
                 prod.remove(m)
             else:
                 prod.add(m)
+                if len(prod) - rem > max_terms:
+                    raise AuditError("ANF product term budget exceeded during audit.")
+    if len(prod) > max_terms:
+        raise AuditError("ANF product term budget exceeded during audit.")
     return tuple(sorted(prod))
 
 
 def _anf_pullback(poly: tuple[int, ...], op_rows: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+    width = len(op_rows)
+    limit = 1 << width
     res: set[int] = set()
     for mask in poly:
+        if not (0 <= mask < limit):
+            raise AuditError("Monomial mask out of bounds in pullback.")
         term: tuple[int, ...] = (0,)
         bits = mask
         while bits:
@@ -794,6 +925,8 @@ def _anf_pullback(poly: tuple[int, ...], op_rows: Sequence[tuple[int, ...]]) -> 
             if not term:
                 break
         res.symmetric_difference_update(term)
+        if len(res) > 16384:
+            raise AuditError("ANF pullback term budget exceeded during audit.")
     return tuple(sorted(res))
 
 
@@ -801,10 +934,16 @@ def audit_koopman_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     r"""Verify exact Boolean ANF Koopman pullback closure $(q_i \circ T_a)(x) = \bigoplus_j M_a[i,j] q_j(x)$."""
     if bundle.get("schema") != "vl.koopman-bundle.v1":
         raise AuditError("Invalid Koopman bundle schema.")
+    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
+    exp_dg = domain_digest("vl.koopman-bundle.v1", body)
+    if bundle.get("bundle_digest") != exp_dg:
+        raise AuditError("Koopman bundle_digest mismatch.")
     width = int(bundle["width"])
-    basis = [tuple(sorted(int(m) for m in poly)) for poly in bundle["basis_anf"]]
+    if not (2 <= width <= 128):
+        raise AuditError("Koopman width must be in 2..128.")
+    basis = [_parse_canonical_anf(poly, width) for poly in bundle["basis_anf"]]
     operators = [
-        [tuple(sorted(int(m) for m in row)) for row in op]
+        [_parse_canonical_anf(row, width) for row in op]
         for op in bundle["operators_anf"]
     ]
     matrices = bundle["koopman_matrices"]
@@ -821,14 +960,12 @@ def audit_koopman_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
             if len(row_bits) != m_dim:
                 raise AuditError("Invalid Koopman matrix row length.")
             for j, bit in enumerate(row_bits):
-                if int(bit) & 1:
+                if int(bit) not in (0, 1):
+                    raise AuditError("Koopman matrix entries must be in {0, 1}.")
+                if int(bit) == 1:
                     comb.symmetric_difference_update(basis[j])
             if tuple(sorted(comb)) != actual_pb:
                 raise AuditError(f"Koopman pullback closure failed on operator {op_idx}, basis {i}.")
-    body = {k: v for k, v in bundle.items() if k != "bundle_digest"}
-    exp_dg = domain_digest("vl.koopman-bundle.v1", body)
-    if bundle.get("bundle_digest") != exp_dg:
-        raise AuditError("Koopman bundle_digest mismatch.")
     return {"basis_dim": m_dim, "operators_verified": len(operators), "status": "PASS"}
 
 
@@ -842,9 +979,11 @@ def audit_pfg001_flow_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         raise AuditError("PFG-001 bundle_digest mismatch.")
 
     width = int(bundle["width"])
-    op_rows = [tuple(sorted(set(int(m) for m in row))) for row in bundle["operator_anf"]]
-    h_poly = tuple(sorted(set(int(m) for m in bundle["observer_anf"])))
-    basis = [tuple(sorted(set(int(m) for m in p))) for p in bundle["krylov_basis_anf"]]
+    if not (2 <= width <= 64):
+        raise AuditError("PFG-001 width must be in 2..64.")
+    op_rows = [_parse_canonical_anf(row, width) for row in bundle["operator_anf"]]
+    h_poly = _parse_canonical_anf(bundle["observer_anf"], width)
+    basis = [_parse_canonical_anf(p, width) for p in bundle["krylov_basis_anf"]]
     coeffs = [int(c) for c in bundle["minimal_poly_coeffs"]]
     r = len(basis)
     if len(op_rows) != width or r < 1 or len(coeffs) != r or any(c not in (0, 1) for c in coeffs):

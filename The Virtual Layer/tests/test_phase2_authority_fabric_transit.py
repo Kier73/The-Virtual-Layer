@@ -172,6 +172,20 @@ runner.run_stages(stages, crash_after_stage=1, participating_voters=("node-1", "
         )
         assert json.loads(r_node.stdout)["stages_verified"] == 4
 
+    # Truncated continuity prefix (`receipts[:2]` vs 4 `expected_stages`) MUST be rejected by BOTH auditors!
+    trunc_bundle = dict(bundle)
+    trunc_bundle["receipts"] = bundle["receipts"][:2]
+    trunc_path = tmp_path / "trunc_continuity.json"
+    trunc_path.write_text(json.dumps(trunc_bundle), encoding="utf-8")
+    assert subprocess.run(
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(trunc_path)],
+        capture_output=True,
+    ).returncode != 0
+    assert subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(trunc_path)],
+        capture_output=True,
+    ).returncode != 0
+
 
 def test_m1_pages_m4_cas_and_quorum_equivocation_refusal() -> None:
     ps = PageSpace()
@@ -229,6 +243,18 @@ def test_in_transit_pullback_1m_elements_and_flash_stream_monoid() -> None:
     s4 = OnlineFlashStreamState.from_scores_and_values(scores[:, 47:], values[47:])
     streamed = OnlineFlashStreamState.identity(8, 16).merge(s1).merge(s2).merge(s3).merge(s4).normalize()
     assert float(np.max(np.abs(streamed - full_ref))) <= 1e-12
+
+    # Causal-masked block streaming where Block 1 is completely -inf for early queries (regression for -inf - (-inf) NaN!)
+    causal_sc0 = np.array([[1.2, -0.3], [0.4, 0.9], [-np.inf, -np.inf]], dtype=np.float64)
+    causal_sc1 = np.array([[-np.inf, -np.inf], [0.1, -0.5], [-np.inf, -np.inf]], dtype=np.float64)
+    v_b0 = rng.standard_normal((2, 8))
+    v_b1 = rng.standard_normal((2, 8))
+    cs0 = OnlineFlashStreamState.from_scores_and_values(causal_sc0, v_b0)
+    cs1 = OnlineFlashStreamState.from_scores_and_values(causal_sc1, v_b1)
+    cs_merged = cs0.merge(cs1).normalize()
+    assert np.isfinite(cs_merged).all()
+    assert np.allclose(cs_merged[0], cs0.normalize()[0])
+    assert np.allclose(cs_merged[2], np.zeros(8))
 
 
 def test_queue_backend_rrns_delay_loop_and_fabric_negative_controls(tmp_path: Path) -> None:

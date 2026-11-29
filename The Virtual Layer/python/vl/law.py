@@ -86,9 +86,14 @@ class CertifiedLaw:
             return _eval_2regular(int(p["x0"]), int(p["a0"]), int(p["b0"]), int(p["a1"]), int(p["b1"]), step)
         if fam == "lens64":
             mask = (1 << 64) - 1
-            x0, mul, xor_c = int(p["x0"]), int(p["mul"]), int(p["xor_const"])
-            # Piecewise bijective odd multiplier + XOR involutive lens step if step==1 or closed orbit
-            cur = x0 & mask
+            x0, mul, xor_c = int(p["x0"]) & mask, int(p["mul"]) & mask, int(p["xor_const"]) & mask
+            if xor_c == 0:
+                return (x0 * pow(mul, step, 1 << 64)) & mask
+            if mul == 1:
+                return (x0 ^ xor_c) if (step & 1) else x0
+            if step > 100_000:
+                raise LawCertificationError("Non-linear mixed lens64 step > 100,000 requires bounded orbit table.")
+            cur = x0
             for _ in range(step):
                 cur = (((cur * mul) & mask) ^ xor_c) & mask
             return cur
@@ -316,6 +321,31 @@ def gf2_lfsr_jump(taps: Sequence[int], init_bits: Sequence[int], step: int) -> i
     return (acc[0] & init_mask).bit_count() & 1
 
 
+def find_coordinate_gf2(
+    taps: Sequence[int],
+    init_bits: Sequence[int],
+    target_window: Sequence[int],
+    *,
+    max_steps: int = 65_536,
+) -> int | None:
+    """Locate minimal coordinate `t >= 0` (`t <= max_steps`) where `L`-bit LFSR window equals `target_window`."""
+    l_deg = len(taps)
+    if l_deg == 0 or len(init_bits) < l_deg or len(target_window) != l_deg or max_steps < 0:
+        raise LawCertificationError("Invalid LFSR degree, init_bits, or target_window length.")
+    target_mask = sum((int(b) & 1) << i for i, b in enumerate(target_window))
+    state = sum((int(init_bits[i]) & 1) << i for i in range(l_deg))
+    fb_mask = 0
+    for j in range(l_deg):
+        if taps[j] & 1:
+            fb_mask |= 1 << (l_deg - 1 - j)
+    for t in range(max_steps + 1):
+        if state == target_mask:
+            return t
+        next_bit = (state & fb_mask).bit_count() & 1
+        state = (state >> 1) | (next_bit << (l_deg - 1))
+    return None
+
+
 # ============================================================================
 # Six-Rung Law Certifier (Enforcing Wrap Witness & `FITTED != CERTIFIED`)
 # ============================================================================
@@ -446,6 +476,41 @@ def certify_sequence_law(
             break
         seen_pos[v] = idx
 
+    # 5. Rung 5 (`kreg`): Exact 2-regular binary-digit recurrence
+    #    x_{2m} = a0 * x_m + b0,  x_{2m+1} = a1 * x_m + b1  (requiring >= 12 samples -> >= 6 even + >= 5 odd eqs)
+    if n >= 12:
+        even_limit = (n - 1) // 2
+        odd_limit = (n - 2) // 2
+        distinct_pair: tuple[int, int] | None = None
+        for m1 in range(odd_limit + 1):
+            for m2 in range(m1 + 1, odd_limit + 1):
+                if vals[m1] != vals[m2]:
+                    distinct_pair = (m1, m2)
+                    break
+            if distinct_pair is not None:
+                break
+        if distinct_pair is not None:
+            m1, m2 = distinct_pair
+            dx = vals[m2] - vals[m1]
+            dy_even = vals[2 * m2] - vals[2 * m1]
+            dy_odd = vals[2 * m2 + 1] - vals[2 * m1 + 1]
+            if dy_even % dx == 0 and dy_odd % dx == 0:
+                a0 = dy_even // dx
+                b0 = vals[2 * m1] - a0 * vals[m1]
+                a1 = dy_odd // dx
+                b1 = vals[2 * m1 + 1] - a1 * vals[m1]
+                if (a0 * vals[0] + b0) == vals[0] and all(
+                    _eval_2regular(vals[0], a0, b0, a1, b1, t) == vals[t] for t in range(n)
+                ) and any((a0 * vals[m] + b0) == vals[2 * m] for m in range(even_limit + 1)):
+                    st = EpistemicStatus.HYPOTHESIS if first_bad is not None else EpistemicStatus.CERTIFIED_GROUND
+                    return CertifiedLaw(
+                        5,
+                        "kreg",
+                        st,
+                        {"a0": a0, "a1": a1, "b0": b0, "b1": b1, "k": 2, "x0": vals[0]},
+                        first_bad=first_bad,
+                    )
+
     # 6. Fallback Rung 6 (`tape`): Strictly OBSERVED/FITTED, never CERTIFIED_GROUND
     return CertifiedLaw(6, "tape", EpistemicStatus.FITTED, {"values": vals}, first_bad=first_bad)
 
@@ -502,7 +567,7 @@ class RealizedOrbitNavigator:
 
 
 def exhaustive_channel_capacity_certify(
-    transmit_fn: Callable[[int], int], modulus: int
+    transmit_fn: Callable[[int], int], modulus: int, *, x0: int = 0
 ) -> CertifiedLaw:
     r"""`CAPACITY-001`: Exhaustively probe opaque `transmit(x)` over $\mathbb{Z}/m\mathbb{Z}$ ($m \le 257$)
     and certify exact affine law $T(x) \equiv a x + b \pmod m$ for 0-packet orbit jumps."""
@@ -516,6 +581,6 @@ def exhaustive_channel_capacity_certify(
             2,
             "lcg",
             EpistemicStatus.CERTIFIED_GROUND,
-            {"a": a, "c": b, "modulus": modulus, "x0": 0},
+            {"a": a, "c": b, "modulus": modulus, "x0": x0 % modulus},
         )
     return CertifiedLaw(6, "tape", EpistemicStatus.FITTED, {"values": outputs})

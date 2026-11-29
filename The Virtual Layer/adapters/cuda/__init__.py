@@ -134,6 +134,9 @@ class CudaKernelBridge:
         ]
         lib.vl_cuda_online_flash_reduce_f32.restype = ctypes.c_int32
 
+        lib.vl_cuda_release_arena.argtypes = []
+        lib.vl_cuda_release_arena.restype = ctypes.c_int32
+
     def _query_device(self) -> dict[str, Any]:
         assert self._lib is not None
         name_buf = ctypes.create_string_buffer(128)
@@ -170,6 +173,8 @@ class CudaKernelBridge:
             raise ValueError("Invalid matrix shapes for tiled_matmul_f32.")
         m, k = int(a_arr.shape[0]), int(a_arr.shape[1])
         n = int(b_arr.shape[1])
+        if m == 0 or k == 0 or n == 0:
+            raise ValueError("Zero-sized matrix dimension rejected in tiled_matmul_f32.")
         out = np.empty((m, n), dtype=np.float32)
         rc = self._lib.vl_cuda_tiled_matmul_f32(m, k, n, a_arr.ctypes.data, b_arr.ctypes.data, out.ctypes.data)
         if rc != 0:
@@ -181,8 +186,10 @@ class CudaKernelBridge:
             raise RuntimeError("CUDA GPU substrate unavailable.")
         x_arr = np.ascontiguousarray(x, dtype=np.float32)
         w_arr = np.ascontiguousarray(weight, dtype=np.float32)
-        rows = 1 if x_arr.ndim == 1 else int(x_arr.shape[0])
+        if x_arr.ndim < 1 or x_arr.size == 0 or int(x_arr.shape[-1]) == 0:
+            raise ValueError("x must be >=1D non-empty float32 array in cuda rms_norm_f32.")
         cols = int(x_arr.shape[-1])
+        rows = int(x_arr.size // cols)
         if w_arr.ndim != 1 or int(w_arr.shape[0]) != cols:
             raise ValueError("Weight length mismatch in cuda rms_norm_f32.")
         out = np.empty_like(x_arr)
@@ -200,6 +207,8 @@ class CudaKernelBridge:
             raise ValueError("Invalid shapes for online_flash_reduce_f32.")
         q, k_len = int(sc_arr.shape[0]), int(sc_arr.shape[1])
         d_dim = int(v_arr.shape[1])
+        if q == 0 or k_len == 0 or d_dim == 0:
+            raise ValueError("Zero-sized dimension rejected in online_flash_reduce_f32.")
         out = np.empty((q, d_dim), dtype=np.float32)
         rc = self._lib.vl_cuda_online_flash_reduce_f32(
             q, k_len, d_dim, sc_arr.ctypes.data, v_arr.ctypes.data, out.ctypes.data

@@ -273,6 +273,14 @@ def test_sparse_vs_full_crossover_and_shape009_offplane_refusal() -> None:
     )
     assert float(np.max(np.abs(sparse_vals - full_vals[list(sparse_coords)]))) <= 1e-6
 
+    # Regression for 17..64 sparse coordinates (previously hit `float.item()` AttributeError!)
+    coords_24 = tuple(range(0, 2400, 100))
+    assert len(coords_24) == 24
+    sparse_24 = hybrid_centered_rms_query(
+        n_dim=n_dim, alpha=alpha, omega=omega, phi=phi, weight=weight, requested_coords=coords_24
+    )
+    assert float(np.max(np.abs(sparse_24 - full_vals[list(coords_24)]))) <= 1e-6
+
     # Benchmark sparse (6 coords) vs full (5120 coords)
     for _ in range(20):
         hybrid_centered_rms_query(n_dim=n_dim, alpha=alpha, omega=omega, phi=phi, weight=weight, requested_coords=sparse_coords)
@@ -405,21 +413,35 @@ def test_cuda_rtx_tiled_matmul_rmsnorm_and_flash_stream() -> None:
     c_ref = (a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32)
     assert float(np.max(np.abs(c_gpu - c_ref))) <= 1e-5
 
-    # 2. GPU Row-Wise RMSNorm parity against `vl-core`
+    # 2. GPU Row-Wise RMSNorm parity against `vl-core` (2D + 3D transformer batch tensors!)
     x = rng.standard_normal((32, 1024)).astype(np.float32)
     w = rng.uniform(0.7, 1.3, size=(1024,)).astype(np.float32)
     r_gpu = CUDA_BRIDGE.rms_norm_f32(x, w, 1e-6)
     r_cpu = BRIDGE.rms_norm_f32(x, w, 1e-6)
     assert float(np.max(np.abs(r_gpu - r_cpu))) <= 1e-5
 
-    # 3. GPU Tile-Streamed Associative Online Flash-Stream Monoid parity
+    x3d = rng.standard_normal((3, 5, 128)).astype(np.float32)
+    w3d = rng.uniform(0.7, 1.3, size=(128,)).astype(np.float32)
+    r3_gpu = CUDA_BRIDGE.rms_norm_f32(x3d, w3d, 1e-6)
+    r3_cpu = BRIDGE.rms_norm_f32(x3d, w3d, 1e-6)
+    assert r3_gpu.shape == (3, 5, 128)
+    assert float(np.max(np.abs(r3_gpu - r3_cpu))) <= 1e-5
+
+    # 3. GPU Tile-Streamed Associative Online Flash-Stream Monoid parity (including D = 320 > 256 & causal -inf masks!)
     scores = (rng.standard_normal((19, 103)) * 0.8).astype(np.float32)
-    vals = (rng.standard_normal((103, 48)) * 0.8).astype(np.float32)
+    vals = (rng.standard_normal((103, 320)) * 0.8).astype(np.float32)
     fl_gpu = CUDA_BRIDGE.online_flash_reduce_f32(scores, vals)
     sc64 = scores.astype(np.float64)
     ex64 = np.exp(sc64 - np.max(sc64, axis=-1, keepdims=True))
     fl_ref = ((ex64 / np.sum(ex64, axis=-1, keepdims=True)) @ vals.astype(np.float64)).astype(np.float32)
     assert float(np.max(np.abs(fl_gpu - fl_ref))) <= 1e-5
+
+    causal_scores = scores.copy()
+    causal_scores[0, 10:] = -np.inf
+    causal_scores[1, :] = -np.inf  # Entire row masked -> exact 0.0f output, zero NaNs!
+    fl_causal = CUDA_BRIDGE.online_flash_reduce_f32(causal_scores, vals)
+    assert np.isfinite(fl_causal).all()
+    assert np.all(fl_causal[1] == 0.0)
 
     # 4. Negative control: NaN matrix rejected deterministically
     a_nan = a.copy()

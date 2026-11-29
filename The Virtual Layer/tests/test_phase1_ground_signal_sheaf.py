@@ -213,6 +213,20 @@ def test_six_rung_law_certifier_inverse_and_negative_controls() -> None:
     assert cap_law.status is EpistemicStatus.CERTIFIED_GROUND
     assert cap_law.evaluate_step(10**30 + 11) == lcg_navigate_dual(19, 41, 97, 0, 10**30 + 11)
 
+    # Rung 5 (`kreg`) 2-regular sequence certification + O(log t) jump at t = 10^30 + 7!
+    # x_0 = 1, x_{2n} = x_n, x_{2n+1} = x_n + 1 => x_n == popcount(n) + 1!
+    pop_plus_1 = [n.bit_count() + 1 for n in range(24)]
+    law_kreg = certify_sequence_law(pop_plus_1)
+    assert law_kreg.rung == 5 and law_kreg.family == "kreg"
+    assert law_kreg.status is EpistemicStatus.CERTIFIED_GROUND
+    big_t = 10**30 + 7
+    assert law_kreg.evaluate_step(big_t) == big_t.bit_count() + 1
+
+    # GF(2) LFSR inverse coordinate search (`find_coordinate_gf2`)
+    from vl.law import find_coordinate_gf2
+    coord_gf2 = find_coordinate_gf2(law_gf2.params["taps"], law_gf2.params["init_bits"], bits[9:13])
+    assert coord_gf2 == 9
+
 
 def test_sheaf_fredholm_cocycle_and_zero_import_audit(tmp_path: Path) -> None:
     """Sheaf Audit Gate: cyclic inconsistent 1-cocycle produces Fredholm witness verified by `verifiers/audit.py`
@@ -256,7 +270,18 @@ def test_sheaf_fredholm_cocycle_and_zero_import_audit(tmp_path: Path) -> None:
     assert audit_out["consistent"] is False
     assert audit_out["support_size"] == 3
 
-    # 3. Tampered witness MUST be rejected by `verifiers/audit.py`!
+    # 3. Tampered witness MUST be rejected by BOTH `verifiers/audit.py` and `verifiers/audit.mjs`!
+    r_node_ok = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(ok_path)],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(r_node_ok.stdout)["status"] == "PASS"
+    r_node_bad = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(bad_path)],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(r_node_bad.stdout)["consistent"] is False
+
     tampered = dict(bad_res.bundle)
     tampered["obstruction_witness_y"] = ["1", "0", "1"]  # breaks (delta^0)^T y == 0!
     tamp_path = tmp_path / "sheaf_tampered.json"
@@ -268,6 +293,23 @@ def test_sheaf_fredholm_cocycle_and_zero_import_audit(tmp_path: Path) -> None:
         text=True,
     )
     assert proc_tamp.returncode != 0
+
+    # 4. Forged modulus=1 or tampered bundle_digest MUST be rejected!
+    forged_mod1 = dict(ok_res.bundle)
+    forged_mod1["modulus"] = 1
+    fmod_path = tmp_path / "sheaf_mod1.json"
+    fmod_path.write_text(json.dumps(forged_mod1), encoding="utf-8")
+    assert subprocess.run(
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(fmod_path)],
+        capture_output=True,
+    ).returncode != 0
+    assert subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(fmod_path)],
+        capture_output=True,
+    ).returncode != 0
+
+    with pytest.raises(ValueError):
+        CellularSheaf.scalar_graph(("A", "B"), (("e", "A", "B", 1, 1),), modulus=4)
 
 
 def test_pareto_cost_vector_frontier() -> None:

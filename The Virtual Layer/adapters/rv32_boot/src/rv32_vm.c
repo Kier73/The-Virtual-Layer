@@ -101,26 +101,105 @@ static void mat5_mul_mod32(uint32_t out[5][5], const uint32_t a[5][5], const uin
         for (int j = 0; j < 5; j++) out[i][j] = tmp[i][j];
 }
 
-/* 32x32 GF(2) affine composition: y = A * x ^ b where cols[j] is 32-bit output column for input bit j */
-static uint32_t gf2_32_apply(const uint32_t cols[32], uint32_t b, uint32_t x) {
-    uint32_t res = b;
-    for (unsigned j = 0; j < 32; j++) {
-        if ((x >> j) & 1u) res ^= cols[j];
+/* 128x128 GF(2) affine composition: y = A * x ^ b where (col_lo[j], col_hi[j]) is 128-bit output column for bit j */
+static void gf2_128_apply(
+    uint64_t *out_lo, uint64_t *out_hi,
+    const uint64_t col_lo[128], const uint64_t col_hi[128],
+    uint64_t b_lo, uint64_t b_hi,
+    uint64_t x_lo, uint64_t x_hi,
+    unsigned total_bits
+) {
+    uint64_t r_lo = b_lo;
+    uint64_t r_hi = b_hi;
+    for (unsigned j = 0; j < total_bits; j++) {
+        uint64_t bit = (j < 64u) ? ((x_lo >> j) & 1ull) : ((x_hi >> (j - 64u)) & 1ull);
+        if (bit) {
+            r_lo ^= col_lo[j];
+            r_hi ^= col_hi[j];
+        }
     }
-    return res;
+    *out_lo = r_lo;
+    *out_hi = r_hi;
 }
 
-static void gf2_32_compose(
-    uint32_t out_cols[32], uint32_t *out_b,
-    const uint32_t a2[32], uint32_t b2,
-    const uint32_t a1[32], uint32_t b1
+static void gf2_128_compose(
+    uint64_t out_lo[128], uint64_t out_hi[128], uint64_t *out_b_lo, uint64_t *out_b_hi,
+    const uint64_t a2_lo[128], const uint64_t a2_hi[128], uint64_t b2_lo, uint64_t b2_hi,
+    const uint64_t a1_lo[128], const uint64_t a1_hi[128], uint64_t b1_lo, uint64_t b1_hi,
+    unsigned total_bits
 ) {
-    uint32_t next_cols[32];
-    for (unsigned k = 0; k < 32; k++) {
-        next_cols[k] = gf2_32_apply(a2, 0u, a1[k]);
+    uint64_t next_lo[128];
+    uint64_t next_hi[128];
+    for (unsigned k = 0; k < total_bits; k++) {
+        gf2_128_apply(&next_lo[k], &next_hi[k], a2_lo, a2_hi, 0ull, 0ull, a1_lo[k], a1_hi[k], total_bits);
     }
-    *out_b = gf2_32_apply(a2, b2, b1);
-    for (unsigned k = 0; k < 32; k++) out_cols[k] = next_cols[k];
+    uint64_t nb_lo = 0ull, nb_hi = 0ull;
+    gf2_128_apply(&nb_lo, &nb_hi, a2_lo, a2_hi, b2_lo, b2_hi, b1_lo, b1_hi, total_bits);
+    for (unsigned k = 0; k < total_bits; k++) {
+        out_lo[k] = next_lo[k];
+        out_hi[k] = next_hi[k];
+    }
+    *out_b_lo = nb_lo;
+    *out_b_hi = nb_hi;
+}
+
+static void eval_f2_body_regs(
+    const VlRv32Vm *vm,
+    uint32_t loop_pc,
+    uint32_t branch_pc,
+    const int slots[MAX_TRACKED],
+    int n_slots,
+    uint32_t rv[MAX_TRACKED]
+) {
+    for (uint32_t p = loop_pc; p < branch_pc - 4u; p += 4u) {
+        uint32_t ins = rd_u32(vm->mem + p);
+        uint32_t op = ins & 0x7fu;
+        int rd = (int)((ins >> 7) & 31u);
+        if (rd == 0) continue;
+        int d_idx = -1;
+        for (int i = 0; i < n_slots; i++) if (slots[i] == rd) { d_idx = i; break; }
+        if (d_idx < 0) continue;
+        uint32_t f3 = (ins >> 12) & 7u;
+        int rs1 = (int)((ins >> 15) & 31u);
+        uint32_t v1 = 0u;
+        if (rs1 != 0) {
+            for (int i = 0; i < n_slots; i++) if (slots[i] == rs1) { v1 = rv[i]; break; }
+        }
+        if (op == 0x37u) {
+            rv[d_idx] = ins & 0xfffff000u;
+        } else if (op == 0x13u) {
+            uint32_t imm = sign_ext(ins >> 20, 12);
+            unsigned sh = imm & 31u;
+            if (f3 == 4u) rv[d_idx] = v1 ^ imm;
+            else if (f3 == 6u) rv[d_idx] = v1 | imm;
+            else if (f3 == 7u) rv[d_idx] = v1 & imm;
+            else if (f3 == 1u) rv[d_idx] = v1 << sh;
+            else if (f3 == 5u) {
+                if ((ins >> 30) & 1u) {
+                    rv[d_idx] = sh ? ((v1 >> sh) | ((v1 & 0x80000000u) ? (~0u << (32u - sh)) : 0u)) : v1;
+                } else {
+                    rv[d_idx] = v1 >> sh;
+                }
+            }
+        } else if (op == 0x33u && f3 == 4u) {
+            int rs2 = (int)((ins >> 20) & 31u);
+            uint32_t v2 = 0u;
+            if (rs2 != 0) {
+                for (int i = 0; i < n_slots; i++) if (slots[i] == rs2) { v2 = rv[i]; break; }
+            }
+            rv[d_idx] = v1 ^ v2;
+        }
+    }
+}
+
+static void pack_slots_128(const uint32_t rv[MAX_TRACKED], int n_slots, uint64_t *lo, uint64_t *hi) {
+    uint64_t l = 0ull, h = 0ull;
+    if (n_slots > 0) l |= (uint64_t)rv[0];
+    if (n_slots > 1) l |= ((uint64_t)rv[1]) << 32;
+    if (n_slots > 2) h |= (uint64_t)rv[2];
+    if (n_slots > 3) h |= ((uint64_t)rv[3]) << 32;
+    *lo = l;
+    *hi = h;
 }
 
 static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
@@ -293,69 +372,86 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
         return 1;
     }
 
-    /* Pure F_2^32 Single-Register Linear Lift (e.g., Xorshift32 / LFSR / Bit-Mixer) */
-    if (n_slots == 1) {
-        int target_reg = slots[0];
-        uint32_t cols[32];
-        for (unsigned j = 0; j < 32; j++) cols[j] = 1u << j;
-        uint32_t b_off = 0u;
+    /* Pure F_2^{32 * n_slots} Linear/Affine Lift (0..4 registers, up to 128 bits!) */
+    if (n_slots == 0) {
+        vm->r[cnt_reg] = 0u;
+        vm->pc = branch_pc + 4u;
+        vm->insn_retired += (uint64_t)trips * (body_len + 2u);
+        vm->work_units += body_len;
+        vm->lifts_applied++;
+        vm->last_lift_kind = VL_LIFT_F2_LINEAR;
+        return 1;
+    }
 
-        /* Evaluate symbolic columns by running body on 0 (for b_off) and (1u << j) */
-        for (int probe = -1; probe < 32; probe++) {
-            uint32_t val = (probe < 0) ? 0u : (1u << (unsigned)probe);
-            for (uint32_t p = loop_pc; p < branch_pc - 4u; p += 4u) {
-                uint32_t ins = rd_u32(vm->mem + p);
-                uint32_t op = ins & 0x7fu;
-                int rd = (int)((ins >> 7) & 31u);
-                if (rd != target_reg) continue;
-                uint32_t f3 = (ins >> 12) & 7u;
-                int rs1 = (int)((ins >> 15) & 31u);
-                uint32_t v1 = (rs1 == target_reg) ? val : 0u;
+    {
+        unsigned total_bits = (unsigned)(32 * n_slots);
+        uint64_t col_lo[128];
+        uint64_t col_hi[128];
+        uint32_t rv_zero[MAX_TRACKED];
+        for (int i = 0; i < MAX_TRACKED; i++) rv_zero[i] = 0u;
+        eval_f2_body_regs(vm, loop_pc, branch_pc, slots, n_slots, rv_zero);
+        uint64_t b_lo = 0ull, b_hi = 0ull;
+        pack_slots_128(rv_zero, n_slots, &b_lo, &b_hi);
 
-                if (op == 0x37u) {
-                    val = (probe < 0) ? (ins & 0xfffff000u) : 0u;
-                } else if (op == 0x13u) {
-                    uint32_t imm = sign_ext(ins >> 20, 12);
-                    unsigned sh = imm & 31u;
-                    if (f3 == 4u) val = v1 ^ ((probe < 0) ? imm : 0u);
-                    else if (f3 == 6u) val = (probe < 0) ? (v1 | imm) : (v1 & ~imm);
-                    else if (f3 == 7u) val = v1 & imm;
-                    else if (f3 == 1u) val = v1 << sh;
-                    else if (f3 == 5u) {
-                        if ((ins >> 30) & 1u) {
-                            val = sh ? ((v1 >> sh) | ((v1 & 0x80000000u) ? (~0u << (32u - sh)) : 0u)) : v1;
-                        } else {
-                            val = v1 >> sh;
-                        }
-                    }
-                } else if (op == 0x33u && f3 == 4u) {
-                    int rs2 = (int)((ins >> 20) & 31u);
-                    uint32_t v2 = (rs2 == target_reg) ? val : 0u;
-                    val = v1 ^ v2;
-                }
-            }
-            if (probe < 0) b_off = val;
-            else cols[probe] = val ^ b_off;
+        /* Exact symbolic differentiation over F_2: A e_j = f(e_j) ^ f(0) */
+        for (unsigned j = 0; j < total_bits; j++) {
+            uint32_t rv_ej[MAX_TRACKED];
+            for (int i = 0; i < MAX_TRACKED; i++) rv_ej[i] = 0u;
+            rv_ej[j >> 5] = 1u << (j & 31u);
+            eval_f2_body_regs(vm, loop_pc, branch_pc, slots, n_slots, rv_ej);
+            uint64_t ej_lo = 0ull, ej_hi = 0ull;
+            pack_slots_128(rv_ej, n_slots, &ej_lo, &ej_hi);
+            col_lo[j] = ej_lo ^ b_lo;
+            col_hi[j] = ej_hi ^ b_hi;
         }
 
-        uint32_t acc_cols[32];
-        for (unsigned j = 0; j < 32; j++) acc_cols[j] = 1u << j;
-        uint32_t acc_b = 0u;
+        uint64_t acc_lo[128];
+        uint64_t acc_hi[128];
+        for (unsigned j = 0; j < total_bits; j++) {
+            if (j < 64u) {
+                acc_lo[j] = 1ull << j;
+                acc_hi[j] = 0ull;
+            } else {
+                acc_lo[j] = 0ull;
+                acc_hi[j] = 1ull << (j - 64u);
+            }
+        }
+        uint64_t acc_b_lo = 0ull, acc_b_hi = 0ull;
 
         uint32_t n = trips;
-        uint64_t work = 33ull * body_len;
+        uint64_t work = (uint64_t)(total_bits + 1u) * body_len;
         while (n > 0) {
             if (n & 1u) {
-                gf2_32_compose(acc_cols, &acc_b, cols, b_off, acc_cols, acc_b);
-                work += 32ull;
+                gf2_128_compose(
+                    acc_lo, acc_hi, &acc_b_lo, &acc_b_hi,
+                    col_lo, col_hi, b_lo, b_hi,
+                    acc_lo, acc_hi, acc_b_lo, acc_b_hi,
+                    total_bits
+                );
+                work += total_bits;
             }
             n >>= 1;
             if (n > 0) {
-                gf2_32_compose(cols, &b_off, cols, b_off, cols, b_off);
-                work += 32ull;
+                gf2_128_compose(
+                    col_lo, col_hi, &b_lo, &b_hi,
+                    col_lo, col_hi, b_lo, b_hi,
+                    col_lo, col_hi, b_lo, b_hi,
+                    total_bits
+                );
+                work += total_bits;
             }
         }
-        vm->r[target_reg] = gf2_32_apply(acc_cols, acc_b, vm->r[target_reg]);
+
+        uint32_t rv_in[MAX_TRACKED] = {0, 0, 0, 0};
+        for (int i = 0; i < n_slots; i++) rv_in[i] = vm->r[slots[i]];
+        uint64_t x0_lo = 0ull, x0_hi = 0ull, xt_lo = 0ull, xt_hi = 0ull;
+        pack_slots_128(rv_in, n_slots, &x0_lo, &x0_hi);
+        gf2_128_apply(&xt_lo, &xt_hi, acc_lo, acc_hi, acc_b_lo, acc_b_hi, x0_lo, x0_hi, total_bits);
+
+        if (n_slots > 0) vm->r[slots[0]] = (uint32_t)xt_lo;
+        if (n_slots > 1) vm->r[slots[1]] = (uint32_t)(xt_lo >> 32);
+        if (n_slots > 2) vm->r[slots[2]] = (uint32_t)xt_hi;
+        if (n_slots > 3) vm->r[slots[3]] = (uint32_t)(xt_hi >> 32);
         vm->r[cnt_reg] = 0u;
         vm->pc = branch_pc + 4u;
         vm->insn_retired += (uint64_t)trips * (body_len + 2u);
@@ -364,10 +460,6 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
         vm->last_lift_kind = VL_LIFT_F2_LINEAR;
         return 1;
     }
-
-    vm->lifts_refused++;
-    vm->last_lift_kind = VL_LIFT_REFUSED_NONAFFINE;
-    return 0;
 }
 
 int vl_rv32_run(VlRv32Vm *vm, uint64_t max_steps, int enable_lifting) {
@@ -448,6 +540,12 @@ int vl_rv32_run(VlRv32Vm *vm, uint64_t max_steps, int enable_lifting) {
                 if (f3 == 2u) {
                     if (addr + 4u > VL_RV_MEM_SIZE) return -5;
                     wb = rd_u32(vm->mem + addr);
+                } else if (f3 == 1u) {
+                    if (addr + 2u > VL_RV_MEM_SIZE) return -5;
+                    wb = sign_ext(rd_u16(vm->mem + addr), 16);
+                } else if (f3 == 5u) {
+                    if (addr + 2u > VL_RV_MEM_SIZE) return -5;
+                    wb = rd_u16(vm->mem + addr);
                 } else if (f3 == 4u) {
                     if (addr + 1u > VL_RV_MEM_SIZE) return -5;
                     wb = vm->mem[addr];
@@ -464,6 +562,10 @@ int vl_rv32_run(VlRv32Vm *vm, uint64_t max_steps, int enable_lifting) {
                 if (f3 == 2u) {
                     if (addr + 4u > VL_RV_MEM_SIZE) return -5;
                     wr_u32(vm->mem + addr, v2);
+                } else if (f3 == 1u) {
+                    if (addr + 2u > VL_RV_MEM_SIZE) return -5;
+                    vm->mem[addr] = (uint8_t)v2;
+                    vm->mem[addr + 1u] = (uint8_t)(v2 >> 8);
                 } else if (f3 == 0u) {
                     if (addr + 1u > VL_RV_MEM_SIZE) return -5;
                     vm->mem[addr] = (uint8_t)v2;
@@ -490,6 +592,9 @@ int vl_rv32_run(VlRv32Vm *vm, uint64_t max_steps, int enable_lifting) {
             case 0x33u: { /* OP / RV32M */
                 if (f7 == 0x01u) {
                     if (f3 == 0u) wb = v1 * v2;
+                    else if (f3 == 1u) wb = (uint32_t)(((int64_t)(int32_t)v1 * (int64_t)(int32_t)v2) >> 32);
+                    else if (f3 == 2u) wb = (uint32_t)(((int64_t)(int32_t)v1 * (int64_t)(uint64_t)v2) >> 32);
+                    else if (f3 == 3u) wb = (uint32_t)(((uint64_t)v1 * (uint64_t)v2) >> 32);
                     else if (f3 == 4u) wb = (v2 == 0u) ? ~0u : ((v1 == 0x80000000u && v2 == ~0u) ? v1 : (uint32_t)((int32_t)v1 / (int32_t)v2));
                     else if (f3 == 5u) wb = (v2 == 0u) ? ~0u : (v1 / v2);
                     else if (f3 == 6u) wb = (v2 == 0u) ? v1 : ((v1 == 0x80000000u && v2 == ~0u) ? 0u : (uint32_t)((int32_t)v1 % (int32_t)v2));

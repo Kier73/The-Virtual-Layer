@@ -297,12 +297,23 @@ class OnlineFlashStreamState:
 
     @classmethod
     def from_scores_and_values(cls, scores_qk: Any, values_kv: Any) -> "OnlineFlashStreamState":
-        """Lift one `(Q @ K^T / sqrt(d))` score block `[T_q, T_k]` and `V` `[T_k, d_v]` into monoid state."""
+        """Lift one `(Q @ K^T / sqrt(d))` score block `[T_q, T_k]` and `V` `[T_k, d_v]` into monoid state.
+
+        Safely maps causal-masked all-`-inf` query rows to the exact monoid identity `(-inf, 0.0, 0.0)`
+        without `-inf - (-inf) = NaN` subtraction poisoning, while rejecting `NaN` and `+inf`.
+        """
         import numpy as np
         s = np.asarray(scores_qk, dtype=np.float64)
         v = np.asarray(values_kv, dtype=np.float64)
+        if s.ndim != 2 or v.ndim != 2 or s.shape[1] != v.shape[0]:
+            raise TransitSubstrateError("Invalid shapes for OnlineFlashStreamState.from_scores_and_values.")
+        if np.isnan(s).any() or np.isposinf(s).any() or not np.isfinite(v).all():
+            raise TransitSubstrateError("OnlineFlashStreamState rejects NaN/+Inf scores and non-finite values.")
+        if s.shape[1] == 0:
+            return cls.identity(int(s.shape[0]), int(v.shape[1]))
         m = np.max(s, axis=-1)
-        w = np.exp(s - m[:, None])
+        safe_m = np.where(np.isneginf(m), 0.0, m)
+        w = np.where(np.isneginf(s), 0.0, np.exp(s - safe_m[:, None]))
         l_sum = np.sum(w, axis=-1)
         o_acc = w @ v
         return cls(m, l_sum, o_acc)
@@ -330,8 +341,9 @@ class OnlineFlashStreamState:
             return OnlineFlashStreamState(m_out, l_out, o_out)
 
         m_new = np.maximum(m_out, other.m)
-        wa = np.where(np.isneginf(m_out), 0.0, np.exp(m_out - m_new))
-        wb = np.where(np.isneginf(other.m), 0.0, np.exp(other.m - m_new))
+        safe_m_new = np.where(np.isneginf(m_new), 0.0, m_new)
+        wa = np.where(np.isneginf(m_out), 0.0, np.exp(m_out - safe_m_new))
+        wb = np.where(np.isneginf(other.m), 0.0, np.exp(other.m - safe_m_new))
         return OnlineFlashStreamState(
             m_new,
             wa * l_out + wb * other.l,
@@ -339,7 +351,9 @@ class OnlineFlashStreamState:
         )
 
     def normalize(self) -> Any:
-        return self.o / self.l[:, None]
+        import numpy as np
+        denom = np.where(self.l[:, None] > 0.0, self.l[:, None], 1.0)
+        return np.where(self.l[:, None] > 0.0, self.o / denom, 0.0)
 
     @property
     def transit_frame_bytes(self) -> int:

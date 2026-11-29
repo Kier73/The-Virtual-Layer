@@ -200,19 +200,22 @@ class NativeCoreBridge:
                 x_arr = np.ascontiguousarray(x, dtype=np.float32)
             else:
                 x_arr = x
-            if x_arr.ndim == 1:
-                rows, cols = 1, int(x_arr.shape[0])
-            elif x_arr.ndim == 2:
-                rows, cols = int(x_arr.shape[0]), int(x_arr.shape[1])
-            else:
-                raise ValueError("rms_norm_f32 expects 1D or 2D contiguous float32 array.")
+            if x_arr.ndim < 1 or int(x_arr.shape[-1]) == 0:
+                raise ValueError("rms_norm_f32 expects >=1D non-empty float32 array.")
+            cols = int(x_arr.shape[-1])
+            rows = int(x_arr.size // cols)
             if not (isinstance(weight, np.ndarray) and weight.dtype == np.float32 and weight.flags["C_CONTIGUOUS"]):
                 w_arr = np.ascontiguousarray(weight, dtype=np.float32)
             else:
                 w_arr = weight
             if w_arr.ndim != 1 or int(w_arr.shape[0]) != cols:
                 raise ValueError("weight must be 1D float32 array matching cols.")
-            out_arr = np.empty_like(x_arr) if out is None else out
+            if out is None:
+                out_arr = np.empty_like(x_arr)
+            else:
+                if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and out.flags["C_CONTIGUOUS"] and out.shape == x_arr.shape):
+                    raise ValueError("out must be C-contiguous float32 ndarray matching x shape.")
+                out_arr = out
             if self._lib is not None:
                 rc = self._lib.vl_rms_norm_f32(
                     rows,
@@ -263,11 +266,17 @@ class NativeCoreBridge:
 
     def centered_rms_norm_f32(self, x: Any, weight: Any, eps: float = 1e-6, unit_offset: bool = True) -> Any:
         """Zero-copy contiguous centered RMSNorm (`(x - mean(x)) * rsqrt(var + eps) * (offset + w)`)."""
+        if not math.isfinite(eps) or eps < 0.0:
+            raise ValueError("eps must be finite and >= 0.")
         import numpy as np
         x_arr = np.ascontiguousarray(x, dtype=np.float32)
         w_arr = np.ascontiguousarray(weight, dtype=np.float32)
-        rows = 1 if x_arr.ndim == 1 else int(x_arr.shape[0])
+        if x_arr.ndim < 1 or int(x_arr.shape[-1]) == 0:
+            raise ValueError("centered_rms_norm_f32 expects >=1D non-empty float32 array.")
         cols = int(x_arr.shape[-1])
+        rows = int(x_arr.size // cols)
+        if w_arr.ndim != 1 or int(w_arr.shape[0]) != cols:
+            raise ValueError("weight must be 1D float32 array matching cols.")
         out_arr = np.empty_like(x_arr)
         if self._lib is not None:
             rc = self._lib.vl_centered_rms_norm_f32(
@@ -282,6 +291,8 @@ class NativeCoreBridge:
             if rc != 0:
                 raise ValueError(f"vl_centered_rms_norm_f32 failed with status {rc}.")
             return out_arr
+        if not np.isfinite(x_arr).all() or not np.isfinite(w_arr).all():
+            raise ValueError("Non-finite float in centered_rms_norm_f32.")
         x64 = x_arr.astype(np.float64)
         centered = x64 - np.mean(x64, axis=-1, keepdims=True)
         scale = 1.0 / np.sqrt(np.mean(centered * centered, axis=-1, keepdims=True) + float(eps))
@@ -373,11 +384,15 @@ class NativeCoreBridge:
         self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, x0_words: Sequence[int] | array, n_words: int, steps: int
     ) -> array:
         """Advance `x0` by `steps` transitions under `(A, b)` over `F_2^{64 * n_words}`."""
+        if not (1 <= n_words <= 16) or steps < 0:
+            raise ValueError("Require 1 <= n_words <= 16 and steps >= 0.")
         w = 64 * n_words
         mat_len = w * n_words
         a_buf = a_cols if isinstance(a_cols, array) and a_cols.typecode == "Q" else array("Q", a_cols)
         b_buf = b_words if isinstance(b_words, array) and b_words.typecode == "Q" else array("Q", b_words)
         x_buf = x0_words if isinstance(x0_words, array) and x0_words.typecode == "Q" else array("Q", x0_words)
+        if len(a_buf) != mat_len or len(b_buf) != n_words or len(x_buf) != n_words:
+            raise ValueError("Invalid GF(2) affine buffer lengths.")
         out = array("Q", [0]) * n_words
         if self._lib is not None and steps < (1 << 64):
             c_u64_p = ctypes.POINTER(ctypes.c_uint64)
@@ -481,7 +496,13 @@ class NativeCoreBridge:
         import numpy as np
         w_arr = np.ascontiguousarray(weights_u8, dtype=np.uint8)
         s_arr = np.ascontiguousarray(scales_u8, dtype=np.uint8)
+        if w_arr.ndim != 2 or s_arr.ndim != 2 or block_r <= 0 or block_c <= 0:
+            raise ValueError("Invalid shapes or block dimensions for dequant_f8_e4m3_ue8m0_f32.")
         rows, cols = int(w_arr.shape[0]), int(w_arr.shape[1])
+        req_sr = (rows + block_r - 1) // block_r
+        req_sc = (cols + block_c - 1) // block_c
+        if int(s_arr.shape[0]) != req_sr or int(s_arr.shape[1]) != req_sc:
+            raise ValueError("scales_u8 shape mismatch with block_r/block_c.")
         scale_cols = int(s_arr.shape[1])
         out_arr = np.empty((rows, cols), dtype=np.float32)
         if self._lib is not None:
@@ -523,6 +544,11 @@ class NativeCoreBridge:
         m_arr = np.ascontiguousarray(mixes, dtype=np.float32)
         s_arr = np.ascontiguousarray(scale, dtype=np.float32)
         b_arr = np.ascontiguousarray(base, dtype=np.float32)
+        mix_hc = (2 + hc) * hc
+        if hc <= 0 or sinkhorn_iters <= 0 or m_arr.ndim != 2 or int(m_arr.shape[1]) != mix_hc:
+            raise ValueError("Invalid mixes shape or hc for sinkhorn_birkhoff_f32.")
+        if s_arr.ndim != 1 or int(s_arr.shape[0]) != 3 or b_arr.ndim != 1 or int(b_arr.shape[0]) != mix_hc:
+            raise ValueError("Invalid scale or base vector length for sinkhorn_birkhoff_f32.")
         n_tokens = int(m_arr.shape[0])
         pre_out = np.empty((n_tokens, hc), dtype=np.float32)
         post_out = np.empty((n_tokens, hc), dtype=np.float32)

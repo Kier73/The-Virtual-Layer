@@ -264,10 +264,15 @@ def construct_symbolic_krylov_quotient(
     observer_row_masks: Sequence[int],
 ) -> dict[str, Any]:
     r"""Close observer pullback subspace $V = \mathrm{span}\{h A_w\} \subseteq \mathbb{F}_2^{\text{width}}$ via dual Krylov BFS."""
+    if width <= 0 or any(len(op_rows) != width for op_rows in operator_row_masks):
+        raise ValueError("Invalid width or operator row count in construct_symbolic_krylov_quotient.")
+    mask_w = (1 << width) - 1
     pivots: dict[int, int] = {}
     basis: list[int] = []
 
     def _insert(vec: int) -> bool:
+        if not (0 <= vec <= mask_w):
+            raise ValueError("Row mask outside [0, 2^width).")
         cur = vec
         while cur:
             msb = cur.bit_length() - 1
@@ -391,6 +396,12 @@ def certify_a17_horn_backdoor_obstruction(
 
 def verify_a17_obstruction_certificate(clauses: Sequence[Sequence[int]], cert: Mapping[str, Any]) -> bool:
     if cert.get("schema") != "vl.a17.language-excluded.v1" or cert.get("signal") != "language-excluded":
+        return False
+    body = {k: v for k, v in cert.items() if k != "certificate_digest"}
+    try:
+        if cert.get("certificate_digest") != domain_digest("vl.a17.language-excluded.v1", body):
+            return False
+    except Exception:
         return False
     clause_set = {tuple(int(x) for x in c) for c in clauses}
     seen_vars: set[int] = set()

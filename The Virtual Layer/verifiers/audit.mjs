@@ -24,6 +24,19 @@ export class AuditError extends Error {
   }
 }
 
+function compareCodePoints(a, b) {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.codePointAt(ia);
+    const cb = b.codePointAt(ib);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia += ca > 0xffff ? 2 : 1;
+    ib += cb > 0xffff ? 2 : 1;
+  }
+  return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+}
+
 export function canonicalJson(val, depth = 0) {
   if (depth > 32) throw new AuditError("JSON depth > 32");
   if (val === null || typeof val === "boolean") return JSON.stringify(val);
@@ -40,7 +53,7 @@ export function canonicalJson(val, depth = 0) {
     return "[" + val.map((x) => canonicalJson(x, depth + 1)).join(",") + "]";
   }
   if (typeof val === "object") {
-    const keys = Object.keys(val).sort();
+    const keys = Object.keys(val).sort(compareCodePoints);
     return (
       "{" +
       keys
@@ -373,6 +386,9 @@ export function auditContinuityBundle(bundle) {
   let prevContDg = GENESIS_DIGEST;
   let prevManifestDg = GENESIS_DIGEST;
   const expectedStages = bundle.expected_stages ?? null;
+  if (expectedStages !== null && receipts.length !== expectedStages.length) {
+    throw new AuditError(`Receipt count ${receipts.length} !== expected_stages ${expectedStages.length}`);
+  }
 
   for (let idx = 0; idx < receipts.length; idx++) {
     const rcpt = receipts[idx];
@@ -423,23 +439,53 @@ export function auditContinuityBundle(bundle) {
   };
 }
 
-function anfMulJs(left, right) {
+function parseCanonicalAnfJs(rawPoly, width) {
+  if (!Array.isArray(rawPoly)) throw new AuditError("ANF polynomial must be array");
+  const limit = 1n << BigInt(width);
+  const out = [];
+  for (const item of rawPoly) {
+    if (typeof item !== "number" || !Number.isInteger(item)) {
+      throw new AuditError(`ANF monomial must be integer, got ${item}`);
+    }
+    const m = BigInt(item);
+    if (m < 0n || m >= limit) throw new AuditError(`ANF monomial ${m} out of bounds for width=${width}`);
+    if (out.length > 0 && m <= out[out.length - 1]) {
+      throw new AuditError("ANF monomials must be strictly sorted without duplicates");
+    }
+    out.push(m);
+  }
+  return out;
+}
+
+function anfMulJs(left, right, maxTerms = 16384) {
+  const totalPairs = left.length * right.length;
+  if (totalPairs > Math.max(maxTerms * 64, 262144)) {
+    throw new AuditError("ANF product pair budget exceeded");
+  }
   const prod = new Set();
+  let rem = totalPairs;
   for (const a of left) {
     for (const b of right) {
+      rem--;
       const m = BigInt(a) | BigInt(b);
       if (prod.has(m)) prod.delete(m);
-      else prod.add(m);
+      else {
+        prod.add(m);
+        if (prod.size - rem > maxTerms) throw new AuditError("ANF product term budget exceeded");
+      }
     }
   }
+  if (prod.size > maxTerms) throw new AuditError("ANF product term budget exceeded");
   return Array.from(prod).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
 }
 
 function anfPullbackJs(poly, opRows) {
+  const limit = 1n << BigInt(opRows.length);
   const res = new Set();
   for (const rawMask of poly) {
-    let term = [0n];
     let bits = BigInt(rawMask);
+    if (bits < 0n || bits >= limit) throw new AuditError("Monomial mask out of bounds in pullback");
+    let term = [0n];
     let idx = 0;
     while (bits > 0n) {
       if ((bits & 1n) === 1n) {
@@ -453,8 +499,55 @@ function anfPullbackJs(poly, opRows) {
       if (res.has(t)) res.delete(t);
       else res.add(t);
     }
+    if (res.size > 16384) throw new AuditError("ANF pullback term budget exceeded");
   }
   return Array.from(res).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+}
+
+export function auditKoopmanBundle(bundle) {
+  if (bundle.schema !== "vl.koopman-bundle.v1") throw new AuditError("Invalid Koopman schema");
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) {
+    if (k !== "bundle_digest") body[k] = v;
+  }
+  const expDg = domainDigest("vl.koopman-bundle.v1", body);
+  if (bundle.bundle_digest !== expDg) throw new AuditError("Koopman bundle_digest mismatch");
+  const width = Number(bundle.width);
+  if (!Number.isInteger(width) || width < 2 || width > 128) throw new AuditError("Invalid Koopman width");
+  const basis = bundle.basis_anf.map((p) => parseCanonicalAnfJs(p, width));
+  const operators = bundle.operators_anf.map((op) => op.map((r) => parseCanonicalAnfJs(r, width)));
+  const matrices = bundle.koopman_matrices;
+  if (!Array.isArray(matrices) || operators.length !== matrices.length) {
+    throw new AuditError("Koopman operator/matrix count mismatch");
+  }
+  const mDim = basis.length;
+  const eqArr = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  for (let opIdx = 0; opIdx < operators.length; opIdx++) {
+    const opRows = operators[opIdx];
+    const mat = matrices[opIdx];
+    if (opRows.length !== width || !Array.isArray(mat) || mat.length !== mDim) {
+      throw new AuditError("Koopman dimension mismatch");
+    }
+    for (let i = 0; i < mDim; i++) {
+      const actualPb = anfPullbackJs(basis[i], opRows);
+      const comb = new Set();
+      const rowBits = mat[i];
+      if (!Array.isArray(rowBits) || rowBits.length !== mDim) throw new AuditError("Invalid matrix row");
+      for (let j = 0; j < mDim; j++) {
+        const bit = Number(rowBits[j]);
+        if (bit !== 0 && bit !== 1) throw new AuditError("Matrix entries must be 0 or 1");
+        if (bit === 1) {
+          for (const m of basis[j]) {
+            if (comb.has(m)) comb.delete(m);
+            else comb.add(m);
+          }
+        }
+      }
+      const combSorted = Array.from(comb).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+      if (!eqArr(combSorted, actualPb)) throw new AuditError(`Koopman pullback failed at op ${opIdx}, basis ${i}`);
+    }
+  }
+  return { basis_dim: mDim, operators_verified: operators.length, status: "PASS" };
 }
 
 export function auditPfg001FlowBundle(bundle) {
@@ -467,18 +560,13 @@ export function auditPfg001FlowBundle(bundle) {
   if (bundle.bundle_digest !== expDg) throw new AuditError("PFG-001 bundle_digest mismatch");
 
   const width = Number(bundle.width);
-  const opRows = bundle.operator_anf.map((row) =>
-    Array.from(new Set(row.map((m) => BigInt(m)))).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))
-  );
-  const hPoly = Array.from(new Set(bundle.observer_anf.map((m) => BigInt(m)))).sort((x, y) =>
-    x < y ? -1 : x > y ? 1 : 0
-  );
-  const basis = bundle.krylov_basis_anf.map((p) =>
-    Array.from(new Set(p.map((m) => BigInt(m)))).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))
-  );
+  if (!Number.isInteger(width) || width < 2 || width > 64) throw new AuditError("Invalid PFG-001 width");
+  const opRows = bundle.operator_anf.map((row) => parseCanonicalAnfJs(row, width));
+  const hPoly = parseCanonicalAnfJs(bundle.observer_anf, width);
+  const basis = bundle.krylov_basis_anf.map((p) => parseCanonicalAnfJs(p, width));
   const coeffs = bundle.minimal_poly_coeffs.map((c) => Number(c));
   const r = basis.length;
-  if (opRows.length !== width || r < 1 || coeffs.length !== r) {
+  if (opRows.length !== width || r < 1 || coeffs.length !== r || coeffs.some((c) => c !== 0 && c !== 1)) {
     throw new AuditError("Malformed PFG-001 dimensions");
   }
   const eqArr = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -647,6 +735,376 @@ export function runSelftest(vectorsPath = null) {
   return { checks, script_dir_exists: fs.existsSync(__dirname), status: "PASS", verifier: "audit.mjs" };
 }
 
+// ============================================================================
+// Rewrite Proof, Cellular Sheaf & SNC-001 Capsule Auditors (Full 6-Schema Parity)
+// ============================================================================
+
+function collectPatVarsJs(pat, out) {
+  if (typeof pat === "string" && pat.startsWith("?")) out.add(pat);
+  else if (Array.isArray(pat)) {
+    if (pat.length === 0 || typeof pat[0] !== "string") throw new AuditError("Malformed AST pattern list");
+    for (let i = 1; i < pat.length; i++) collectPatVarsJs(pat[i], out);
+  }
+}
+
+function evalWord32RulePatJs(expr, env) {
+  const mask = 0xffff_ffffn;
+  if (typeof expr === "number" && Number.isInteger(expr)) return BigInt(expr) & mask;
+  if (typeof expr === "string") {
+    if (!(expr in env)) throw new AuditError(`Unexpected free symbol ${expr}`);
+    return BigInt(env[expr]) & mask;
+  }
+  if (Array.isArray(expr) && expr.length > 0) {
+    const op = expr[0];
+    if (op === "add" && expr.length === 3) return (evalWord32RulePatJs(expr[1], env) + evalWord32RulePatJs(expr[2], env)) & mask;
+    if (op === "sub" && expr.length === 3) return (evalWord32RulePatJs(expr[1], env) - evalWord32RulePatJs(expr[2], env)) & mask;
+    if (op === "mul" && expr.length === 3) return (evalWord32RulePatJs(expr[1], env) * evalWord32RulePatJs(expr[2], env)) & mask;
+    if (op === "xor" && expr.length === 3) return evalWord32RulePatJs(expr[1], env) ^ evalWord32RulePatJs(expr[2], env);
+    if (op === "and" && expr.length === 3) return evalWord32RulePatJs(expr[1], env) & evalWord32RulePatJs(expr[2], env);
+    if (op === "shl1" && expr.length === 2) return (evalWord32RulePatJs(expr[1], env) << 1n) & mask;
+  }
+  throw new AuditError("Unsupported word32 rule pattern node");
+}
+
+function auditRuleSoundnessJs(rule) {
+  const vars = new Set();
+  collectPatVarsJs(rule.lhs, vars);
+  collectPatVarsJs(rule.rhs, vars);
+  const varList = Array.from(vars).sort();
+  if (varList.length > 3) throw new AuditError("Admitted rewrite rule exceeds 3 variables");
+  const samples = [0n, 1n, 2n, 7n, 0xffffn, 0x8000_0000n, 0xdead_beefn, 0xffff_ffffn];
+  const checkRec = (idx, env) => {
+    if (idx === varList.length) {
+      if (evalWord32RulePatJs(rule.lhs, env) !== evalWord32RulePatJs(rule.rhs, env)) {
+        throw new AuditError(`Unsound admitted rewrite rule ${rule.rule_id}`);
+      }
+      return;
+    }
+    for (const s of samples) {
+      env[varList[idx]] = s;
+      checkRec(idx + 1, env);
+    }
+  };
+  checkRec(0, {});
+}
+
+function deepEqualJson(a, b) {
+  return canonicalJson(a) === canonicalJson(b);
+}
+
+function matchPatJs(pat, expr, bindings) {
+  if (typeof pat === "string" && pat.startsWith("?")) {
+    if (pat in bindings) return deepEqualJson(bindings[pat], expr);
+    bindings[pat] = expr;
+    return true;
+  }
+  if (pat === null || expr === null) return pat === expr;
+  if (Array.isArray(pat) !== Array.isArray(expr)) return false;
+  if (typeof pat !== typeof expr) return false;
+  if (Array.isArray(pat)) {
+    if (pat.length !== expr.length) return false;
+    return pat.every((p, i) => matchPatJs(p, expr[i], bindings));
+  }
+  return pat === expr;
+}
+
+function instPatJs(pat, bindings) {
+  if (typeof pat === "string" && pat.startsWith("?")) {
+    if (!(pat in bindings)) throw new AuditError(`Unbound RHS pattern variable ${pat}`);
+    return bindings[pat];
+  }
+  if (Array.isArray(pat)) return pat.map((p) => instPatJs(p, bindings));
+  return pat;
+}
+
+function replaceAtPathJs(expr, pathArr, newSub) {
+  if (pathArr.length === 0) return [expr, newSub];
+  if (!Array.isArray(expr) || pathArr[0] < 0 || pathArr[0] >= expr.length) {
+    throw new AuditError("Invalid AST path in rewrite step");
+  }
+  const idx = pathArr[0];
+  const [oldSub, child] = replaceAtPathJs(expr[idx], pathArr.slice(1), newSub);
+  const out = [...expr];
+  out[idx] = child;
+  return [oldSub, out];
+}
+
+export function auditRewriteProof(bundle) {
+  if (bundle.schema !== "vl.rewrite-proof.v1") throw new AuditError("Invalid rewrite proof schema");
+  const rules = new Map();
+  for (const r of bundle.admitted_rules) {
+    const rid = String(r.rule_id);
+    if (rules.has(rid)) throw new AuditError(`Duplicate rule_id ${rid}`);
+    auditRuleSoundnessJs(r);
+    rules.set(rid, r);
+  }
+  let cur = bundle.source_expr;
+  const steps = bundle.steps;
+  for (let idx = 0; idx < steps.length; idx++) {
+    const st = steps[idx];
+    const rid = String(st.rule_id);
+    if (!rules.has(rid)) throw new AuditError(`Unadmitted rule ${rid}`);
+    const rule = rules.get(rid);
+    const dir = String(st.direction ?? "ltr");
+    if (dir !== "ltr" && dir !== "rtl") throw new AuditError(`Invalid direction ${dir}`);
+    const lhsPat = dir === "ltr" ? rule.lhs : rule.rhs;
+    const rhsPat = dir === "ltr" ? rule.rhs : rule.lhs;
+    const pArr = st.path.map(Number);
+    const [oldSub] = replaceAtPathJs(cur, pArr, null);
+    const bindings = {};
+    if (!matchPatJs(lhsPat, oldSub, bindings)) throw new AuditError(`Pattern match failed at step ${idx}`);
+    const newSub = instPatJs(rhsPat, bindings);
+    const [, nextExpr] = replaceAtPathJs(cur, pArr, newSub);
+    if (!deepEqualJson(nextExpr, st.after_expr)) throw new AuditError(`after_expr mismatch at step ${idx}`);
+    cur = nextExpr;
+  }
+  if (!deepEqualJson(cur, bundle.target_expr)) throw new AuditError("target_expr mismatch");
+  const expDg = domainDigest("vl.rewrite-proof.v1", {
+    admitted_rules: bundle.admitted_rules,
+    source_expr: bundle.source_expr,
+    steps,
+    target_expr: bundle.target_expr,
+  });
+  if (bundle.proof_digest !== expDg) throw new AuditError("proof_digest mismatch");
+  return { proof_digest: expDg, status: "PASS", steps_verified: steps.length };
+}
+
+function gcdBig(a, b) {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function normRat(n, d) {
+  if (d === 0n) throw new AuditError("Zero denominator");
+  if (d < 0n) {
+    n = -n;
+    d = -d;
+  }
+  const g = gcdBig(n, d);
+  return [n / g, d / g];
+}
+
+function parseRatJs(tok) {
+  if (typeof tok === "number" && Number.isInteger(tok)) return [BigInt(tok), 1n];
+  if (typeof tok !== "string" || !/^(?:0|-?[1-9][0-9]*)(?:\/[1-9][0-9]*)?$/.test(tok)) {
+    throw new AuditError(`Invalid rational token ${tok}`);
+  }
+  const parts = tok.split("/");
+  const n = BigInt(parts[0]);
+  const d = parts.length === 2 ? BigInt(parts[1]) : 1n;
+  const [rn, rd] = normRat(n, d);
+  const canon = rd === 1n ? rn.toString() : `${rn}/${rd}`;
+  if (canon !== tok) throw new AuditError(`Unreduced rational token ${tok}`);
+  return [rn, rd];
+}
+
+const ratAdd = (a, b) => normRat(a[0] * b[1] + b[0] * a[1], a[1] * b[1]);
+const ratSub = (a, b) => normRat(a[0] * b[1] - b[0] * a[1], a[1] * b[1]);
+const ratMul = (a, b) => normRat(a[0] * b[0], a[1] * b[1]);
+const ratDiv = (a, b) => normRat(a[0] * b[1], a[1] * b[0]);
+const ratCmp = (a, b) => {
+  const diff = a[0] * b[1] - b[0] * a[1];
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+};
+
+function isPrimeJs(n) {
+  if (!Number.isInteger(n) || n < 2) return false;
+  if (n === 2 || n === 3) return true;
+  if (n % 2 === 0) return false;
+  for (let d = 3; d * d <= n; d += 2) if (n % d === 0) return false;
+  return true;
+}
+
+function modInvBig(a, p) {
+  let t = 0n, newT = 1n;
+  let r = p, newR = ((a % p) + p) % p;
+  while (newR !== 0n) {
+    const q = r / newR;
+    [t, newT] = [newT, t - q * newT];
+    [r, newR] = [newR, r - q * newR];
+  }
+  if (r > 1n) throw new AuditError("Non-invertible denominator mod p");
+  return t < 0n ? t + p : t;
+}
+
+function ratModP(rat, pBig) {
+  if (rat[1] % pBig === 0n) throw new AuditError("Denominator divisible by modulus p");
+  const num = ((rat[0] % pBig) + pBig) % pBig;
+  return (num * modInvBig(rat[1], pBig)) % pBig;
+}
+
+export function auditSheafBundle(bundle) {
+  if (bundle.schema !== "vl.sheaf-bundle.v1") throw new AuditError("Invalid sheaf bundle schema");
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) if (k !== "bundle_digest") body[k] = v;
+  if (bundle.bundle_digest !== domainDigest("vl.sheaf-bundle.v1", body)) {
+    throw new AuditError("Sheaf bundle_digest mismatch");
+  }
+  const n0 = Number(bundle.n0_dim);
+  const n1 = Number(bundle.n1_dim);
+  if (!Number.isInteger(n0) || n0 <= 0 || !Number.isInteger(n1) || n1 < 0) throw new AuditError("Invalid sheaf dims");
+  let pBig = null;
+  if (bundle.modulus !== null && bundle.modulus !== undefined) {
+    if (!isPrimeJs(bundle.modulus)) throw new AuditError("Sheaf modulus must be prime >= 2");
+    pBig = BigInt(bundle.modulus);
+  }
+  const cVec = bundle.cochain_c.map(parseRatJs);
+  if (cVec.length !== n1) throw new AuditError("cochain_c length mismatch");
+  const entries = bundle.delta0.map(([r, c, v]) => {
+    const ri = Number(r), ci = Number(c);
+    if (ri < 0 || ri >= n1 || ci < 0 || ci >= n0) throw new AuditError("delta0 out of bounds");
+    return [ri, ci, parseRatJs(v)];
+  });
+  if (bundle.consistent) {
+    const sec = bundle.global_section.map(parseRatJs);
+    if (sec.length !== n0) throw new AuditError("global_section length mismatch");
+    if (pBig !== null) {
+      const secP = sec.map((x) => ratModP(x, pBig));
+      const cP = cVec.map((x) => ratModP(x, pBig));
+      const lhs = new Array(n1).fill(0n);
+      for (const [ri, ci, v] of entries) lhs[ri] = (lhs[ri] + ratModP(v, pBig) * secP[ci]) % pBig;
+      for (let ri = 0; ri < n1; ri++) if (lhs[ri] !== cP[ri]) throw new AuditError("Sheaf section fails mod p");
+    } else {
+      const lhs = Array.from({ length: n1 }, () => [0n, 1n]);
+      for (const [ri, ci, v] of entries) lhs[ri] = ratAdd(lhs[ri], ratMul(v, sec[ci]));
+      for (let ri = 0; ri < n1; ri++) if (ratCmp(lhs[ri], cVec[ri]) !== 0) throw new AuditError("Sheaf section fails over Q");
+    }
+    return { consistent: true, status: "PASS" };
+  }
+  const wy = bundle.obstruction_witness_y.map(parseRatJs);
+  if (wy.length !== n1) throw new AuditError("obstruction_witness_y length mismatch");
+  if (pBig !== null) {
+    const yP = wy.map((x) => ratModP(x, pBig));
+    const cP = cVec.map((x) => ratModP(x, pBig));
+    const dtY = new Array(n0).fill(0n);
+    for (const [ri, ci, v] of entries) dtY[ci] = (dtY[ci] + ratModP(v, pBig) * yP[ri]) % pBig;
+    let dot = 0n;
+    for (let i = 0; i < n1; i++) dot = (dot + yP[i] * cP[i]) % pBig;
+    if (dtY.some((v) => v !== 0n) || dot === 0n) throw new AuditError("Fredholm witness fails mod p");
+    return { consistent: false, status: "PASS", support_size: yP.filter((v) => v !== 0n).length };
+  }
+  const dtY = Array.from({ length: n0 }, () => [0n, 1n]);
+  for (const [ri, ci, v] of entries) dtY[ci] = ratAdd(dtY[ci], ratMul(v, wy[ri]));
+  let dot = [0n, 1n];
+  for (let i = 0; i < n1; i++) dot = ratAdd(dot, ratMul(wy[i], cVec[i]));
+  if (dtY.some((v) => v[0] !== 0n) || dot[0] === 0n) throw new AuditError("Fredholm witness fails over Q");
+  return { consistent: false, status: "PASS", support_size: wy.filter((v) => v[0] !== 0n).length };
+}
+
+export function auditSncCapsule(capsule) {
+  if (capsule.schema !== "vl.snc-capsule.v1") throw new AuditError("Invalid SNC capsule schema");
+  const atlas = capsule.semantic_atlas;
+  if (!Array.isArray(atlas) || atlas.length === 0) throw new AuditError("Empty atlas");
+  const w1 = capsule.hidden_weights.map((r) => r.map(parseRatJs));
+  const b1 = capsule.hidden_biases.map(parseRatJs);
+  const w2 = capsule.output_weights.map((r) => r.map(parseRatJs));
+  const b2 = capsule.output_biases.map(parseRatJs);
+  const nHid = b1.length;
+  const nOut = b2.length;
+  if (w1.length !== nHid || w1.some((r) => r.length !== 1)) throw new AuditError("Invalid hidden layer");
+  if (w2.length !== nOut || w2.some((r) => r.length !== nHid)) throw new AuditError("Invalid output layer");
+
+  const hingeMap = new Map();
+  const addHinge = (q) => hingeMap.set(`${q[0]}/${q[1]}`, q);
+  for (let j = 0; j < nHid; j++) {
+    if (w1[j][0][0] !== 0n) addHinge(ratDiv([-b1[j][0], b1[j][1]], w1[j][0]));
+  }
+  let prevRight = null;
+  for (let idx = 0; idx < atlas.length; idx++) {
+    const lTok = String(atlas[idx].left);
+    const rTok = String(atlas[idx].right);
+    const lo = lTok === "-inf" ? null : parseRatJs(lTok);
+    const hi = rTok === "+inf" ? null : parseRatJs(rTok);
+    if ((lo === null) !== (idx === 0) || (hi === null) !== (idx === atlas.length - 1)) {
+      throw new AuditError("Atlas must span (-inf, +inf)");
+    }
+    if (lo !== null && hi !== null && ratCmp(lo, hi) >= 0) throw new AuditError("Inverted atlas cell");
+    if (idx > 0 && ratCmp(lo, prevRight) !== 0) throw new AuditError("Gap/overlap in atlas");
+    if (lo !== null) addHinge(lo);
+    prevRight = hi;
+  }
+  const pts = Array.from(hingeMap.values()).sort(ratCmp);
+  const testSamples = [];
+  if (pts.length === 0) testSamples.push([0n, 1n]);
+  else {
+    testSamples.push(ratSub(pts[0], [1n, 1n]));
+    for (let i = 0; i < pts.length - 1; i++) testSamples.push(ratDiv(ratAdd(pts[i], pts[i + 1]), [2n, 1n]));
+    testSamples.push(ratAdd(pts[pts.length - 1], [1n, 1n]));
+  }
+  const findAff = (x) => {
+    for (const cell of atlas) {
+      const lo = String(cell.left) === "-inf" ? null : parseRatJs(String(cell.left));
+      const hi = String(cell.right) === "+inf" ? null : parseRatJs(String(cell.right));
+      if ((lo === null || ratCmp(x, lo) >= 0) && (hi === null || ratCmp(x, hi) <= 0)) {
+        return cell.affines.map((p) => [parseRatJs(p[0]), parseRatJs(p[1])]);
+      }
+    }
+    throw new AuditError("Uncovered sample");
+  };
+  for (const sx of testSamples) {
+    const active = Array.from({ length: nHid }, (_, j) => ratCmp(ratAdd(ratMul(w1[j][0], sx), b1[j]), [0n, 1n]) > 0);
+    const expAff = findAff(sx);
+    if (expAff.length !== nOut) throw new AuditError("Arity mismatch");
+    for (let ch = 0; ch < nOut; ch++) {
+      let slope = [0n, 1n];
+      let off = b2[ch];
+      for (let j = 0; j < nHid; j++) {
+        if (active[j]) {
+          slope = ratAdd(slope, ratMul(w2[ch][j], w1[j][0]));
+          off = ratAdd(off, ratMul(w2[ch][j], b1[j]));
+        }
+      }
+      if (ratCmp(slope, expAff[ch][0]) !== 0 || ratCmp(off, expAff[ch][1]) !== 0) {
+        throw new AuditError("Capsule affine mismatch");
+      }
+    }
+  }
+  for (let idx = 1; idx < atlas.length; idx++) {
+    const bp = parseRatJs(String(atlas[idx].left));
+    const lAff = atlas[idx - 1].affines.map((p) => [parseRatJs(p[0]), parseRatJs(p[1])]);
+    const rAff = atlas[idx].affines.map((p) => [parseRatJs(p[0]), parseRatJs(p[1])]);
+    for (let ch = 0; ch < nOut; ch++) {
+      const lv = ratAdd(ratMul(lAff[ch][0], bp), lAff[ch][1]);
+      const rv = ratAdd(ratMul(rAff[ch][0], bp), rAff[ch][1]);
+      if (ratCmp(lv, rv) !== 0) throw new AuditError("Discontinuous atlas");
+    }
+  }
+  const expDg = domainDigest("vl.snc-capsule.v1", {
+    hidden_biases: capsule.hidden_biases,
+    hidden_weights: capsule.hidden_weights,
+    output_biases: capsule.output_biases,
+    output_weights: capsule.output_weights,
+    semantic_atlas: capsule.semantic_atlas,
+  });
+  if (capsule.capsule_digest !== expDg) throw new AuditError("capsule_digest mismatch");
+  return { capsule_digest: expDg, elementary_cells_verified: testSamples.length, status: "PASS" };
+}
+
+export function auditAnyBundle(bundle) {
+  switch (bundle.schema) {
+    case "vl.continuity-bundle.v1":
+      return auditContinuityBundle(bundle);
+    case "vl.rewrite-proof.v1":
+      return auditRewriteProof(bundle);
+    case "vl.sheaf-bundle.v1":
+      return auditSheafBundle(bundle);
+    case "vl.snc-capsule.v1":
+      return auditSncCapsule(bundle);
+    case "vl.koopman-bundle.v1":
+      return auditKoopmanBundle(bundle);
+    case "vl.pfg001-flow.v1":
+      return auditPfg001FlowBundle(bundle);
+    default:
+      throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
+  }
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
   const args = process.argv.slice(2);
@@ -659,8 +1117,7 @@ if (isMain) {
   } else if (args[0] === "--bundle") {
     const raw = fs.readFileSync(args[1], "utf8");
     const bundle = scanStrictJsonTokens(raw, false);
-    const res =
-      bundle.schema === "vl.pfg001-flow.v1" ? auditPfg001FlowBundle(bundle) : auditContinuityBundle(bundle);
+    const res = auditAnyBundle(bundle);
     console.log(JSON.stringify(res));
   } else {
     console.error("Usage: node audit.mjs [--selftest [vectors.json] | --verify-wasm <file.wasm> | --bundle <bundle.json>]");

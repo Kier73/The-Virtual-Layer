@@ -185,6 +185,22 @@ def test_all_five_nonlinear_computation_engines_and_standalone_audits(tmp_path: 
         text=True,
     )
     assert json.loads(r_k.stdout)["status"] == "PASS"
+    r_k_node = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(k_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(r_k_node.stdout)["status"] == "PASS"
+
+    # Adversarial ANF degree/pair-explosion & negative-monomial guards
+    from vl.nonlinear import anf_mul
+    dense_left = tuple(range(1, 700))
+    dense_right = tuple((m << 10) for m in range(1, 700))
+    with pytest.raises(NonlinearLiftRefused):
+        anf_mul(dense_left, dense_right, max_terms=64, max_pair_ops=10_000)
+    with pytest.raises(NonlinearLiftRefused):
+        BooleanKoopmanLift.construct(4, [[(-1,), (1,), (2,), (4,)]], [(1,)])
 
     # 2. GEOMETRY-FIRST-002 Finite-Field F_p Polynomial Carleman Lift (cubic triangular shear on F_17^2!)
     # x' = (3*x + 5) mod 17; y' = (7*y + 2*x^3 + 4*x^2 + 11) mod 17
@@ -267,6 +283,13 @@ def test_all_five_nonlinear_computation_engines_and_standalone_audits(tmp_path: 
         text=True,
     )
     assert json.loads(r_cap.stdout)["status"] == "PASS"
+    r_cap_node = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(cap_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(r_cap_node.stdout)["status"] == "PASS"
 
     # 6. PFG-001 Exact Observable Polynomial Flow + Cross-Language Audit + Binary-Increment Revision!
     # Two coupled maximal LFSRs of widths 4 (period 15) & 5 (period 31, coprime -> joint period 465!)
@@ -361,6 +384,37 @@ def test_egraph_proof_audit_intent001_and_onp001_negative_controls(tmp_path: Pat
         text=True,
     )
     assert json.loads(r_p.stdout)["status"] == "PASS"
+    r_p_node = subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(p_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(r_p_node.stdout)["status"] == "PASS"
+
+    # Forged unsound rule in `admitted_rules` (`0 == 1` with valid recomputed `proof_digest`) MUST be rejected!
+    from vl.canonical import domain_digest
+    forged_rule_bundle = {
+        "admitted_rules": [{"lhs": 0, "rhs": 1, "rule_id": "forged_0_eq_1"}],
+        "schema": "vl.rewrite-proof.v1",
+        "source_expr": 0,
+        "steps": [{"after_expr": 1, "direction": "ltr", "path": [], "rule_id": "forged_0_eq_1"}],
+        "target_expr": 1,
+    }
+    forged_rule_bundle["proof_digest"] = domain_digest(
+        "vl.rewrite-proof.v1",
+        {k: v for k, v in forged_rule_bundle.items() if k != "schema"},
+    )
+    fr_path = tmp_path / "forged_rule_soundness.json"
+    fr_path.write_text(json.dumps(forged_rule_bundle), encoding="utf-8")
+    assert subprocess.run(
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(fr_path)],
+        capture_output=True,
+    ).returncode != 0
+    assert subprocess.run(
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(fr_path)],
+        capture_output=True,
+    ).returncode != 0
 
     # 2. INTENT-001 Moore quotient formation
     formed = form_intention_quotient_processor(
@@ -428,6 +482,9 @@ def test_obstruction_router_a17_krylov_crdt_mmg_and_tsp() -> None:
     cert = res["obstruction_certificate"]
     assert cert is not None and cert["signal"] == "language-excluded"
     assert verify_a17_obstruction_certificate(clauses_sat, cert) is True
+    tampered_cert = dict(cert)
+    tampered_cert["certificate_digest"] = "0" * 64
+    assert verify_a17_obstruction_certificate(clauses_sat, tampered_cert) is False
 
     # Pigeonhole PHP(5, 4) (5 pigeons into 4 holes -> UNSAT) under tiny budget=8 MUST return honest "UNKNOWN", NEVER false UNSAT!
     php_clauses: list[tuple[int, ...]] = []

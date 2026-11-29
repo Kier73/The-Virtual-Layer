@@ -40,14 +40,29 @@ class SheafResolution:
     bundle: dict[str, Any]
 
 
+def _is_prime_int(n: int) -> bool:
+    if n < 2:
+        return False
+    if n in (2, 3):
+        return True
+    if n % 2 == 0:
+        return False
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
 class CellularSheaf:
     r"""Finite 1-dimensional cellular sheaf over $\mathbb{Q}$ or prime field $\mathbb{F}_p$."""
 
     def __init__(self, stalk_dims: Mapping[str, int], edges: Sequence[SheafEdge], *, modulus: int | None = None) -> None:
         if not stalk_dims:
             raise ValueError("CellularSheaf requires at least one vertex stalk.")
-        if modulus is not None and modulus < 2:
-            raise ValueError("Prime modulus must be >= 2.")
+        if modulus is not None and (type(modulus) is not int or not _is_prime_int(modulus)):
+            raise ValueError("CellularSheaf modulus must be a prime integer >= 2.")
         self.stalk_order = tuple(sorted(stalk_dims.keys()))
         self.stalk_dims = {k: int(stalk_dims[k]) for k in self.stalk_order}
         self.modulus = modulus

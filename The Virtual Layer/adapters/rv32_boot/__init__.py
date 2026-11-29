@@ -391,6 +391,8 @@ class Rv32Machine:
         while True:
             if steps >= max_steps:
                 raise RuntimeError("RV32IM step budget exceeded.")
+            if (self.pc & 3) != 0 or self.pc < 0 or self.pc + 4 > self.mem_size:
+                raise RuntimeError(f"RV32IM misaligned or out-of-bounds PC 0x{self.pc:08x}.")
             if enable_lifting and self.pc != last_checked_pc:
                 lifted, st, r_add, w_add = self._try_lift_loop(self.pc)
                 if lifted:
@@ -454,10 +456,24 @@ class Rv32Machine:
             elif op == 0x03:  # LOAD
                 addr = (v1 + _sxt(ins >> 20, 12)) & MASK32
                 if f3 == 2:
+                    if addr + 4 > self.mem_size:
+                        raise RuntimeError(f"RV32IM LW out of bounds at 0x{addr:08x}.")
                     wb = struct.unpack_from("<I", self.mem, addr)[0]
+                elif f3 == 1:
+                    if addr + 2 > self.mem_size:
+                        raise RuntimeError(f"RV32IM LH out of bounds at 0x{addr:08x}.")
+                    wb = _sxt(struct.unpack_from("<H", self.mem, addr)[0], 16) & MASK32
+                elif f3 == 5:
+                    if addr + 2 > self.mem_size:
+                        raise RuntimeError(f"RV32IM LHU out of bounds at 0x{addr:08x}.")
+                    wb = struct.unpack_from("<H", self.mem, addr)[0]
                 elif f3 == 4:
+                    if addr + 1 > self.mem_size:
+                        raise RuntimeError(f"RV32IM LBU out of bounds at 0x{addr:08x}.")
                     wb = self.mem[addr]
                 elif f3 == 0:
+                    if addr + 1 > self.mem_size:
+                        raise RuntimeError(f"RV32IM LB out of bounds at 0x{addr:08x}.")
                     wb = _sxt(self.mem[addr], 8) & MASK32
                 else:
                     raise RuntimeError(f"Unsupported LOAD funct3={f3}.")
@@ -465,8 +481,16 @@ class Rv32Machine:
                 imm = ((ins >> 25) << 5) | ((ins >> 7) & 31)
                 addr = (v1 + _sxt(imm, 12)) & MASK32
                 if f3 == 2:
+                    if addr + 4 > self.mem_size:
+                        raise RuntimeError(f"RV32IM SW out of bounds at 0x{addr:08x}.")
                     struct.pack_into("<I", self.mem, addr, v2)
+                elif f3 == 1:
+                    if addr + 2 > self.mem_size:
+                        raise RuntimeError(f"RV32IM SH out of bounds at 0x{addr:08x}.")
+                    struct.pack_into("<H", self.mem, addr, v2 & 0xFFFF)
                 elif f3 == 0:
+                    if addr + 1 > self.mem_size:
+                        raise RuntimeError(f"RV32IM SB out of bounds at 0x{addr:08x}.")
                     self.mem[addr] = v2 & 0xFF
                 else:
                     raise RuntimeError(f"Unsupported STORE funct3={f3}.")
@@ -491,10 +515,35 @@ class Rv32Machine:
                     wb = ((_sxt(v1, 32) >> sh) & MASK32) if ((ins >> 30) & 1) else (v1 >> sh)
             elif op == 0x33:  # OP / RV32M
                 if f7 == 0x01:
+                    s1 = _sxt(v1, 32)
+                    s2 = _sxt(v2, 32)
                     if f3 == 0:
                         wb = (v1 * v2) & MASK32
+                    elif f3 == 1:
+                        wb = ((s1 * s2) >> 32) & MASK32
+                    elif f3 == 2:
+                        wb = ((s1 * v2) >> 32) & MASK32
+                    elif f3 == 3:
+                        wb = ((v1 * v2) >> 32) & MASK32
+                    elif f3 == 4:
+                        if v2 == 0:
+                            wb = MASK32
+                        elif v1 == 0x8000_0000 and v2 == MASK32:
+                            wb = 0x8000_0000
+                        else:
+                            q_abs = abs(s1) // abs(s2)
+                            wb = (-q_abs if (s1 < 0) ^ (s2 < 0) else q_abs) & MASK32
                     elif f3 == 5:
                         wb = MASK32 if v2 == 0 else (v1 // v2)
+                    elif f3 == 6:
+                        if v2 == 0:
+                            wb = v1
+                        elif v1 == 0x8000_0000 and v2 == MASK32:
+                            wb = 0
+                        else:
+                            q_abs = abs(s1) // abs(s2)
+                            q_trunc = -q_abs if (s1 < 0) ^ (s2 < 0) else q_abs
+                            wb = (s1 - q_trunc * s2) & MASK32
                     elif f3 == 7:
                         wb = v1 if v2 == 0 else (v1 % v2)
                     else:
@@ -548,8 +597,11 @@ class SparseClock:
     periodic sparse exception overrides $E \subseteq [0, m)$ ($|E| \le m/8$) in $O(|E|\log|E| + \log T)$."""
 
     def __init__(self, period_m: int, base_a: int, base_b: int, exceptions: Mapping[int, tuple[int, int]]) -> None:
-        if period_m <= 0 or len(exceptions) > max(1, period_m // 8):
+        if period_m <= 0 or len(exceptions) > (period_m // 8):
             raise ValueError("SparseClock requires period_m > 0 and |exceptions| <= period_m // 8.")
+        for k in exceptions:
+            if type(k) is not int or not (0 <= k < period_m):
+                raise ValueError(f"SparseClock exception tick {k!r} outside [0, {period_m}).")
         self.period_m = period_m
         self.base_a = base_a & MASK32
         self.base_b = base_b & MASK32
@@ -600,7 +652,7 @@ class SparseClock:
         n = full_periods
         while n > 0:
             if n & 1:
-                pa, pb = (ca * pa) & MASK32, (ca * pb + pb_prev if False else (ca * pb + cb)) & MASK32
+                pa, pb = (ca * pa) & MASK32, (ca * pb + cb) & MASK32
             cb = (ca * cb + cb) & MASK32
             ca = (ca * ca) & MASK32
             n >>= 1
@@ -648,7 +700,11 @@ class ROPool:
         return list(src_ptable)
 
     def write_u32(self, ptable: list[int], addr: int, val: int) -> None:
+        if addr < 0:
+            raise ValueError("ROPool address must be >= 0.")
         p_idx, off = divmod(addr, self.PAGE_SIZE)
+        if p_idx >= len(ptable) or off > self.PAGE_SIZE - 4:
+            raise ValueError("ROPool write_u32 out of bounds or crosses 4 KiB page boundary.")
         oid = ptable[p_idx]
         if self._refcounts[oid] > 1:
             self._refcounts[oid] -= 1
@@ -662,5 +718,9 @@ class ROPool:
         struct.pack_into("<I", self._objects[oid], off, val & MASK32)
 
     def read_u32(self, ptable: Sequence[int], addr: int) -> int:
+        if addr < 0:
+            raise ValueError("ROPool address must be >= 0.")
         p_idx, off = divmod(addr, self.PAGE_SIZE)
+        if p_idx >= len(ptable) or off > self.PAGE_SIZE - 4:
+            raise ValueError("ROPool read_u32 out of bounds or crosses 4 KiB page boundary.")
         return struct.unpack_from("<I", self._objects[ptable[p_idx]], off)[0]

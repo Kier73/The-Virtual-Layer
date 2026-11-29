@@ -1,5 +1,5 @@
 r"""Unified Non-Linear Computation Engine (`vl.nonlinear`):
-Consolidates five exact/certified non-linear mechanisms across the research corpus:
+Consolidates six exact/certified non-linear mechanisms across the research corpus:
 1. **`NCR-007` Boolean ANF Koopman Pullback Closure**: $\mathcal{B}_n = \mathbb{F}_2[x_0,\dots,x_{n-1}]/(x_i^2-x_i)$,
    accelerating $N$-step non-linear Boolean evolution via `vl-core` Four-Russians GF(2) powering without enumerating $2^n$ states.
 2. **`GEOMETRY-FIRST-002` Finite-Field Polynomial Carleman Lift**: Exhaustively certified degree-$d$ ($d \le 3$) monomial lift
@@ -9,6 +9,8 @@ Consolidates five exact/certified non-linear mechanisms across the research corp
 4. **`NOC-001` Observer-First Non-Linear SiLU/SwiGLU MLP Cut**: Pullback $b = D^\top a$ + Cauchy/L1 channel bounds
    deciding $\mathrm{sign}(\langle a, u + D(\mathrm{SiLU}(Gx)\odot Px)\rangle)$ while skipping uninformative channels.
 5. **`SNC-001` / `COE-002` Exact Rational ReLU Hinge Compilation**: Piecewise-affine $\mathbb{Q}$ atlas -> 2-layer ReLU capsule.
+6. **`PFG-001` Exact Observable Polynomial Flow & Representation Revision**: Minimal polynomial $p(U)h = 0$ over $\mathcal{B}_n$,
+   jumping $t \ge 0$ in $O(r^2 \log(t+1))$ via $z^t \bmod p(z)$ and routing exponential-rank refusals to $\mathbb{Z}/2^n\mathbb{Z}$.
 """
 
 from __future__ import annotations
@@ -41,15 +43,49 @@ def anf_eval(poly: tuple[int, ...], state_bits: int) -> int:
     return acc
 
 
-def anf_mul(left: tuple[int, ...], right: tuple[int, ...], *, max_terms: int = 2048) -> tuple[int, ...]:
+def _normalize_anf_poly(poly: Sequence[int], width: int) -> tuple[int, ...]:
+    """Normalize an ANF polynomial over `F_2[x_0..x_{width-1}]/(x_i^2 - x_i)` with XOR cancellation and domain bounds."""
+    limit = 1 << width
+    acc: set[int] = set()
+    for raw_m in poly:
+        if type(raw_m) is bool or not isinstance(raw_m, int) or not (0 <= raw_m < limit):
+            raise NonlinearLiftRefused(f"ANF monomial bitmask {raw_m!r} outside [0, 2^{width}).")
+        m = int(raw_m)
+        if m in acc:
+            acc.remove(m)
+        else:
+            acc.add(m)
+    return tuple(sorted(acc))
+
+
+def anf_mul(
+    left: tuple[int, ...],
+    right: tuple[int, ...],
+    *,
+    max_terms: int = 2048,
+    max_pair_ops: int | None = None,
+) -> tuple[int, ...]:
+    total_pairs = len(left) * len(right)
+    pair_budget = max(max_terms * 64, 262_144) if max_pair_ops is None else max_pair_ops
+    if total_pairs > pair_budget:
+        raise NonlinearLiftRefused("Boolean ANF product exceeded pair-operation budget before expansion.")
     prod: set[int] = set()
+    remaining = total_pairs
     for a in left:
+        if a < 0:
+            raise NonlinearLiftRefused("Negative monomial bitmask in ANF product.")
         for b in right:
+            if b < 0:
+                raise NonlinearLiftRefused("Negative monomial bitmask in ANF product.")
+            remaining -= 1
             m = a | b  # x_i^2 == x_i in B_n
             if m in prod:
                 prod.remove(m)
             else:
                 prod.add(m)
+                # Exact lower bound: |P_final| >= |prod| - remaining, since each remaining pair removes <= 1 term!
+                if len(prod) - remaining > max_terms:
+                    raise NonlinearLiftRefused("Boolean ANF product exceeded monomial term budget.")
     if len(prod) > max_terms:
         raise NonlinearLiftRefused("Boolean ANF product exceeded monomial term budget.")
     return tuple(sorted(prod))
@@ -62,10 +98,14 @@ def anf_pullback(
     max_terms: int = 2048,
 ) -> tuple[int, ...]:
     """Compute exact ANF of `poly(T(x))` where bit `i` of `T(x)` has ANF `operator_anf_rows[i]`."""
+    width = len(operator_anf_rows)
+    limit = 1 << width
     res: set[int] = set()
     for mask in poly:
+        if type(mask) is bool or not isinstance(mask, int) or not (0 <= mask < limit):
+            raise NonlinearLiftRefused(f"ANF monomial bitmask {mask!r} outside [0, 2^{width}).")
         term: tuple[int, ...] = (0,)
-        bits = mask
+        bits = int(mask)
         while bits:
             lsb = bits & -bits
             idx = lsb.bit_length() - 1
@@ -100,14 +140,14 @@ class BooleanKoopmanLift:
     ) -> "BooleanKoopmanLift":
         if not (2 <= width <= 128) or not operators_anf or not observers_anf:
             raise NonlinearLiftRefused("Require width in 2..128 and non-empty operators/observers.")
-        ops_norm = tuple(
-            tuple(tuple(sorted(set(int(m) for m in row))) for row in op)
-            for op in operators_anf
-        )
-        for op in ops_norm:
+        for op in operators_anf:
             if len(op) != width:
                 raise NonlinearLiftRefused("Operator row count must equal state width.")
-        obs_norm = [tuple(sorted(set(int(m) for m in poly))) for poly in observers_anf]
+        ops_norm = tuple(
+            tuple(_normalize_anf_poly(row, width) for row in op)
+            for op in operators_anf
+        )
+        obs_norm = [_normalize_anf_poly(poly, width) for poly in observers_anf]
 
         # Incrementally close linear span over F_2 using echelon pivot map {msb_monomial: (basis_vec, coords_mask)}
         basis_list: list[tuple[int, ...]] = []
@@ -188,10 +228,12 @@ class BooleanKoopmanLift:
                 cm ^= pcm
         out_masks: list[int] = []
         for opoly in observers_anf:
-            rem = set(int(m) for m in opoly)
+            rem = set(_normalize_anf_poly(opoly, self.width))
             cm = 0
             while rem:
                 lead = max(rem)
+                if lead not in pivots:
+                    raise NonlinearLiftRefused("Requested observer polynomial lies outside Koopman basis span.")
                 ps, pcm = pivots[lead]
                 rem.symmetric_difference_update(ps)
                 cm ^= pcm
@@ -202,6 +244,8 @@ class BooleanKoopmanLift:
         self, op_index: int, state_bits: int, steps: int, observers_anf: Sequence[Sequence[int]]
     ) -> int:
         r"""Evaluate $O(T_{\text{op}}^{\text{steps}}(x))$ in $O(m^2 \log \text{steps})$ using `vl-core` Four-Russians GF(2)!"""
+        if steps < 0 or not (0 <= op_index < len(self.koopman_matrices)):
+            raise NonlinearLiftRefused("Require steps >= 0 and valid op_index.")
         m_dim = len(self.basis_anf)
         n_words = max(1, (m_dim + 63) // 64)
         w_pad = 64 * n_words
@@ -570,6 +614,11 @@ def evaluate_nonlinear_mlp_cut(
     import numpy as np
     xv = np.asarray(x, dtype=np.float64)
     uv = np.asarray(residual_u, dtype=np.float64)
+    expected_dim = len(compiled.readout_a)
+    if xv.shape != (expected_dim,) or uv.shape != (expected_dim,):
+        raise NonlinearLiftRefused("Input x or residual_u dimension mismatch in evaluate_nonlinear_mlp_cut.")
+    if not np.isfinite(xv).all() or not np.isfinite(uv).all() or not math.isfinite(numerical_guard):
+        raise NonlinearLiftRefused("Non-finite float in evaluate_nonlinear_mlp_cut.")
     x2 = float(np.linalg.norm(xv))
     xinf = float(np.max(np.abs(xv))) if len(xv) else 0.0
     g_bnd = np.minimum(compiled.g_l2 * x2, compiled.g_l1 * xinf)
@@ -779,8 +828,8 @@ class ObservablePolynomialFlow:
     ) -> "ObservablePolynomialFlow":
         if not (2 <= width <= 64) or len(operator_anf) != width or max_rank < 1:
             raise NonlinearLiftRefused("PFG-001 requires 2 <= width <= 64, len(operator_anf) == width, max_rank >= 1.")
-        op_norm = tuple(tuple(sorted(set(int(m) for m in row))) for row in operator_anf)
-        h_norm = tuple(sorted(set(int(m) for m in observer_anf)))
+        op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
+        h_norm = _normalize_anf_poly(observer_anf, width)
         if not h_norm:
             # Identically zero observer refused per PFG-001 non-triviality contract unless rank-1 zero
             raise NonlinearLiftRefused("Zero observer polynomial has rank 0; refused by PFG-001 contract.")
@@ -883,11 +932,13 @@ def route_observable_with_representation_revision(
             "route": "pfg001-observable-polynomial-flow",
         }
     except NonlinearLiftRefused as exc:
-        op_norm = tuple(tuple(sorted(set(int(m) for m in row))) for row in operator_anf)
+        if steps < 0 or len(operator_anf) != width:
+            raise
+        op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
+        obs_norm = _normalize_anf_poly(observer_anf, width)
         if op_norm == build_binary_increment_anf(width):
             mask_n = (1 << width) - 1
             jumped_state = (state_bits + steps) & mask_n
-            obs_norm = tuple(sorted(set(int(m) for m in observer_anf)))
             return {
                 "obstruction_reason": str(exc),
                 "result": anf_eval(obs_norm, jumped_state),

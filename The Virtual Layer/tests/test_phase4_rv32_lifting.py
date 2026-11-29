@@ -81,6 +81,35 @@ def test_rv32im_elf_differential_lifting_affine_and_f2() -> None:
     assert f2_lift.last_lift_status == "LIFTED_F2_LINEAR"
     assert f2_lift.work_units < f2_step.work_units
 
+    # 3. Counter wraparound edge case: cnt_reg == 0 on loop entry executes 2^32 iterations via 1 step + (2^32 - 1) lift!
+    elf_wrap0 = build_rv32_elf([
+        rv_enc_i(0x13, 10, 0, 0, 11),         # a0 = 11
+        rv_enc_i(0x13, 5, 0, 0, 0),           # t0 = 0 -> wraps to 0xFFFFFFFF after 1st body!
+        rv_enc_i(0x13, 10, 0, 10, 3),         # loop: a0 += 3 (mod 2^32); after 2^32 iters, 3 * 2^32 == 0 (mod 2^32) -> a0 == 11!
+        rv_enc_i(0x13, 5, 0, 5, -1),          # t0 -= 1
+        rv_enc_b(0x63, 1, 5, 0, -8),          # bne t0, x0, loop
+        rv_enc_i(0x13, 17, 0, 0, 93),
+        0x00000073,
+    ])
+    rep_wrap = Rv32Machine(elf_wrap0).run(enable_lifting=True)
+    assert rep_wrap.registers[10] == 11
+    assert rep_wrap.registers[5] == 0
+    assert rep_wrap.lifts_applied == 1
+    assert rep_wrap.insn_retired == (1 << 32) * 3 + 4
+
+    # 4. Signed RV32M DIV/REM truncation-toward-zero & overflow edge cases
+    elf_div = build_rv32_elf([
+        rv_enc_i(0x13, 10, 0, 0, -7),         # a0 = -7
+        rv_enc_i(0x13, 11, 0, 0, 3),          # a1 = 3
+        rv_enc_r(0x33, 12, 4, 10, 11, 0x01),  # div a2, a0, a1 -> -2 (0xFFFFFFFE)
+        rv_enc_r(0x33, 13, 6, 10, 11, 0x01),  # rem a3, a0, a1 -> -1 (0xFFFFFFFF)
+        rv_enc_i(0x13, 17, 0, 0, 93),
+        0x00000073,
+    ])
+    rep_div = Rv32Machine(elf_div).run(enable_lifting=False)
+    assert rep_div.registers[12] == 0xFFFF_FFFE
+    assert rep_div.registers[13] == 0xFFFF_FFFF
+
 
 def test_rv32im_negative_controls_nonaffine_mul_and_mixed_ring() -> None:
     """Negative Control: Loops containing `MULR` or mixed `Z/2^32Z`+`F_2` operations MUST refuse lifting
@@ -144,6 +173,12 @@ def test_sparse_clock_and_ropool_cow_semantics() -> None:
     assert pool.cow_splits == 1
     assert pool.read_u32(p_parent, 16) == 0xCAFE_BABE
     assert pool.read_u32(p_child, 16) == 0xDEAD_BEEF
+
+    import pytest
+    with pytest.raises(ValueError):
+        SparseClock(period_m=64, base_a=5, base_b=3, exceptions={64: (1, 1)})
+    with pytest.raises(ValueError):
+        pool.write_u32(p_child, 4094, 1)  # Crosses 4 KiB page boundary!
 
 
 def test_c11_and_qemu_multiboot_when_linux_toolchain_present() -> None:

@@ -1576,7 +1576,18 @@ pub unsafe extern "C" fn vl_online_flash_merge_f64(
         let mb = m_b[q];
         let la = l_a[q];
         let lb = l_b[q];
-        if (ma.is_nan() || mb.is_nan()) || la < 0.0 || lb < 0.0 || !la.is_finite() || !lb.is_finite() {
+        if ma.is_nan()
+            || mb.is_nan()
+            || ma == f64::INFINITY
+            || mb == f64::INFINITY
+            || la < 0.0
+            || lb < 0.0
+            || !la.is_finite()
+            || !lb.is_finite()
+        {
+            return -2;
+        }
+        if (ma == f64::NEG_INFINITY && la != 0.0) || (mb == f64::NEG_INFINITY && lb != 0.0) {
             return -2;
         }
         if lb == 0.0 && mb == f64::NEG_INFINITY {

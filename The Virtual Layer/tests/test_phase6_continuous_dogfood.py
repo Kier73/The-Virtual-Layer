@@ -88,6 +88,12 @@ def test_isolated_fault_domains_sheaf_quarantine_and_adversarial_suite(tmp_path:
     voters = sys_rt.healthy_quorum_voters()
     assert "peer-5" not in voters and len(voters) == 3
 
+    sys_obs = ContinuousVirtualSystem()
+    q_obs = sys_obs.audit_and_quarantine_peer_observations(
+        {"peer-1": 42, "peer-2": 42, "peer-3": 42, "peer-4": 42, "peer-5": 999}
+    )
+    assert q_obs == ("peer-5",)
+
     # Adversarial 1: Tampered M1 page
     ps = PageSpace()
     pdg = ps.put_page(b"clean-page")

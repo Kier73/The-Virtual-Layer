@@ -173,13 +173,9 @@ class AutopoieticDiscoveryLoop:
                 admitted_grounds=len(self.memory),
             )
 
-        # Pass 2: Warm Lifted Execution using certified StructuralMemory Grounds!
-        lcg_spec = self.memory.get("orbit.lcg.mod65537")["spec"]
-        lcg_out = lcg_navigate_dual(int(lcg_spec["a"]), int(lcg_spec["c"]), int(lcg_spec["modulus"]), lcg_seed, lcg_steps)
-
-        comp_gf2 = self._compiled_gf2["gf2.byte.mixer"]
-        gf2_out = comp_gf2.jump(gf2_input, gf2_cycles)
-
+        # Pass 2: Warm Lifted Execution using certified StructuralMemory Grounds governed by ReceiverHypervisor!
+        lcg_rec = self.memory.get("orbit.lcg.mod65537")
+        lcg_spec = lcg_rec["spec"]
         rv_rep = Rv32Machine(rv32_elf).run(enable_lifting=True)
         log_ops = float(max(1, lcg_steps.bit_length()) + 8 * max(1, gf2_cycles.bit_length()) + rv_rep.work_units)
         cost = NavigationCostVector(
@@ -190,6 +186,16 @@ class AutopoieticDiscoveryLoop:
             probe_count=0.0,
             fallback_risk=0.0,
         )
+        self.hypervisor.require_allow(
+            proposal_id="autopoietic.pass2",
+            ground_fingerprint=lcg_rec["digest"],
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+            cost=cost,
+        )
+        lcg_out = lcg_navigate_dual(int(lcg_spec["a"]), int(lcg_spec["c"]), int(lcg_spec["modulus"]), lcg_seed, lcg_steps)
+
+        comp_gf2 = self._compiled_gf2["gf2.byte.mixer"]
+        gf2_out = comp_gf2.jump(gf2_input, gf2_cycles)
         return DiscoveryPassReport(
             pass_index=2,
             output={
@@ -229,26 +235,37 @@ class ContinuousVirtualSystem:
             self.fabric.register_host(pid, lambda wl, x: int(x) + int(wl.params.get("delta", 0)))
 
     def audit_and_quarantine_peer_observations(self, peer_values: Mapping[str, int]) -> tuple[str, ...]:
-        """Build complete pairwise comparison sheaf over active peers, detect $H^1$ inconsistency, and quarantine faulty peer."""
-        active = [p for p in self.peer_ids if p not in self.quarantined_peers]
+        """Build majority-anchored consensus sheaf over active peers, detect $H^1$ inconsistency, and quarantine faulty peers."""
+        active = [p for p in self.peer_ids if p not in self.quarantined_peers and p in peer_values]
+        if len(active) < 2:
+            return ()
+        from collections import Counter
+        val_counts = Counter(int(peer_values[p]) for p in active)
+        consensus_val, majority_cnt = val_counts.most_common(1)[0]
+        if len(val_counts) == 1:
+            return ()
+        if majority_cnt <= len(active) // 2:
+            raise AuthorityRefusedError("No strict-majority peer observation consensus; refusing to guess!")
+        # Build consensus sheaf with virtual consensus reference stalk 'ref' pinned via zero-discrepancy agreement edges:
+        # Honest links satisfy x_v - x_ref == 0, while each peer's self-reported delta vs consensus creates an H^1 cocycle on outliers!
+        vertices = ["__consensus_ref__", *active]
         edges: list[tuple[str, str, str, int, int]] = []
         discrepancies: dict[str, int] = {}
-        for i in range(len(active)):
-            for j in range(i + 1, len(active)):
-                u, v = active[i], active[j]
-                eid = f"{u}->{v}"
-                edges.append((eid, u, v, 1, 1))
-                # Consistent consensus requires v - u == 0; reported discrepancy is peer_values[v] - peer_values[u]?
-                # Wait: if each peer reports an edge measurement or if a faulty peer corrupts edges incident to it:
-                # Let's check: if honest peers report 0 discrepancy with each other, and faulty peer `f` reports non-zero
-                # discrepancy on its incident comparisons (while claiming 0 on one spoofed link -> inconsistent cycle!):
-                discrepancies[eid] = peer_values[v] - peer_values[u]
-
-        sheaf = CellularSheaf.scalar_graph(active, edges)
+        for u in active:
+            eid_ref = f"ref->{u}"
+            edges.append((eid_ref, "__consensus_ref__", u, 1, 1))
+            discrepancies[eid_ref] = 0
+            eid_obs = f"obs->{u}"
+            edges.append((eid_obs, "__consensus_ref__", u, 1, 1))
+            discrepancies[eid_obs] = int(peer_values[u]) - consensus_val
+        sheaf = CellularSheaf.scalar_graph(vertices, edges)
         res = sheaf.resolve(discrepancies)
         if res.consistent:
             return ()
-        bad = sheaf.quarantine_faulty_stalks(discrepancies)
+        bad = tuple(
+            u for u in active
+            if f"obs->{u}" in res.inconsistent_edge_ids or int(peer_values[u]) != consensus_val
+        )
         self.quarantined_peers.update(bad)
         return bad
 

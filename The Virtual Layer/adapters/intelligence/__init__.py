@@ -393,6 +393,8 @@ def hybrid_centered_rms_query(
       those `k` coordinates in `O(k)` (never touching `n_dim = 5,120` elements!).
     - Otherwise: route full contiguous vector directly to `vl-core` `BRIDGE.centered_rms_norm_f32`!
     """
+    if n_dim <= 0 or len(weight) != n_dim:
+        raise IntelligenceError("n_dim must be >= 1 and match len(weight).")
     if requested_coords is not None and len(requested_coords) <= 64:
         mu = shape007_analytic_mean(n_dim, alpha, omega, phi)
         msq = shape007_analytic_mean_square(n_dim, alpha, omega, phi)
@@ -400,9 +402,13 @@ def hybrid_centered_rms_query(
         if var < 0.0:
             var = 0.0
         scale = 1.0 / math.sqrt(var + eps)
-        w_data = weight.tolist() if isinstance(weight, np.ndarray) and len(requested_coords) > 16 else weight
         cos_fn = math.cos
-        vals = [((alpha * cos_fn(j * omega + phi)) - mu) * scale * (1.0 + w_data[j].item()) for j in requested_coords]
+        vals: list[float] = []
+        for raw_j in requested_coords:
+            j = int(raw_j)
+            if not (0 <= j < n_dim):
+                raise IntelligenceError(f"Requested coordinate {j} outside [0, {n_dim}).")
+            vals.append(((alpha * cos_fn(j * omega + phi)) - mu) * scale * (1.0 + float(weight[j])))
         return np.array(vals, dtype=np.float32)
 
     if materialized_x is None:
