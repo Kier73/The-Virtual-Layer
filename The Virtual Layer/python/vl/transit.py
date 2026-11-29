@@ -10,7 +10,7 @@ r"""Comm-to-Compute & Streaming Transit Substrates (`vl.transit`):
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import ctypes
 from dataclasses import dataclass
 import math

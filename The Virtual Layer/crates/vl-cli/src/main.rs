@@ -18,8 +18,20 @@ fn main() {
         "selftest" => {
             let dg = sha256_bytes(b"The Virtual Layer");
             let dom = domain_sha256_bytes(b"vl.cli.selftest.v1", b"ok").expect("domain digest");
-            let y1 = lcg_jump_monoid_u64(6364136223846793005, 1442695040888963407, (1u64 << 61) - 1, 7, 1_000_000_000_000);
-            let y2 = lcg_jump_matrix_u64(6364136223846793005, 1442695040888963407, (1u64 << 61) - 1, 7, 1_000_000_000_000);
+            let y1 = lcg_jump_monoid_u64(
+                6364136223846793005,
+                1442695040888963407,
+                (1u64 << 61) - 1,
+                7,
+                1_000_000_000_000,
+            );
+            let y2 = lcg_jump_matrix_u64(
+                6364136223846793005,
+                1442695040888963407,
+                (1u64 << 61) - 1,
+                7,
+                1_000_000_000_000,
+            );
             assert_eq!(y1, y2, "dual derivation mismatch");
             let sh = reversible_shear_jump_u32(0xCAFE_1234, 0x0005_0000, 100_000).expect("shear");
             let sh_back = reversible_shear_jump_u32(sh, 0x0005_0000, -100_000).expect("inv shear");
@@ -38,10 +50,10 @@ fn main() {
             let mut ops = Vec::with_capacity(512);
             for round in 0..2u32 {
                 for i in 0..64u32 {
-                    ops.push(0 | (i << 8) | (((i + 7 + round * 11) % 64) << 16)); // xor
-                    ops.push(2 | (i << 8) | ((((i + round) % 7) + 1) << 16));     // rotl
-                    ops.push(1 | (i << 8) | (((i * 29 + 13 + round) & 0xFF) << 16)); // xor_const
-                    ops.push(0 | (i << 8) | (((i + 31) % 64) << 16));             // xor
+                    ops.push((i << 8) | (((i + 7 + round * 11) % 64) << 16)); // opcode 0 = xor
+                    ops.push(2 | (i << 8) | ((((i + round) % 7) + 1) << 16)); // opcode 2 = rotl
+                    ops.push(1 | (i << 8) | (((i * 29 + 13 + round) & 0xFF) << 16)); // opcode 1 = xor_const
+                    ops.push((i << 8) | (((i + 31) % 64) << 16)); // opcode 0 = xor
                 }
             }
             // Compile symbolic (A_cols, b) directly by probing basis bits via gf2_byte_program_exec!
@@ -59,14 +71,15 @@ fn main() {
                 let mut probe_out = [0u8; 64];
                 gf2_byte_program_exec(&ops, &probe_in, 1, &mut probe_out);
                 for u in 0..8 {
-                    let word = u64::from_le_bytes(probe_out[8 * u..8 * (u + 1)].try_into().unwrap());
+                    let word =
+                        u64::from_le_bytes(probe_out[8 * u..8 * (u + 1)].try_into().unwrap());
                     a_cols[j * n_words + u] = word ^ b[u];
                 }
             }
 
             let mut seed_bytes = [0u8; 64];
-            for i in 0..64 {
-                seed_bytes[i] = ((i * 19 + 5) & 0xFF) as u8;
+            for (i, slot) in seed_bytes.iter_mut().enumerate() {
+                *slot = ((i * 19 + 5) & 0xFF) as u8;
             }
             let mut x0 = [0u64; 8];
             for u in 0..8 {

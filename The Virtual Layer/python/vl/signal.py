@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
 import math
-from typing import Any, Generic, Mapping, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import Any, Generic, Mapping, Protocol, TypeVar, runtime_checkable
 
 from vl.canonical import domain_digest
 from vl.ground import VirtualGroundSpec

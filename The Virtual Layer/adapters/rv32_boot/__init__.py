@@ -15,7 +15,6 @@ import bisect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import struct
-from typing import Any
 
 from vl.accel import BRIDGE
 from vl.canonical import sha256_hex

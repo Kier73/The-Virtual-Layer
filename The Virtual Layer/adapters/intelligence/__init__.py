@@ -19,7 +19,7 @@ import numpy as np
 
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, PageSpace, ReceiverHypervisor
-from vl.canonical import domain_digest, parse_strict_json
+from vl.canonical import parse_strict_json
 from vl.ground import NavigationCostVector
 from vl.transit import OnlineFlashStreamState
 from vl.triad import EpistemicStatus

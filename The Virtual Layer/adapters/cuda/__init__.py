@@ -217,5 +217,11 @@ class CudaKernelBridge:
             raise ValueError(f"vl_cuda_online_flash_reduce_f32 failed (rc={rc}).")
         return out
 
+    def release_arena(self) -> None:
+        if self.available and self._lib is not None:
+            rc = self._lib.vl_cuda_release_arena()
+            if rc != 0:
+                raise RuntimeError(f"vl_cuda_release_arena failed (rc={rc}).")
+
 
 CUDA_BRIDGE = CudaKernelBridge()

@@ -40,8 +40,20 @@ pub extern "C" fn vl_wasm_k3_eval(op: u32, a: u32, b: u32) -> u32 {
     }
     match op {
         0 => 2 - a,
-        1 => if a < b { a } else { b },
-        2 => if a > b { a } else { b },
+        1 => {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        2 => {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
         _ => 255,
     }
 }
@@ -82,6 +94,13 @@ pub extern "C" fn vl_wasm_reversible_shear_u32(x: u32, k: u32, steps: i64) -> i6
     ((x as u64).wrapping_add(delta) as u32) as i64
 }
 
+/// Compute the FIPS 180-4 SHA-256 digest of the first `len` bytes (`len <= 65536`)
+/// in `SCRATCH_IN` and write the 32-byte big-endian digest into `SCRATCH_OUT`.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution while no
+/// concurrent mutable references to `SCRATCH_IN` or `SCRATCH_OUT` exist.
 #[no_mangle]
 pub unsafe extern "C" fn vl_wasm_sha256(len: usize) -> i32 {
     if len > 65536 {
@@ -89,8 +108,8 @@ pub unsafe extern "C" fn vl_wasm_sha256(len: usize) -> i32 {
     }
     let data = core::slice::from_raw_parts(core::ptr::addr_of!(SCRATCH_IN) as *const u8, len);
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut blk = [0u8; 64];
     let mut pos = 0usize;
@@ -100,16 +119,12 @@ pub unsafe extern "C" fn vl_wasm_sha256(len: usize) -> i32 {
         pos += 64;
     }
     let rem = len - pos;
-    for slot in &mut blk {
-        *slot = 0;
-    }
+    blk.fill(0);
     blk[..rem].copy_from_slice(&data[pos..len]);
     blk[rem] = 0x80;
     if rem + 1 > 56 {
         compress(&mut h, &blk);
-        for slot in &mut blk {
-            *slot = 0;
-        }
+        blk.fill(0);
     }
     let bit_len = (len as u64).wrapping_mul(8);
     blk[56..64].copy_from_slice(&bit_len.to_be_bytes());

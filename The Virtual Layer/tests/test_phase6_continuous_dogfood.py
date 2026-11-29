@@ -21,7 +21,7 @@ from vl.authority import (
     ReceiverHypervisor,
 )
 from vl.canonical import Ed25519Keypair
-from vl.compiler import ProofProducingEGraph, RewriteRule
+from vl.compiler import ProofProducingEGraph
 from vl.continuous import (
     AutopoieticDiscoveryLoop,
     ContinuousVirtualSystem,

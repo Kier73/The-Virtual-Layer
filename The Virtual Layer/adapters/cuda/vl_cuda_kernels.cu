@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 #include <math.h>
+#include <mutex>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -186,7 +187,10 @@ static bool has_nan_or_posinf_f32(const float* buf, size_t n) {
     return false;
 }
 
-// Persistent 256-byte-aligned device scratch arena avoiding repeated micro-call cudaMalloc/cudaFree overhead
+// Persistent 256-byte-aligned device scratch arena avoiding repeated micro-call cudaMalloc/cudaFree overhead.
+// Guarded by g_arena_mutex across arena sizing, H2D transfer, kernel execution, sync, and D2H copy
+// so concurrent multi-threaded callers into CUDA_BRIDGE cannot race or corrupt shared device memory.
+static std::mutex g_arena_mutex;
 static uint8_t* g_arena_ptr = nullptr;
 static size_t g_arena_cap = 0;
 
@@ -194,7 +198,8 @@ static size_t align256(size_t n) {
     return (n + 255u) & ~((size_t)255u);
 }
 
-static uint8_t* ensure_device_arena(size_t total_bytes) {
+// Caller MUST hold g_arena_mutex and have bound device 0 via cudaSetDevice(0).
+static uint8_t* ensure_device_arena_locked(size_t total_bytes) {
     if (total_bytes <= g_arena_cap && g_arena_ptr != nullptr) {
         return g_arena_ptr;
     }
@@ -212,7 +217,9 @@ static uint8_t* ensure_device_arena(size_t total_bytes) {
 }
 
 VL_CUDA_EXPORT int32_t vl_cuda_release_arena(void) {
+    std::lock_guard<std::mutex> lock(g_arena_mutex);
     if (g_arena_ptr != nullptr) {
+        cudaSetDevice(0);
         cudaFree(g_arena_ptr);
         g_arena_ptr = nullptr;
         g_arena_cap = 0;
@@ -261,7 +268,10 @@ VL_CUDA_EXPORT int32_t vl_cuda_tiled_matmul_f32(
     size_t bytesC = M * N * sizeof(float);
     size_t offB = align256(bytesA);
     size_t offC = offB + align256(bytesB);
-    uint8_t* base = ensure_device_arena(offC + align256(bytesC));
+
+    std::lock_guard<std::mutex> lock(g_arena_mutex);
+    if (cudaSetDevice(0) != cudaSuccess) return -3;
+    uint8_t* base = ensure_device_arena_locked(offC + align256(bytesC));
     if (!base) return -3;
 
     float* d_A = (float*)base;
@@ -301,7 +311,10 @@ VL_CUDA_EXPORT int32_t vl_cuda_rms_norm_f32(
     size_t bytes_w = cols * sizeof(float);
     size_t off_w = align256(bytes_x);
     size_t off_out = off_w + align256(bytes_w);
-    uint8_t* base = ensure_device_arena(off_out + align256(bytes_x));
+
+    std::lock_guard<std::mutex> lock(g_arena_mutex);
+    if (cudaSetDevice(0) != cudaSuccess) return -3;
+    uint8_t* base = ensure_device_arena_locked(off_out + align256(bytes_x));
     if (!base) return -3;
 
     float* d_x = (float*)base;
@@ -338,7 +351,10 @@ VL_CUDA_EXPORT int32_t vl_cuda_online_flash_reduce_f32(
     size_t b_out = Q * D * sizeof(float);
     size_t off_val = align256(b_sc);
     size_t off_out = off_val + align256(b_val);
-    uint8_t* base = ensure_device_arena(off_out + align256(b_out));
+
+    std::lock_guard<std::mutex> lock(g_arena_mutex);
+    if (cudaSetDevice(0) != cudaSuccess) return -3;
+    uint8_t* base = ensure_device_arena_locked(off_out + align256(b_out));
     if (!base) return -3;
 
     float* d_sc = (float*)base;

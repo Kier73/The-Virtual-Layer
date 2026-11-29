@@ -31,12 +31,18 @@ pub struct Sha256State {
     total_bytes: u64,
 }
 
+impl Default for Sha256State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256State {
     pub const fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -174,17 +180,34 @@ pub fn domain_sha256_bytes(domain: &[u8], payload: &[u8]) -> Result<[u8; 32], i3
     Ok(st.finalize())
 }
 
+/// Compute the 32-byte FIPS 180-4 SHA-256 digest over `len` bytes at `data_ptr`.
+///
+/// # Safety
+///
+/// `out32_ptr` must be non-null and valid for 32 writable bytes. When `len > 0`, `data_ptr`
+/// must be non-null, valid for `len` readable bytes, and disjoint from `out32_ptr..out32_ptr+32`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_sha256(data_ptr: *const u8, len: usize, out32_ptr: *mut u8) -> i32 {
     if out32_ptr.is_null() || (len > 0 && data_ptr.is_null()) {
         return -1;
     }
-    let data = if len > 0 { slice::from_raw_parts(data_ptr, len) } else { &[] };
+    let data = if len > 0 {
+        slice::from_raw_parts(data_ptr, len)
+    } else {
+        &[]
+    };
     let digest = sha256_bytes(data);
     slice::from_raw_parts_mut(out32_ptr, 32).copy_from_slice(&digest);
     0
 }
 
+/// Compute the domain-separated SHA-256 digest `SHA256(domain || 0x00 || payload)`.
+///
+/// # Safety
+///
+/// `out32_ptr` must be valid for 32 writable bytes, `domain_ptr` must be valid for `domain_len`
+/// readable bytes, and when `payload_len > 0`, `payload_ptr` must be valid for `payload_len`
+/// readable bytes. `out32_ptr` must not alias input slices.
 #[no_mangle]
 pub unsafe extern "C" fn vl_domain_sha256(
     domain_ptr: *const u8,
@@ -230,7 +253,11 @@ pub const fn k3_and(a: u8, b: u8) -> u8 {
     if a > 2 || b > 2 {
         return 255;
     }
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 #[inline]
@@ -238,7 +265,11 @@ pub const fn k3_or(a: u8, b: u8) -> u8 {
     if a > 2 || b > 2 {
         return 255;
     }
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 #[no_mangle]
@@ -331,6 +362,11 @@ pub extern "C" fn vl_lcg_jump_u64(a: u64, c: u64, modulus: u64, x0: u64, steps: 
     lcg_jump_monoid_u64(a, c, modulus, x0, steps)
 }
 
+/// Dual-derivation LCG jump cross-checking affine monoid squaring against homogeneous 2x2 matrix squaring.
+///
+/// # Safety
+///
+/// When non-null, `out_ptr` must be properly aligned and valid for writing one `u64`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_lcg_jump_dual_u64(
     a: u64,
@@ -373,6 +409,11 @@ pub const fn reversible_shear_jump_u32(x: u32, k: u32, steps: i64) -> Result<u32
     Ok((x as u64).wrapping_add(delta) as u32)
 }
 
+/// Evaluate `steps` iterations (forward or inverse) of the bijective Word32 cubic shear `E_k`.
+///
+/// # Safety
+///
+/// When non-null, `out_ptr` must be properly aligned and valid for writing one `u32`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_reversible_shear_jump_u32(
     x: u32,
@@ -416,8 +457,8 @@ pub fn gf2_transpose_u64(src: &[u64], n_words: usize, dst: &mut [u64]) -> i32 {
         let row = &src[i * n_words..(i + 1) * n_words];
         let i_word = i >> 6;
         let i_mask = 1u64 << (i & 63);
-        for u in 0..n_words {
-            let mut bits = row[u];
+        for (u, &row_word) in row.iter().enumerate().take(n_words) {
+            let mut bits = row_word;
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 let j = (u << 6) + b;
@@ -432,8 +473,8 @@ pub fn gf2_transpose_u64(src: &[u64], n_words: usize, dst: &mut [u64]) -> i32 {
 #[inline]
 fn gf2_apply_col_major(a_cols: &[u64], b: &[u64], x: &[u64], n_words: usize, out: &mut [u64]) {
     out[..n_words].copy_from_slice(&b[..n_words]);
-    for u in 0..n_words {
-        let mut bits = x[u];
+    for (u, &x_word) in x.iter().enumerate().take(n_words) {
+        let mut bits = x_word;
         let base_j = u << 6;
         while bits != 0 {
             let tz = bits.trailing_zeros() as usize;
@@ -526,7 +567,7 @@ unsafe fn gf2_compose_w8_avx2(
     let mut lut_lo = [[zero; 16]; 16];
     let mut lut_hi = [[zero; 16]; 16];
 
-    for word_idx in 0..8usize {
+    for (word_idx, &bw) in b1.iter().enumerate() {
         for nib in 0..16usize {
             let base_col = (word_idx << 6) + (nib << 2);
             let tbl_lo = lut_lo.get_unchecked_mut(nib);
@@ -564,7 +605,6 @@ unsafe fn gf2_compose_w8_avx2(
             _mm256_storeu_si256(p.add(1), acc_hi);
         }
 
-        let bw = b1[word_idx];
         if bw != 0 {
             let ob_ptr = out_b.as_mut_ptr() as *mut __m256i;
             let mut acc_lo = _mm256_loadu_si256(ob_ptr);
@@ -712,7 +752,11 @@ pub fn gf2_operator_pow_col_major(
     }
     let w = 64 * n_words;
     let mat_len = w * n_words;
-    if a_cols.len() < mat_len || out_cols.len() < mat_len || b.len() < n_words || out_b.len() < n_words {
+    if a_cols.len() < mat_len
+        || out_cols.len() < mat_len
+        || b.len() < n_words
+        || out_b.len() < n_words
+    {
         return -1;
     }
     if steps == 0 {
@@ -734,7 +778,11 @@ pub fn gf2_operator_pow_col_major(
     }
 
     let mut stack_tmp = [0u64; 512 * 8];
-    let mut heap_tmp = if mat_len > 512 * 8 { vec![0u64; mat_len] } else { Vec::new() };
+    let mut heap_tmp = if mat_len > 512 * 8 {
+        vec![0u64; mat_len]
+    } else {
+        Vec::new()
+    };
     let tmp_a: &mut [u64] = if mat_len <= 512 * 8 {
         &mut stack_tmp[..mat_len]
     } else {
@@ -771,6 +819,13 @@ pub fn gf2_operator_pow_col_major(
     0
 }
 
+/// Compute `(A^{(steps)}, b^{(steps)})` over `F_2^(64 * n_words)` in column-major layout.
+///
+/// # Safety
+///
+/// For `1 <= n_words <= 16`, `a_cols_ptr` and `out_cols_ptr` must be valid for
+/// `64 * n_words * n_words` aligned `u64` elements, `b_ptr` and `out_b_ptr` must be valid for
+/// `n_words` aligned `u64` elements, and output pointers must not alias input slices or each other.
 #[no_mangle]
 pub unsafe extern "C" fn vl_gf2_operator_pow_u64(
     a_cols_ptr: *const u64,
@@ -810,7 +865,8 @@ pub fn gf2_affine_steps_col_major(
         return -2;
     }
     let w = 64 * n_words;
-    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words {
+    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words
+    {
         return -1;
     }
     let mut cur = [0u64; MAX_GF2_WORDS];
@@ -837,7 +893,8 @@ pub fn gf2_affine_pow_col_major(
         return -2;
     }
     let w = 64 * n_words;
-    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words {
+    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words
+    {
         return -1;
     }
     if steps == 0 {
@@ -852,8 +909,16 @@ pub fn gf2_affine_pow_col_major(
     let mat_len = w * n_words;
     let mut stack_cur = [0u64; 512 * 8];
     let mut stack_nxt = [0u64; 512 * 8];
-    let mut heap_cur = if mat_len > 512 * 8 { vec![0u64; mat_len] } else { Vec::new() };
-    let mut heap_nxt = if mat_len > 512 * 8 { vec![0u64; mat_len] } else { Vec::new() };
+    let mut heap_cur = if mat_len > 512 * 8 {
+        vec![0u64; mat_len]
+    } else {
+        Vec::new()
+    };
+    let mut heap_nxt = if mat_len > 512 * 8 {
+        vec![0u64; mat_len]
+    } else {
+        Vec::new()
+    };
     let mut cur_a: &mut [u64] = if mat_len <= 512 * 8 {
         &mut stack_cur[..mat_len]
     } else {
@@ -945,6 +1010,12 @@ pub fn gf2_byte_program_exec(ops: &[u32], initial: &[u8], cycles: u64, out: &mut
     0
 }
 
+/// Execute `cycles` iterations of a packed byte-program over `size_bytes` (`1..=128`) bytes.
+///
+/// # Safety
+///
+/// When `n_ops > 0`, `ops_ptr` must be valid for `n_ops` aligned `u32` instructions.
+/// `initial_ptr` and `out_ptr` must be valid for `size_bytes` readable/writable bytes and must not alias.
 #[no_mangle]
 pub unsafe extern "C" fn vl_gf2_byte_program_exec(
     ops_ptr: *const u32,
@@ -960,12 +1031,22 @@ pub unsafe extern "C" fn vl_gf2_byte_program_exec(
     if size_bytes == 0 || size_bytes > 128 {
         return -2;
     }
-    let ops = if n_ops > 0 { slice::from_raw_parts(ops_ptr, n_ops) } else { &[] };
+    let ops = if n_ops > 0 {
+        slice::from_raw_parts(ops_ptr, n_ops)
+    } else {
+        &[]
+    };
     let initial = slice::from_raw_parts(initial_ptr, size_bytes);
     let out = slice::from_raw_parts_mut(out_ptr, size_bytes);
     gf2_byte_program_exec(ops, initial, cycles, out)
 }
 
+/// Transpose a `(64 * n_words) x (64 * n_words)` GF(2) bit-matrix between row-major and column-major.
+///
+/// # Safety
+///
+/// For `1 <= n_words <= 16`, `src_ptr` and `dst_ptr` must be valid for `64 * n_words * n_words`
+/// aligned `u64` elements and must not overlap.
 #[no_mangle]
 pub unsafe extern "C" fn vl_gf2_transpose_u64(
     src_ptr: *const u64,
@@ -986,6 +1067,13 @@ pub unsafe extern "C" fn vl_gf2_transpose_u64(
     )
 }
 
+/// Execute `steps` iterative applications of `x <- A*x ^ b` over `F_2^(64 * n_words)`.
+///
+/// # Safety
+///
+/// For `1 <= n_words <= 16`, `a_cols_ptr` must be valid for `64 * n_words * n_words` aligned `u64`s,
+/// `b_ptr`, `x0_ptr`, and `out_ptr` must be valid for `n_words` aligned `u64`s, and `out_ptr`
+/// must not alias input slices.
 #[no_mangle]
 pub unsafe extern "C" fn vl_gf2_affine_steps_u64(
     a_cols_ptr: *const u64,
@@ -1012,6 +1100,13 @@ pub unsafe extern "C" fn vl_gf2_affine_steps_u64(
     )
 }
 
+/// Evaluate `(A, b)^steps (x0)` over `F_2^(64 * n_words)` via Four-Russians binary squaring.
+///
+/// # Safety
+///
+/// For `1 <= n_words <= 16`, `a_cols_ptr` must be valid for `64 * n_words * n_words` aligned `u64`s,
+/// `b_ptr`, `x0_ptr`, and `out_ptr` must be valid for `n_words` aligned `u64`s, and `out_ptr`
+/// must not alias input slices.
 #[no_mangle]
 pub unsafe extern "C" fn vl_gf2_affine_pow_u64(
     a_cols_ptr: *const u64,
@@ -1043,7 +1138,14 @@ pub unsafe extern "C" fn vl_gf2_affine_pow_u64(
 // ============================================================================
 
 #[inline]
-fn rms_norm_f32_scalar(rows: usize, cols: usize, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> i32 {
+fn rms_norm_f32_scalar(
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) -> i32 {
     let mut w_check = 0.0_f32;
     for &wv in w {
         w_check += wv * 0.0_f32;
@@ -1068,7 +1170,11 @@ fn rms_norm_f32_scalar(rows: usize, cols: usize, x: &[f32], w: &[f32], eps: f32,
             return -2;
         }
         let denom = (sum_sq * inv_cols + eps64).sqrt();
-        let scale = if denom > 0.0 { (1.0_f64 / denom) as f32 } else { 0.0_f32 };
+        let scale = if denom > 0.0 {
+            (1.0_f64 / denom) as f32
+        } else {
+            0.0_f32
+        };
         let mut out_check = 0.0_f32;
         for c in 0..cols {
             let y = (row_in[c] * scale) * w[c];
@@ -1084,7 +1190,14 @@ fn rms_norm_f32_scalar(rows: usize, cols: usize, x: &[f32], w: &[f32], eps: f32,
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn rms_norm_f32_avx2(rows: usize, cols: usize, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> i32 {
+unsafe fn rms_norm_f32_avx2(
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) -> i32 {
     use core::arch::x86_64::*;
 
     let mut w_nan_acc = _mm256_setzero_ps();
@@ -1138,7 +1251,8 @@ unsafe fn rms_norm_f32_avx2(rows: usize, cols: usize, x: &[f32], w: &[f32], eps:
         }
         let mut lanes = [0.0f32; 8];
         _mm256_storeu_ps(lanes.as_mut_ptr(), sum_vec);
-        let mut sum_sq = ((lanes[0] as f64 + lanes[1] as f64) + (lanes[2] as f64 + lanes[3] as f64))
+        let mut sum_sq = ((lanes[0] as f64 + lanes[1] as f64)
+            + (lanes[2] as f64 + lanes[3] as f64))
             + ((lanes[4] as f64 + lanes[5] as f64) + (lanes[6] as f64 + lanes[7] as f64));
         while c < cols {
             let v = *row_ptr.add(c) as f64;
@@ -1150,7 +1264,11 @@ unsafe fn rms_norm_f32_avx2(rows: usize, cols: usize, x: &[f32], w: &[f32], eps:
         }
 
         let denom = (sum_sq * inv_cols + eps64).sqrt();
-        let scale = if denom > 0.0 { (1.0_f64 / denom) as f32 } else { 0.0_f32 };
+        let scale = if denom > 0.0 {
+            (1.0_f64 / denom) as f32
+        } else {
+            0.0_f32
+        };
         let vscale = _mm256_set1_ps(scale);
         let mut out_nan_acc = _mm256_setzero_ps();
 
@@ -1186,6 +1304,11 @@ unsafe fn rms_norm_f32_avx2(rows: usize, cols: usize, x: &[f32], w: &[f32], eps:
 }
 
 /// Contiguous row-wise FP32 RMSNorm with AVX2+FMA dispatch and zero-branch inner loops.
+///
+/// # Safety
+///
+/// `w_ptr` must be valid for `cols` aligned `f32` elements. When `rows > 0`, `x_ptr` and `out_ptr`
+/// must be valid for `rows * cols` aligned `f32` elements and `out_ptr` must not alias `x_ptr` or `w_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_rms_norm_f32(
     rows: usize,
@@ -1201,13 +1324,22 @@ pub unsafe extern "C" fn vl_rms_norm_f32(
     if !eps.is_finite() || eps < 0.0 {
         return -2;
     }
-    let x = if rows > 0 { slice::from_raw_parts(x_ptr, rows * cols) } else { &[] };
+    let x = if rows > 0 {
+        slice::from_raw_parts(x_ptr, rows * cols)
+    } else {
+        &[]
+    };
     let w = slice::from_raw_parts(w_ptr, cols);
-    let out = if rows > 0 { slice::from_raw_parts_mut(out_ptr, rows * cols) } else { &mut [] };
+    let out = if rows > 0 {
+        slice::from_raw_parts_mut(out_ptr, rows * cols)
+    } else {
+        &mut []
+    };
 
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
             return rms_norm_f32_avx2(rows, cols, x, w, eps, out);
         }
     }
@@ -1215,6 +1347,11 @@ pub unsafe extern "C" fn vl_rms_norm_f32(
 }
 
 /// Contiguous centered RMSNorm (`(x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps) * (1 + w)`).
+///
+/// # Safety
+///
+/// `w_ptr` must be valid for `cols` aligned `f32` elements. When `rows > 0`, `x_ptr` and `out_ptr`
+/// must be valid for `rows * cols` aligned `f32` elements and `out_ptr` must not alias `x_ptr` or `w_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_centered_rms_norm_f32(
     rows: usize,
@@ -1231,12 +1368,20 @@ pub unsafe extern "C" fn vl_centered_rms_norm_f32(
     if !eps.is_finite() || eps < 0.0 {
         return -2;
     }
-    let x = if rows > 0 { slice::from_raw_parts(x_ptr, rows * cols) } else { &[] };
+    let x = if rows > 0 {
+        slice::from_raw_parts(x_ptr, rows * cols)
+    } else {
+        &[]
+    };
     let w = slice::from_raw_parts(w_ptr, cols);
     if w.iter().any(|v| !v.is_finite()) {
         return -2;
     }
-    let out = if rows > 0 { slice::from_raw_parts_mut(out_ptr, rows * cols) } else { &mut [] };
+    let out = if rows > 0 {
+        slice::from_raw_parts_mut(out_ptr, rows * cols)
+    } else {
+        &mut []
+    };
     let inv_cols = 1.0_f64 / (cols as f64);
     let eps64 = eps as f64;
     let offset = if unit_offset != 0 { 1.0_f64 } else { 0.0_f64 };
@@ -1270,6 +1415,12 @@ pub unsafe extern "C" fn vl_centered_rms_norm_f32(
 }
 
 /// StructuralLinearOperator sufficient-statistic contraction in `O(rows + cols + rows * period)`.
+///
+/// # Safety
+///
+/// When `period > 0`, `orbit_ptr` must be valid for `period` aligned `f64`s; when `cols > 0`,
+/// `x_ptr` must be valid for `cols` aligned `f64`s; when `rows > 0`, `out_ptr` must be valid for
+/// `rows` aligned `f64`s and must not alias `orbit_ptr` or `x_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_bilinear_periodic_matvec_f64(
     rows: usize,
@@ -1290,9 +1441,21 @@ pub unsafe extern "C" fn vl_bilinear_periodic_matvec_f64(
     if period > 0 && orbit_ptr.is_null() {
         return -2;
     }
-    let x = if cols > 0 { slice::from_raw_parts(x_ptr, cols) } else { &[] };
-    let out = if rows > 0 { slice::from_raw_parts_mut(out_ptr, rows) } else { &mut [] };
-    let orbit = if period > 0 { slice::from_raw_parts(orbit_ptr, period) } else { &[] };
+    let x = if cols > 0 {
+        slice::from_raw_parts(x_ptr, cols)
+    } else {
+        &[]
+    };
+    let out = if rows > 0 {
+        slice::from_raw_parts_mut(out_ptr, rows)
+    } else {
+        &mut []
+    };
+    let orbit = if period > 0 {
+        slice::from_raw_parts(orbit_ptr, period)
+    } else {
+        &[]
+    };
 
     let mut s0: f64 = 0.0;
     let mut s1: f64 = 0.0;
@@ -1315,9 +1478,9 @@ pub unsafe extern "C" fn vl_bilinear_periodic_matvec_f64(
         if period > 0 {
             let p128 = period as u128;
             let shift = (((stride % period) as u128 * (i as u128)) % p128) as usize;
-            for q in 0..period {
+            for (q, &fq) in folded.iter().enumerate() {
                 let idx = (q + period - shift) % period;
-                acc += orbit[idx] * folded[q];
+                acc += orbit[idx] * fq;
             }
         }
         if !acc.is_finite() {
@@ -1351,6 +1514,13 @@ fn decode_ue8m0_byte(u: u8) -> Option<f64> {
     Some(f64::from_bits(((u as u64) + 896) << 52))
 }
 
+/// Block-scaled OCP FP8 E4M3 + UE8M0 dequantization into contiguous FP32 weights.
+///
+/// # Safety
+///
+/// `w_ptr` must be valid for `rows * cols` readable `u8`s, `s_ptr` must be valid for
+/// `rows.div_ceil(block_r) * scale_cols` readable `u8`s, and `out_ptr` must be valid for
+/// `rows * cols` aligned writable `f32`s disjoint from `w_ptr` and `s_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
     rows: usize,
@@ -1368,8 +1538,8 @@ pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
     if w_ptr.is_null() || s_ptr.is_null() || out_ptr.is_null() {
         return -1;
     }
-    let scale_rows = (rows + block_r - 1) / block_r;
-    let req_scale_cols = (cols + block_c - 1) / block_c;
+    let scale_rows = rows.div_ceil(block_r);
+    let req_scale_cols = cols.div_ceil(block_c);
     if scale_cols != req_scale_cols {
         return -1;
     }
@@ -1378,9 +1548,9 @@ pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
     let out = slice::from_raw_parts_mut(out_ptr, rows * cols);
 
     let mut lut_e4m3 = [0.0_f64; 256];
-    for idx in 0..256usize {
+    for (idx, slot) in lut_e4m3.iter_mut().enumerate() {
         if let Some(v) = decode_f8_e4m3_byte(idx as u8) {
-            lut_e4m3[idx] = v;
+            *slot = v;
         }
     }
 
@@ -1413,6 +1583,13 @@ pub unsafe extern "C" fn vl_dequant_f8_e4m3_ue8m0_block_f32(
 }
 
 /// Non-linear Manifold-Constrained Hyper-Connections (`mHC`) Birkhoff Sinkhorn-Knopp projection.
+///
+/// # Safety
+///
+/// `scale_ptr` must be valid for 3 aligned `f32`s and `base_ptr` for `(2 + hc) * hc` aligned `f32`s.
+/// When `n_tokens > 0`, `mixes_ptr` must be valid for `n_tokens * (2 + hc) * hc` aligned `f32`s,
+/// `pre_out_ptr` and `post_out_ptr` for `n_tokens * hc` aligned `f32`s, and `comb_out_ptr` for
+/// `n_tokens * hc * hc` aligned `f32`s, with all mutable output regions disjoint from inputs and one another.
 #[no_mangle]
 pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
     n_tokens: usize,
@@ -1430,7 +1607,10 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
         return -1;
     }
     if n_tokens > 0
-        && (mixes_ptr.is_null() || pre_out_ptr.is_null() || post_out_ptr.is_null() || comb_out_ptr.is_null())
+        && (mixes_ptr.is_null()
+            || pre_out_ptr.is_null()
+            || post_out_ptr.is_null()
+            || comb_out_ptr.is_null())
     {
         return -1;
     }
@@ -1438,14 +1618,26 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
         return -2;
     }
     let mix_hc = (2 + hc) * hc;
-    let mixes = if n_tokens > 0 { slice::from_raw_parts(mixes_ptr, n_tokens * mix_hc) } else { &[] };
+    let mixes = if n_tokens > 0 {
+        slice::from_raw_parts(mixes_ptr, n_tokens * mix_hc)
+    } else {
+        &[]
+    };
     let scale = slice::from_raw_parts(scale_ptr, 3);
     let base = slice::from_raw_parts(base_ptr, mix_hc);
     if scale.iter().any(|v| !v.is_finite()) || base.iter().any(|v| !v.is_finite()) {
         return -2;
     }
-    let pre_out = if n_tokens > 0 { slice::from_raw_parts_mut(pre_out_ptr, n_tokens * hc) } else { &mut [] };
-    let post_out = if n_tokens > 0 { slice::from_raw_parts_mut(post_out_ptr, n_tokens * hc) } else { &mut [] };
+    let pre_out = if n_tokens > 0 {
+        slice::from_raw_parts_mut(pre_out_ptr, n_tokens * hc)
+    } else {
+        &mut []
+    };
+    let post_out = if n_tokens > 0 {
+        slice::from_raw_parts_mut(post_out_ptr, n_tokens * hc)
+    } else {
+        &mut []
+    };
     let comb_out = if n_tokens > 0 {
         slice::from_raw_parts_mut(comb_out_ptr, n_tokens * hc * hc)
     } else {
@@ -1467,12 +1659,20 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
         for j in 0..hc {
             let z0 = (m_row[j] as f64) * s0 + (base[j] as f64);
             let ez0 = (-z0.abs()).exp();
-            let sig0 = if z0 >= 0.0 { 1.0_f64 / (1.0_f64 + ez0) } else { ez0 / (1.0_f64 + ez0) };
+            let sig0 = if z0 >= 0.0 {
+                1.0_f64 / (1.0_f64 + ez0)
+            } else {
+                ez0 / (1.0_f64 + ez0)
+            };
             pre_out[i * hc + j] = (sig0 + eps64) as f32;
 
             let z1 = (m_row[hc + j] as f64) * s1 + (base[hc + j] as f64);
             let ez1 = (-z1.abs()).exp();
-            let sig1 = if z1 >= 0.0 { 1.0_f64 / (1.0_f64 + ez1) } else { ez1 / (1.0_f64 + ez1) };
+            let sig1 = if z1 >= 0.0 {
+                1.0_f64 / (1.0_f64 + ez1)
+            } else {
+                ez1 / (1.0_f64 + ez1)
+            };
             post_out[i * hc + j] = (2.0_f64 * sig1) as f32;
         }
 
@@ -1509,9 +1709,7 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
                     comb[j * hc + k] /= denom;
                 }
             }
-            for k in 0..hc {
-                col_sum[k] = 0.0_f64;
-            }
+            col_sum[..hc].fill(0.0_f64);
             for j in 0..hc {
                 for k in 0..hc {
                     col_sum[k] += comb[j * hc + k];
@@ -1537,6 +1735,12 @@ pub unsafe extern "C" fn vl_sinkhorn_birkhoff_f32(
 
 /// Associative Online Flash-Stream Monoid merge:
 /// `(m_A, l_A, O_A) (x) (m_B, l_B, O_B) = (m_AB, e^{m_A-m_AB}*l_A + e^{m_B-m_AB}*l_B, e^{m_A-m_AB}*O_A + e^{m_B-m_AB}*O_B)`.
+///
+/// # Safety
+///
+/// When `n_queries > 0`, `m_a_ptr`, `l_a_ptr`, `m_b_ptr`, and `l_b_ptr` must be valid for
+/// `n_queries` aligned `f64`s, `o_a_ptr` and `o_b_ptr` must be valid for `n_queries * d_val`
+/// aligned `f64`s, and mutable `_a` slices must be disjoint from one another and from `_b` slices.
 #[no_mangle]
 pub unsafe extern "C" fn vl_online_flash_merge_f64(
     n_queries: usize,
@@ -1706,8 +1910,14 @@ mod tests {
         }
         let mut out_iter = [0u64; 8];
         let mut out_pow = [0u64; 8];
-        assert_eq!(gf2_affine_steps_col_major(&a_cols, &b, &x0, n_words, 317, &mut out_iter), 0);
-        assert_eq!(gf2_affine_pow_col_major(&a_cols, &b, &x0, n_words, 317, &mut out_pow), 0);
+        assert_eq!(
+            gf2_affine_steps_col_major(&a_cols, &b, &x0, n_words, 317, &mut out_iter),
+            0
+        );
+        assert_eq!(
+            gf2_affine_pow_col_major(&a_cols, &b, &x0, n_words, 317, &mut out_pow),
+            0
+        );
         assert_eq!(out_iter, out_pow);
     }
 
@@ -1724,7 +1934,8 @@ mod tests {
 
         // NaN input rejected
         let bad_x = [f32::NAN; 8];
-        let rc_bad = unsafe { vl_rms_norm_f32(1, 8, bad_x.as_ptr(), w.as_ptr(), 1e-6, out.as_mut_ptr()) };
+        let rc_bad =
+            unsafe { vl_rms_norm_f32(1, 8, bad_x.as_ptr(), w.as_ptr(), 1e-6, out.as_mut_ptr()) };
         assert_eq!(rc_bad, -2);
     }
 }

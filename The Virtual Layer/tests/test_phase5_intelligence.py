@@ -4,8 +4,8 @@ Rational Precision Enclosures, Safetensors `HFR`, M1 LoRA Pages, and `HostedMode
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
-import sys
 import time
 from typing import Any
 
@@ -448,3 +448,47 @@ def test_cuda_rtx_tiled_matmul_rmsnorm_and_flash_stream() -> None:
     a_nan[5, 7] = np.nan
     with pytest.raises(ValueError):
         CUDA_BRIDGE.tiled_matmul_f32(a_nan, b)
+
+    # 5. Multi-threaded concurrency parity under shared scratch-arena contention + arena growth/release
+    CUDA_BRIDGE.release_arena()
+
+    def _worker_task(task_id: int) -> float:
+        local_rng = np.random.default_rng(9000 + task_id)
+        kind = task_id % 4
+        if kind == 0:
+            # Force > 1 MiB arena reallocation on selected tasks while peers run concurrently
+            m_dim = 481 if (task_id % 8 == 0) else (45 + task_id)
+            k_dim = 523 if (task_id % 8 == 0) else (67 + task_id)
+            n_dim = 397 if (task_id % 8 == 0) else (53 + task_id)
+            ma = (local_rng.standard_normal((m_dim, k_dim)) * 0.25).astype(np.float32)
+            mb = (local_rng.standard_normal((k_dim, n_dim)) * 0.25).astype(np.float32)
+            out_g = CUDA_BRIDGE.tiled_matmul_f32(ma, mb)
+            out_r = (ma.astype(np.float64) @ mb.astype(np.float64)).astype(np.float32)
+            return float(np.max(np.abs(out_g - out_r)))
+        if kind == 1:
+            rx = local_rng.standard_normal((4, 7 + (task_id % 5), 256)).astype(np.float32)
+            rw = local_rng.uniform(0.7, 1.3, size=(256,)).astype(np.float32)
+            out_g = CUDA_BRIDGE.rms_norm_f32(rx, rw, 1e-6)
+            out_r = BRIDGE.rms_norm_f32(rx, rw, 1e-6)
+            return float(np.max(np.abs(out_g - out_r)))
+        if kind == 2:
+            sc = (local_rng.standard_normal((17, 89)) * 0.7).astype(np.float32)
+            sc[0, 40:] = -np.inf
+            vl = (local_rng.standard_normal((89, 288)) * 0.7).astype(np.float32)
+            out_g = CUDA_BRIDGE.online_flash_reduce_f32(sc, vl)
+            s64 = sc.astype(np.float64)
+            m64 = np.max(s64, axis=-1, keepdims=True)
+            ex = np.where(np.isneginf(s64), 0.0, np.exp(s64 - m64))
+            out_r = ((ex / np.sum(ex, axis=-1, keepdims=True)) @ vl.astype(np.float64)).astype(np.float32)
+            return float(np.max(np.abs(out_g - out_r)))
+        CUDA_BRIDGE.release_arena()
+        ma = (local_rng.standard_normal((37, 61)) * 0.4).astype(np.float32)
+        mb = (local_rng.standard_normal((61, 43)) * 0.4).astype(np.float32)
+        out_g = CUDA_BRIDGE.tiled_matmul_f32(ma, mb)
+        out_r = (ma.astype(np.float64) @ mb.astype(np.float64)).astype(np.float32)
+        return float(np.max(np.abs(out_g - out_r)))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        max_diffs = list(pool.map(_worker_task, range(32)))
+    assert len(max_diffs) == 32
+    assert max(max_diffs) <= 1e-5
