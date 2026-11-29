@@ -17,6 +17,3 @@ $$\text{Raw Bytes / Signals} \xrightarrow{\text{DataGround / Lens}} \text{Typed 
   - `verifiers/` — Zero-import cross-language standalone auditors (`audit.py` and `audit.mjs`).
   - `tests/` — Co-located Phase 0–7 unit, differential, crossover, crash-recovery, multi-stream GPU, and adversarial verification suites.
 
-## Local Research & Development Directories (Gitignored)
-
-The nine local research reference repositories (`E-CPU-main/`, `VL-K-main/`, `VL-I-main/`, `VL-64-main/`, `Virtual-Ground-Interpreter-main/`, `In-Formation-Space-main/`, `Navigable-Compute-main/`, `Virtual-Layer-Dynamics-main/`, `P-NP-main/`) and `dev-docs/` are excluded via `.gitignore`.
