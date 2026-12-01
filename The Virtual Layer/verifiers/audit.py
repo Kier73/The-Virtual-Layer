@@ -9,7 +9,9 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   4. E-Graph algebraic rewrite proof chains (`vl.rewrite-proof.v1`).
   5. Cellular Sheaf $H^1$ global sections & $O(N_1)$ Fredholm dual 1-cocycle witnesses (`vl.sheaf-bundle.v1`).
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
-  7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`).
+  7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
+  8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` (11 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -32,6 +34,36 @@ _INT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)\Z")
 _UINT_DEC_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,999})\Z")
 _RAT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)(?:/[1-9][0-9]*)?\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{16}\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_LIFT_TIERS: dict[int, str] = {
+    0: "TIER0_CAS_RESULT_PIN",
+    1: "TIER1_FIBER_QUOTIENT",
+    2: "TIER2_HANKEL_REALIZATION",
+    3: "TIER3_SUBSPACE_OPERATOR",
+    4: "TIER4_TEACHER_FALLBACK",
+}
+_STATE_KINDS: frozenset[str] = frozenset(
+    {"recurrent", "kv-cache", "attention-cache", "convolution", "hidden-intermediate", "custom"}
+)
+_STATE_DTYPE_BITS: dict[str, int] = {
+    "BOOL": 8,
+    "U8": 8,
+    "I8": 8,
+    "I16": 16,
+    "U16": 16,
+    "F16": 16,
+    "BF16": 16,
+    "F8_E4M3": 8,
+    "F8_E5M2": 8,
+    "F4": 4,
+    "I32": 32,
+    "U32": 32,
+    "F32": 32,
+    "I64": 64,
+    "U64": 64,
+    "F64": 64,
+}
+_STATE_PAGE_BYTES: int = 4096
 
 
 class AuditError(ValueError):
@@ -1341,6 +1373,188 @@ def audit_symplectic_ray_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7C. Stage 5/6 Standalone Auditors (`vl.lift-receipt.v1`, `vl.model-state-snapshot.v2`)
+# ============================================================================
+
+
+def _require_sha256_hex(val: Any, label: str) -> str:
+    if type(val) is not str or _SHA256_HEX_RE.fullmatch(val) is None:
+        raise AuditError(f"{label} must be a 64-char lowercase hex digest.")
+    return val
+
+
+def audit_lift_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently verify a Five-Tier Model-to-VL lifting execution receipt (`vl.lift-receipt.v1`)."""
+    expected_keys = {
+        "input_digest",
+        "intention_id",
+        "lifted",
+        "model_id",
+        "output_digest",
+        "receipt_digest",
+        "refusal_reason",
+        "schema",
+        "teacher_called",
+        "tier_name",
+        "tier_used",
+    }
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected_keys:
+        raise AuditError("Lift receipt has missing or unexpected fields.")
+    if bundle["schema"] != "vl.lift-receipt.v1":
+        raise AuditError("Invalid lift receipt schema.")
+    model_id = bundle["model_id"]
+    intention_id = bundle["intention_id"]
+    if type(model_id) is not str or not model_id.strip():
+        raise AuditError("Lift receipt model_id must be a non-empty string.")
+    if type(intention_id) is not str or not intention_id.strip():
+        raise AuditError("Lift receipt intention_id must be a non-empty string.")
+    _require_sha256_hex(bundle["input_digest"], "input_digest")
+    _require_sha256_hex(bundle["output_digest"], "output_digest")
+    decl_dg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    tier_used = bundle["tier_used"]
+    if type(tier_used) is not int or tier_used not in _LIFT_TIERS:
+        raise AuditError(f"Lift receipt tier_used must be an integer in 0..4, got {tier_used!r}.")
+    tier_name = bundle["tier_name"]
+    if type(tier_name) is not str or tier_name != _LIFT_TIERS[tier_used]:
+        raise AuditError(f"Lift receipt tier_name {tier_name!r} disagrees with tier_used {tier_used}.")
+    lifted = bundle["lifted"]
+    teacher_called = bundle["teacher_called"]
+    if type(lifted) is not bool or type(teacher_called) is not bool:
+        raise AuditError("Lift receipt lifted and teacher_called must be JSON booleans.")
+    refusal_reason = bundle["refusal_reason"]
+    if tier_used < 4:
+        if not lifted or teacher_called or refusal_reason is not None:
+            raise AuditError("Tiers 0..3 lift receipt must have lifted=true, teacher_called=false, refusal_reason=null.")
+    else:
+        if lifted or not teacher_called or type(refusal_reason) is not str or not refusal_reason.strip():
+            raise AuditError(
+                "Tier 4 fallback receipt must have lifted=false, teacher_called=true, and non-empty refusal_reason."
+            )
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_dg = domain_digest("vl.lift-receipt.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("Lift receipt receipt_digest mismatch.")
+    return {"lifted": lifted, "receipt_digest": exp_dg, "status": "PASS", "tier_used": tier_used}
+
+
+def audit_model_state_snapshot_v2(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently verify a CAS-backed causal model-state snapshot (`vl.model-state-snapshot.v2`)."""
+    expected_keys = {
+        "input_prefix_digest",
+        "model_ground_digest",
+        "parent_snapshot_digest",
+        "position",
+        "realizer_id",
+        "runtime_cursor",
+        "schema",
+        "sequence_id",
+        "snapshot_digest",
+        "state_kind",
+        "tensors",
+    }
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected_keys:
+        raise AuditError("ModelStateSnapshotV2 has missing or unexpected fields.")
+    if bundle["schema"] != "vl.model-state-snapshot.v2":
+        raise AuditError("Invalid ModelStateSnapshotV2 schema.")
+    model_ground_dg = _require_sha256_hex(bundle["model_ground_digest"], "model_ground_digest")
+    input_prefix_dg = _require_sha256_hex(bundle["input_prefix_digest"], "input_prefix_digest")
+    decl_dg = _require_sha256_hex(bundle["snapshot_digest"], "snapshot_digest")
+
+    sequence_id = bundle["sequence_id"]
+    realizer_id = bundle["realizer_id"]
+    if type(sequence_id) is not str or not sequence_id.strip():
+        raise AuditError("ModelStateSnapshotV2 sequence_id must be a non-empty string.")
+    if type(realizer_id) is not str or not realizer_id.strip():
+        raise AuditError("ModelStateSnapshotV2 realizer_id must be a non-empty string.")
+    state_kind = bundle["state_kind"]
+    if type(state_kind) is not str or state_kind not in _STATE_KINDS:
+        raise AuditError(f"Unsupported ModelStateSnapshotV2 state_kind {state_kind!r}.")
+
+    pos = bundle["position"]
+    if type(pos) is not int or pos < 0:
+        raise AuditError("ModelStateSnapshotV2 position must be a non-negative integer.")
+    parent_dg = bundle["parent_snapshot_digest"]
+    if pos == 0:
+        if parent_dg is not None:
+            raise AuditError("Genesis ModelStateSnapshotV2 (position=0) must have parent_snapshot_digest=null.")
+    else:
+        _require_sha256_hex(parent_dg, "parent_snapshot_digest")
+
+    runtime_cursor = bundle["runtime_cursor"]
+    if type(runtime_cursor) is not dict:
+        raise AuditError("ModelStateSnapshotV2 runtime_cursor must be a JSON object.")
+
+    tensors_raw = bundle["tensors"]
+    if type(tensors_raw) is not list:
+        raise AuditError("ModelStateSnapshotV2 tensors must be a JSON array.")
+    tensor_keys = {"byte_length", "content_sha256", "dtype", "name", "page_digests", "shape"}
+    seen_names: set[str] = set()
+    norm_tensors: list[dict[str, Any]] = []
+    for t in tensors_raw:
+        if type(t) is not dict or set(t.keys()) != tensor_keys:
+            raise AuditError("Malformed tensor entry in ModelStateSnapshotV2.")
+        t_name = t["name"]
+        if type(t_name) is not str or not t_name.strip():
+            raise AuditError("State tensor name must be a non-empty string.")
+        if t_name in seen_names:
+            raise AuditError(f"Duplicate state tensor name {t_name!r} in ModelStateSnapshotV2.")
+        seen_names.add(t_name)
+
+        t_dtype = t["dtype"]
+        if type(t_dtype) is not str or t_dtype not in _STATE_DTYPE_BITS:
+            raise AuditError(f"Unsupported state tensor dtype {t_dtype!r}.")
+        t_shape = t["shape"]
+        if type(t_shape) is not list or any(type(d) is not int or d < 0 for d in t_shape):
+            raise AuditError(f"State tensor {t_name!r} shape must be a list of non-negative integers.")
+        t_blen = t["byte_length"]
+        if type(t_blen) is not int or t_blen < 0:
+            raise AuditError(f"State tensor {t_name!r} byte_length must be a non-negative integer.")
+        total_bits = math.prod(t_shape) * _STATE_DTYPE_BITS[t_dtype]
+        if total_bits % 8 != 0 or (total_bits // 8) != t_blen:
+            raise AuditError(
+                f"State tensor {t_name!r} byte_length {t_blen} mismatches dtype {t_dtype} shape {t_shape}."
+            )
+        _require_sha256_hex(t["content_sha256"], f"tensors[{t_name}].content_sha256")
+        t_pages = t["page_digests"]
+        exp_pages = 1 if t_blen == 0 else ((t_blen + _STATE_PAGE_BYTES - 1) // _STATE_PAGE_BYTES)
+        if type(t_pages) is not list or len(t_pages) != exp_pages:
+            raise AuditError(
+                f"State tensor {t_name!r} page_digests length must equal {exp_pages}."
+            )
+        for p_dg in t_pages:
+            _require_sha256_hex(p_dg, f"tensors[{t_name}].page_digests[]")
+        norm_tensors.append(t)
+
+    sorted_tensors = sorted(norm_tensors, key=lambda item: item["name"])
+    payload_dg = domain_digest("vl.model-state-payload.v2", {"tensors": sorted_tensors})
+    exp_dg = domain_digest(
+        "vl.model-state-snapshot.v2",
+        {
+            "input_prefix_digest": input_prefix_dg,
+            "model_ground_digest": model_ground_dg,
+            "parent_snapshot_digest": parent_dg,
+            "payload_digest": payload_dg,
+            "position": pos,
+            "realizer_id": realizer_id,
+            "runtime_cursor": runtime_cursor,
+            "sequence_id": sequence_id,
+            "state_kind": state_kind,
+        },
+    )
+    if decl_dg != exp_dg:
+        raise AuditError("ModelStateSnapshotV2 snapshot_digest mismatch.")
+    return {
+        "position": pos,
+        "snapshot_digest": exp_dg,
+        "state_kind": state_kind,
+        "status": "PASS",
+        "tensor_count": len(norm_tensors),
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -1389,7 +1603,92 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     if verify_ed25519(pk1, b"x", sig1):
         raise AuditError("RFC 8032 tampered message accepted.")
     checks += 2
-    return {"checks": checks, "status": "PASS", "verifier": "audit.py"}
+
+    # Stage 5/6 selftest: `vl.lift-receipt.v1` positive + negative forgery controls
+    stage56_checks = 0
+    lift_body: dict[str, Any] = {
+        "input_digest": "a" * 64,
+        "intention_id": "selftest-intent",
+        "lifted": True,
+        "model_id": "selftest-model",
+        "output_digest": "b" * 64,
+        "refusal_reason": None,
+        "schema": "vl.lift-receipt.v1",
+        "teacher_called": False,
+        "tier_name": "TIER3_SUBSPACE_OPERATOR",
+        "tier_used": 3,
+    }
+    lift_ok = {**lift_body, "receipt_digest": domain_digest("vl.lift-receipt.v1", lift_body)}
+    assert audit_lift_receipt(lift_ok)["status"] == "PASS"
+    stage56_checks += 1
+    for bad_lift in (
+        {**lift_ok, "receipt_digest": "0" * 64},
+        {**lift_ok, "tier_used": True},
+        {**lift_ok, "tier_name": "TIER0_CAS_RESULT_PIN"},
+        {**lift_ok, "tier_used": 4, "tier_name": "TIER4_TEACHER_FALLBACK", "lifted": False, "teacher_called": True, "refusal_reason": None},
+    ):
+        try:
+            audit_lift_receipt(bad_lift)
+        except AuditError:
+            stage56_checks += 1
+        else:
+            raise AuditError("Forged vl.lift-receipt.v1 unexpectedly accepted!")
+
+    # Stage 5/6 selftest: `vl.model-state-snapshot.v2` positive + negative forgery controls
+    t0 = {
+        "byte_length": 16,
+        "content_sha256": "c" * 64,
+        "dtype": "F32",
+        "name": "layer.0.gdn_state",
+        "page_digests": ["d" * 64],
+        "shape": [2, 2],
+    }
+    p_dg = domain_digest("vl.model-state-payload.v2", {"tensors": [t0]})
+    snap_dg = domain_digest(
+        "vl.model-state-snapshot.v2",
+        {
+            "input_prefix_digest": "e" * 64,
+            "model_ground_digest": "f" * 64,
+            "parent_snapshot_digest": None,
+            "payload_digest": p_dg,
+            "position": 0,
+            "realizer_id": "vl.selftest.v2",
+            "runtime_cursor": {"step": 0},
+            "sequence_id": "seq-selftest",
+            "state_kind": "recurrent",
+        },
+    )
+    snap_ok: dict[str, Any] = {
+        "input_prefix_digest": "e" * 64,
+        "model_ground_digest": "f" * 64,
+        "parent_snapshot_digest": None,
+        "position": 0,
+        "realizer_id": "vl.selftest.v2",
+        "runtime_cursor": {"step": 0},
+        "schema": "vl.model-state-snapshot.v2",
+        "sequence_id": "seq-selftest",
+        "snapshot_digest": snap_dg,
+        "state_kind": "recurrent",
+        "tensors": [t0],
+    }
+    assert audit_model_state_snapshot_v2(snap_ok)["status"] == "PASS"
+    stage56_checks += 1
+    for bad_snap in (
+        {**snap_ok, "snapshot_digest": "0" * 64},
+        {**snap_ok, "parent_snapshot_digest": "1" * 64},
+        {**snap_ok, "position": 1},
+        {**snap_ok, "position": False},
+        {**snap_ok, "tensors": [t0, t0]},
+        {**snap_ok, "tensors": [{**t0, "byte_length": 12}]},
+    ):
+        try:
+            audit_model_state_snapshot_v2(bad_snap)
+        except AuditError:
+            stage56_checks += 1
+        else:
+            raise AuditError("Forged vl.model-state-snapshot.v2 unexpectedly accepted!")
+
+    return {"checks": checks, "stage56_checks": stage56_checks, "status": "PASS", "verifier": "audit.py"}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1420,6 +1719,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_precision_enclosure_bundle(bundle)
         elif schema == "vl.symplectic-ray.v1":
             res = audit_symplectic_ray_bundle(bundle)
+        elif schema == "vl.lift-receipt.v1":
+            res = audit_lift_receipt(bundle)
+        elif schema == "vl.model-state-snapshot.v2":
+            res = audit_model_state_snapshot_v2(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

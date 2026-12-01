@@ -144,6 +144,7 @@ class VirtualLayerModelLifter:
         self._y_basis: list[np.ndarray] = []
         self._basis_inputs: list[np.ndarray] = []
         self._verified_dims: set[int] = set()
+        self._verified_pairs: set[tuple[int, int]] = set()
         self._linear_witnesses_verified: int = 0
         self._subspace_linearity_refused: bool = False
         self._active_observer = ActiveStreamObserver(
@@ -407,9 +408,17 @@ class VirtualLayerModelLifter:
             for c, y_q in zip(coeffs, self._y_basis):
                 y_pred += c * y_q
             active_tol = max(1e-9, self.subspace_tol * max(1.0, x_norm))
-            active_dims = {j for j, c in enumerate(coeffs) if abs(c) > active_tol}
+            active_dims = sorted(j for j, c in enumerate(coeffs) if abs(c) > active_tol)
+            active_set = set(active_dims)
+            all_pairs_verified = all(
+                (active_dims[a], active_dims[b]) in self._verified_pairs
+                for a in range(len(active_dims))
+                for b in range(a + 1, len(active_dims))
+            )
             all_active_verified = (
-                self._linear_witnesses_verified >= 1 and active_dims.issubset(self._verified_dims)
+                self._linear_witnesses_verified >= 1
+                and active_set.issubset(self._verified_dims)
+                and all_pairs_verified
             )
             if all_active_verified and stream_step.route != StreamRoute.NOVEL:
                 y_f32 = y_pred.astype(np.float32)
@@ -422,7 +431,7 @@ class VirtualLayerModelLifter:
                     input_digest=in_dg,
                     output_digest=out_dg,
                 )
-            # Verify linearity witness (or NOVEL alarm / newly expanded unverified basis dim) against real teacher!
+            # Verify linearity witness (or NOVEL alarm / newly expanded unverified basis dim/pair) against real teacher!
             y_true = np.asarray(teacher_fn(x64.astype(np.float32)), dtype=np.float64).ravel()
             if not np.isfinite(y_true).all():
                 raise LiftingError("Non-finite teacher output in eval_vector.")
@@ -436,20 +445,35 @@ class VirtualLayerModelLifter:
                 if is_trivial_dup:
                     refusal_reason = "TRIVIAL_BASIS_DUPLICATE_NOT_WITNESS"
                 else:
-                    witness_support = {
+                    witness_support = sorted(
                         j for j, c in enumerate(coeffs) if abs(c) > 1e-3 * x_norm
-                    }
-                    self._verified_dims.update(witness_support)
-                    self._linear_witnesses_verified += 1
-                    refusal_reason = (
-                        "LINEARITY_WITNESS_CALIBRATION"
-                        if stream_step.route != StreamRoute.NOVEL
-                        else "LIFT_REFUSED_NOVEL_VERIFIED"
                     )
+                    # A positive ray multiple of a multi-axis basis input only tests 1-homogeneity on that ray,
+                    # NOT independent axis scaling or cross-axis additivity (e.g. f(x) = ||x||).
+                    is_pos_ray_of_basis = any(
+                        (float(np.linalg.norm(b_in)) > 1e-12)
+                        and (float(np.dot(x64, b_in)) / (x_norm * float(np.linalg.norm(b_in))) >= 1.0 - 1e-3)
+                        for b_in in self._basis_inputs
+                    )
+                    if len(witness_support) >= 2 and is_pos_ray_of_basis:
+                        refusal_reason = "BASIS_RAY_MULTIPLE_NOT_ADDITIVITY_WITNESS"
+                    else:
+                        self._verified_dims.update(witness_support)
+                        if len(witness_support) >= 2:
+                            for a in range(len(witness_support)):
+                                for b in range(a + 1, len(witness_support)):
+                                    self._verified_pairs.add((witness_support[a], witness_support[b]))
+                        self._linear_witnesses_verified += 1
+                        refusal_reason = (
+                            "LINEARITY_WITNESS_CALIBRATION"
+                            if stream_step.route != StreamRoute.NOVEL
+                            else "LIFT_REFUSED_NOVEL_VERIFIED"
+                        )
             else:
                 # Teacher is genuinely nonlinear on this span -> permanently refuse linear subspace lift!
                 self._subspace_linearity_refused = True
                 self._verified_dims.clear()
+                self._verified_pairs.clear()
                 refusal_reason = "LIFT_REFUSED_NONLINEAR_SUBSPACE"
             y_f32 = y_true.astype(np.float32)
             out_dg = (
@@ -515,6 +539,7 @@ class VirtualLayerModelLifter:
             "tier_counts": dict(self.tier_counts),
             "total_calls": self.total_calls,
             "verified_basis_dims": sorted(self._verified_dims),
+            "verified_basis_pairs": [list(p) for p in sorted(self._verified_pairs)],
         }
 
 

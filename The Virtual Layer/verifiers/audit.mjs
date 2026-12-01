@@ -16,6 +16,41 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
 
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const LIFT_TIERS = new Map([
+  [0, "TIER0_CAS_RESULT_PIN"],
+  [1, "TIER1_FIBER_QUOTIENT"],
+  [2, "TIER2_HANKEL_REALIZATION"],
+  [3, "TIER3_SUBSPACE_OPERATOR"],
+  [4, "TIER4_TEACHER_FALLBACK"],
+]);
+const STATE_KINDS = new Set([
+  "recurrent",
+  "kv-cache",
+  "attention-cache",
+  "convolution",
+  "hidden-intermediate",
+  "custom",
+]);
+const STATE_DTYPE_BITS = new Map([
+  ["BOOL", 8],
+  ["U8", 8],
+  ["I8", 8],
+  ["I16", 16],
+  ["U16", 16],
+  ["F16", 16],
+  ["BF16", 16],
+  ["F8_E4M3", 8],
+  ["F8_E5M2", 8],
+  ["F4", 4],
+  ["I32", 32],
+  ["U32", 32],
+  ["F32", 32],
+  ["I64", 64],
+  ["U64", 64],
+  ["F64", 64],
+]);
+const STATE_PAGE_BYTES = 4096;
 
 export class AuditError extends Error {
   constructor(msg) {
@@ -732,7 +767,101 @@ export function runSelftest(vectorsPath = null) {
   if (!verifyEd25519Hex(pk1, Buffer.alloc(0), sig1)) throw new AuditError("RFC 8032 vector 1 failed");
   if (verifyEd25519Hex(pk1, Buffer.from("x"), sig1)) throw new AuditError("RFC 8032 tampered accepted");
   checks += 2;
-  return { checks, script_dir_exists: fs.existsSync(__dirname), status: "PASS", verifier: "audit.mjs" };
+
+  // Stage 5/6 selftest: vl.lift-receipt.v1 positive + negative forgery controls
+  let stage56Checks = 0;
+  const liftBody = {
+    input_digest: "a".repeat(64),
+    intention_id: "selftest-intent",
+    lifted: true,
+    model_id: "selftest-model",
+    output_digest: "b".repeat(64),
+    refusal_reason: null,
+    schema: "vl.lift-receipt.v1",
+    teacher_called: false,
+    tier_name: "TIER3_SUBSPACE_OPERATOR",
+    tier_used: 3,
+  };
+  const liftOk = { ...liftBody, receipt_digest: domainDigest("vl.lift-receipt.v1", liftBody) };
+  if (auditLiftReceipt(liftOk).status !== "PASS") throw new AuditError("Selftest lift receipt failed");
+  stage56Checks++;
+  for (const badLift of [
+    { ...liftOk, receipt_digest: "0".repeat(64) },
+    { ...liftOk, tier_used: true },
+    { ...liftOk, tier_name: "TIER0_CAS_RESULT_PIN" },
+    { ...liftOk, tier_used: 4, tier_name: "TIER4_TEACHER_FALLBACK", lifted: false, teacher_called: true, refusal_reason: null },
+  ]) {
+    let rejected = false;
+    try {
+      auditLiftReceipt(badLift);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.lift-receipt.v1 unexpectedly accepted");
+    stage56Checks++;
+  }
+
+  // Stage 5/6 selftest: vl.model-state-snapshot.v2 positive + negative forgery controls
+  const t0 = {
+    byte_length: 16,
+    content_sha256: "c".repeat(64),
+    dtype: "F32",
+    name: "layer.0.gdn_state",
+    page_digests: ["d".repeat(64)],
+    shape: [2, 2],
+  };
+  const pDg = domainDigest("vl.model-state-payload.v2", { tensors: [t0] });
+  const snapDg = domainDigest("vl.model-state-snapshot.v2", {
+    input_prefix_digest: "e".repeat(64),
+    model_ground_digest: "f".repeat(64),
+    parent_snapshot_digest: null,
+    payload_digest: pDg,
+    position: 0,
+    realizer_id: "vl.selftest.v2",
+    runtime_cursor: { step: 0 },
+    sequence_id: "seq-selftest",
+    state_kind: "recurrent",
+  });
+  const snapOk = {
+    input_prefix_digest: "e".repeat(64),
+    model_ground_digest: "f".repeat(64),
+    parent_snapshot_digest: null,
+    position: 0,
+    realizer_id: "vl.selftest.v2",
+    runtime_cursor: { step: 0 },
+    schema: "vl.model-state-snapshot.v2",
+    sequence_id: "seq-selftest",
+    snapshot_digest: snapDg,
+    state_kind: "recurrent",
+    tensors: [t0],
+  };
+  if (auditModelStateSnapshotV2(snapOk).status !== "PASS") throw new AuditError("Selftest snapshot v2 failed");
+  stage56Checks++;
+  for (const badSnap of [
+    { ...snapOk, snapshot_digest: "0".repeat(64) },
+    { ...snapOk, parent_snapshot_digest: "1".repeat(64) },
+    { ...snapOk, position: 1 },
+    { ...snapOk, position: false },
+    { ...snapOk, tensors: [t0, t0] },
+    { ...snapOk, tensors: [{ ...t0, byte_length: 12 }] },
+  ]) {
+    let rejected = false;
+    try {
+      auditModelStateSnapshotV2(badSnap);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.model-state-snapshot.v2 unexpectedly accepted");
+    stage56Checks++;
+  }
+
+  return {
+    checks,
+    script_dir_exists: fs.existsSync(__dirname),
+    stage56_checks: stage56Checks,
+    status: "PASS",
+    verifier: "audit.mjs",
+  };
 }
 
 // ============================================================================
@@ -1397,6 +1526,183 @@ export function auditSymplecticRayBundle(bundle) {
   return { field_modulus: pNum, ray_kind: ray.kind, receipt_digest: expDg, status: "PASS" };
 }
 
+function requireSha256HexJs(val, label) {
+  if (typeof val !== "string" || !SHA256_HEX_RE.test(val)) {
+    throw new AuditError(`${label} must be a 64-char lowercase hex digest`);
+  }
+  return val;
+}
+
+function hasExactKeysJs(obj, expectedKeys) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const ks = Object.keys(obj);
+  if (ks.length !== expectedKeys.length) return false;
+  const set = new Set(expectedKeys);
+  return ks.every((k) => set.has(k));
+}
+
+export function auditLiftReceipt(bundle) {
+  const expectedKeys = [
+    "input_digest",
+    "intention_id",
+    "lifted",
+    "model_id",
+    "output_digest",
+    "receipt_digest",
+    "refusal_reason",
+    "schema",
+    "teacher_called",
+    "tier_name",
+    "tier_used",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) throw new AuditError("Lift receipt missing or unexpected fields");
+  if (bundle.schema !== "vl.lift-receipt.v1") throw new AuditError("Invalid lift receipt schema");
+  if (typeof bundle.model_id !== "string" || !bundle.model_id.trim()) {
+    throw new AuditError("Lift receipt model_id must be non-empty string");
+  }
+  if (typeof bundle.intention_id !== "string" || !bundle.intention_id.trim()) {
+    throw new AuditError("Lift receipt intention_id must be non-empty string");
+  }
+  requireSha256HexJs(bundle.input_digest, "input_digest");
+  requireSha256HexJs(bundle.output_digest, "output_digest");
+  const declDg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const tierUsed = bundle.tier_used;
+  if (typeof tierUsed !== "number" || !Number.isInteger(tierUsed) || !LIFT_TIERS.has(tierUsed)) {
+    throw new AuditError(`Invalid tier_used: ${tierUsed}`);
+  }
+  if (typeof bundle.tier_name !== "string" || bundle.tier_name !== LIFT_TIERS.get(tierUsed)) {
+    throw new AuditError(`tier_name ${bundle.tier_name} disagrees with tier_used ${tierUsed}`);
+  }
+  if (typeof bundle.lifted !== "boolean" || typeof bundle.teacher_called !== "boolean") {
+    throw new AuditError("lifted and teacher_called must be booleans");
+  }
+  if (tierUsed < 4) {
+    if (!bundle.lifted || bundle.teacher_called || bundle.refusal_reason !== null) {
+      throw new AuditError("Tiers 0..3 receipt must have lifted=true, teacher_called=false, refusal_reason=null");
+    }
+  } else {
+    if (
+      bundle.lifted ||
+      !bundle.teacher_called ||
+      typeof bundle.refusal_reason !== "string" ||
+      !bundle.refusal_reason.trim()
+    ) {
+      throw new AuditError("Tier 4 receipt must have lifted=false, teacher_called=true, non-empty refusal_reason");
+    }
+  }
+  const body = {};
+  for (const [k, v] of Object.entries(bundle)) if (k !== "receipt_digest") body[k] = v;
+  const expDg = domainDigest("vl.lift-receipt.v1", body);
+  if (declDg !== expDg) throw new AuditError("Lift receipt receipt_digest mismatch");
+  return { lifted: bundle.lifted, receipt_digest: expDg, status: "PASS", tier_used: tierUsed };
+}
+
+export function auditModelStateSnapshotV2(bundle) {
+  const expectedKeys = [
+    "input_prefix_digest",
+    "model_ground_digest",
+    "parent_snapshot_digest",
+    "position",
+    "realizer_id",
+    "runtime_cursor",
+    "schema",
+    "sequence_id",
+    "snapshot_digest",
+    "state_kind",
+    "tensors",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) throw new AuditError("ModelStateSnapshotV2 missing or unexpected fields");
+  if (bundle.schema !== "vl.model-state-snapshot.v2") throw new AuditError("Invalid ModelStateSnapshotV2 schema");
+  const modelGroundDg = requireSha256HexJs(bundle.model_ground_digest, "model_ground_digest");
+  const inputPrefixDg = requireSha256HexJs(bundle.input_prefix_digest, "input_prefix_digest");
+  const declDg = requireSha256HexJs(bundle.snapshot_digest, "snapshot_digest");
+
+  if (typeof bundle.sequence_id !== "string" || !bundle.sequence_id.trim()) {
+    throw new AuditError("ModelStateSnapshotV2 sequence_id must be non-empty string");
+  }
+  if (typeof bundle.realizer_id !== "string" || !bundle.realizer_id.trim()) {
+    throw new AuditError("ModelStateSnapshotV2 realizer_id must be non-empty string");
+  }
+  if (typeof bundle.state_kind !== "string" || !STATE_KINDS.has(bundle.state_kind)) {
+    throw new AuditError(`Unsupported state_kind ${bundle.state_kind}`);
+  }
+  const pos = bundle.position;
+  if (typeof pos !== "number" || !Number.isInteger(pos) || !Number.isSafeInteger(pos) || pos < 0) {
+    throw new AuditError("ModelStateSnapshotV2 position must be a non-negative integer");
+  }
+  const parentDg = bundle.parent_snapshot_digest;
+  if (pos === 0) {
+    if (parentDg !== null) throw new AuditError("Genesis snapshot (position=0) must have parent_snapshot_digest=null");
+  } else {
+    requireSha256HexJs(parentDg, "parent_snapshot_digest");
+  }
+  if (!bundle.runtime_cursor || typeof bundle.runtime_cursor !== "object" || Array.isArray(bundle.runtime_cursor)) {
+    throw new AuditError("runtime_cursor must be a JSON object");
+  }
+  if (!Array.isArray(bundle.tensors)) throw new AuditError("tensors must be a JSON array");
+
+  const tensorKeys = ["byte_length", "content_sha256", "dtype", "name", "page_digests", "shape"];
+  const seenNames = new Set();
+  for (const t of bundle.tensors) {
+    if (!hasExactKeysJs(t, tensorKeys)) throw new AuditError("Malformed tensor entry in ModelStateSnapshotV2");
+    if (typeof t.name !== "string" || !t.name.trim()) throw new AuditError("Tensor name must be non-empty string");
+    if (seenNames.has(t.name)) throw new AuditError(`Duplicate tensor name ${t.name}`);
+    seenNames.add(t.name);
+
+    if (typeof t.dtype !== "string" || !STATE_DTYPE_BITS.has(t.dtype)) {
+      throw new AuditError(`Unsupported state tensor dtype ${t.dtype}`);
+    }
+    if (!Array.isArray(t.shape)) throw new AuditError("Tensor shape must be array");
+    let totalBits = BigInt(STATE_DTYPE_BITS.get(t.dtype));
+    for (const d of t.shape) {
+      if (typeof d !== "number" || !Number.isInteger(d) || !Number.isSafeInteger(d) || d < 0) {
+        throw new AuditError(`Invalid shape dim ${d} for tensor ${t.name}`);
+      }
+      totalBits *= BigInt(d);
+    }
+    if (
+      typeof t.byte_length !== "number" ||
+      !Number.isInteger(t.byte_length) ||
+      !Number.isSafeInteger(t.byte_length) ||
+      t.byte_length < 0
+    ) {
+      throw new AuditError(`Invalid byte_length for tensor ${t.name}`);
+    }
+    if (totalBits % 8n !== 0n || totalBits / 8n !== BigInt(t.byte_length)) {
+      throw new AuditError(`Tensor ${t.name} byte_length mismatches dtype/shape`);
+    }
+    requireSha256HexJs(t.content_sha256, `tensors[${t.name}].content_sha256`);
+    const expPages = t.byte_length === 0 ? 1 : Math.floor((t.byte_length + STATE_PAGE_BYTES - 1) / STATE_PAGE_BYTES);
+    if (!Array.isArray(t.page_digests) || t.page_digests.length !== expPages) {
+      throw new AuditError(`Tensor ${t.name} page_digests length must equal ${expPages}`);
+    }
+    for (const pDg of t.page_digests) requireSha256HexJs(pDg, `tensors[${t.name}].page_digests[]`);
+  }
+
+  const sortedTensors = [...bundle.tensors].sort((a, b) => compareCodePoints(a.name, b.name));
+  const payloadDg = domainDigest("vl.model-state-payload.v2", { tensors: sortedTensors });
+  const expDg = domainDigest("vl.model-state-snapshot.v2", {
+    input_prefix_digest: inputPrefixDg,
+    model_ground_digest: modelGroundDg,
+    parent_snapshot_digest: parentDg,
+    payload_digest: payloadDg,
+    position: pos,
+    realizer_id: bundle.realizer_id,
+    runtime_cursor: bundle.runtime_cursor,
+    sequence_id: bundle.sequence_id,
+    state_kind: bundle.state_kind,
+  });
+  if (declDg !== expDg) throw new AuditError("ModelStateSnapshotV2 snapshot_digest mismatch");
+  return {
+    position: pos,
+    snapshot_digest: expDg,
+    state_kind: bundle.state_kind,
+    status: "PASS",
+    tensor_count: bundle.tensors.length,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -1417,6 +1723,10 @@ export function auditAnyBundle(bundle) {
       return auditPrecisionEnclosureBundle(bundle);
     case "vl.symplectic-ray.v1":
       return auditSymplecticRayBundle(bundle);
+    case "vl.lift-receipt.v1":
+      return auditLiftReceipt(bundle);
+    case "vl.model-state-snapshot.v2":
+      return auditModelStateSnapshotV2(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

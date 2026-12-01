@@ -381,8 +381,22 @@ class VLDaemonHTTPServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(raw)))
+                if status_code == 401:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
+                self.wfile.flush()
+                if status_code == 401:
+                    # RFC 9112 §9.6 graceful tear-down: half-close write side and discard
+                    # small unread POST bytes so Windows Winsock delivers 401 without TCP RST.
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_WR)
+                        if self.command in ("POST", "PUT", "PATCH"):
+                            self.connection.settimeout(0.05)
+                            self.connection.recv(4096)
+                    except OSError:
+                        pass
 
             def _check_auth(self) -> bool:
                 if expected_token is None:

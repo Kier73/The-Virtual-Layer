@@ -347,12 +347,15 @@ def inspect_model_architecture(
     )
     has_mla = (
         text_cfg.get("kv_lora_rank") is not None
-        or model_type in ("deepseek_v41", "deepseek_v3", "glm5_next", "ernie5_5_moe")
+        or text_cfg.get("q_lora_rank") is not None
+        or model_type.startswith(("deepseek_v41", "deepseek_v3", "glm5_next", "ernie5_5_moe"))
     )
     has_shortconv = any("conv" in lt or "ssm" in lt for lt in layer_types_l) or model_type in ("lfm3", "lfm2")
     n_heads = int(text_cfg.get("num_attention_heads") or 16)
     n_kv_heads = int(text_cfg.get("num_key_value_heads") or n_heads)
-    if has_gdn:
+    if has_gdn and has_mla:
+        token_mixer = "hybrid_gdn_mla"
+    elif has_gdn:
         token_mixer = "hybrid_gdn_gqa"
     elif has_mla:
         token_mixer = "mla"
@@ -366,10 +369,13 @@ def inspect_model_architecture(
     # Axis 4: Residual Connector (`mHC` Birkhoff vs standard)
     has_mhc = bool(
         text_cfg.get("use_mhc")
+        or text_cfg.get("mhc")
         or text_cfg.get("mhc_streams")
+        or text_cfg.get("hc_mult")
+        or text_cfg.get("hc_sinkhorn_iters")
         or text_cfg.get("hyper_connection_streams")
         or (tensor_names is not None and any("mhc" in n.lower() or "hyper_conn" in n.lower() for n in tensor_names))
-        or model_type in ("glm5_next",)
+        or model_type.startswith("glm5_next")
     )
     residual = "mhc_birkhoff" if has_mhc else "standard"
 
@@ -689,15 +695,96 @@ class UniversalHttpWeightProvider:
         self.active_routes[step.route.value] = self.active_routes.get(step.route.value, 0) + 1
         return step.route
 
+    def has_tensor(self, name: str) -> bool:
+        return self.mem.has_tensor(name)
+
+    def prefetch_tensors(self, names: Sequence[str], *, max_workers: int = 4) -> None:
+        self.mem.prefetch_tensors(names, max_workers=max_workers)
+
     def _find_scale_tensor_name(self, name: str) -> str | None:
         candidates = [f"{name}_scale_inv", f"{name}_scale"]
         if name.endswith(".weight"):
             stem = name[: -len(".weight")]
-            candidates.extend([f"{stem}.weight_scale_inv", f"{stem}.weight_scale", f"{stem}.scale_inv"])
+            candidates.extend(
+                [f"{stem}.weight_scale_inv", f"{stem}.weight_scale", f"{stem}.scale_inv", f"{stem}.scales"]
+            )
         for cand in candidates:
             if self.mem.has_tensor(cand):
                 return cand
         return None
+
+    def _resolve_fp8_block_dims(self, shape: tuple[int, ...], scales: np.ndarray | None) -> tuple[int, int]:
+        text_cfg, _, _ = unwrap_text_config(self.mem.config)
+        qcfg = text_cfg.get("quantization_config") or self.mem.config.get("quantization_config") or {}
+        wbs = qcfg.get("weight_block_size")
+        if isinstance(wbs, Sequence) and not isinstance(wbs, (str, bytes)) and len(wbs) == 2:
+            br, bc = int(wbs[0]), int(wbs[1])
+            if br >= 1 and bc >= 1:
+                return br, bc
+        if scales is not None and scales.ndim == 2 and len(shape) == 2 and scales.shape[0] > 0 and scales.shape[1] > 0:
+            br = max(1, (int(shape[0]) + int(scales.shape[0]) - 1) // int(scales.shape[0]))
+            bc = max(1, (int(shape[1]) + int(scales.shape[1]) - 1) // int(scales.shape[1]))
+            return br, bc
+        return 128, 128
+
+    def _resolve_fp4_group_size(self, dt_eff: str) -> int:
+        text_cfg, _, _ = unwrap_text_config(self.mem.config)
+        qcfg = text_cfg.get("quantization_config") or self.mem.config.get("quantization_config") or {}
+        gs = qcfg.get("group_size")
+        if isinstance(gs, int) and not isinstance(gs, bool) and gs >= 1:
+            return gs
+        return 32 if dt_eff == "MXFP4" else 16
+
+    def _decode_provider_tensor(
+        self,
+        name: str,
+        raw: bytes,
+        dt: str,
+        shape: tuple[int, ...],
+        *,
+        expert_idx: int | None = None,
+    ) -> np.ndarray:
+        dt_up = dt.upper()
+        scales: np.ndarray | None = None
+        scale_dtype = "F32"
+        eff_dt = dt
+        eff_shape = shape
+        wire_q = self.arch["axes"]["wire_quant"]
+        if dt_up == "U8" and len(shape) == 2 and wire_q in ("nvfp4", "mxfp4"):
+            scale_name = self._find_scale_tensor_name(name)
+            if scale_name is not None:
+                scales, scale_dtype = self._fetch_scale_tensor(scale_name, expert_idx=expert_idx)
+                eff_dt = "NVFP4" if wire_q == "nvfp4" else "MXFP4"
+                eff_shape = (int(shape[0]), int(shape[1]) * 2)
+                return decode_wire_tensor(
+                    raw,
+                    eff_dt,
+                    eff_shape,
+                    scales=scales,
+                    scale_dtype=scale_dtype,
+                    group_size=self._resolve_fp4_group_size(eff_dt),
+                )
+        if dt_up in ("F8_E4M3", "FP8_E4M3", "FP8"):
+            scale_name = self._find_scale_tensor_name(name)
+            if scale_name is not None:
+                scales, scale_dtype = self._fetch_scale_tensor(scale_name, expert_idx=expert_idx)
+            br, bc = self._resolve_fp8_block_dims(eff_shape, scales)
+            return decode_wire_tensor(
+                raw, eff_dt, eff_shape, scales=scales, scale_dtype=scale_dtype, block_rows=br, block_cols=bc
+            )
+        if dt_up in ("NVFP4", "MXFP4", "F4", "FP4_E2M1"):
+            scale_name = self._find_scale_tensor_name(name)
+            if scale_name is not None:
+                scales, scale_dtype = self._fetch_scale_tensor(scale_name, expert_idx=expert_idx)
+            return decode_wire_tensor(
+                raw,
+                eff_dt,
+                eff_shape,
+                scales=scales,
+                scale_dtype=scale_dtype,
+                group_size=self._resolve_fp4_group_size(dt_up),
+            )
+        return decode_wire_tensor(raw, eff_dt, eff_shape)
 
     def _fetch_scale_tensor(
         self, scale_name: str, *, expert_idx: int | None = None
@@ -734,13 +821,7 @@ class UniversalHttpWeightProvider:
         raw, prov = self.mem._fetch_shard_span(shard, data_base + lo, data_base + hi)
         dt = str(meta["dtype"])
         shape = tuple(int(s) for s in meta["shape"])
-        scales: np.ndarray | None = None
-        scale_dtype = "F32"
-        if dt.upper() in ("F8_E4M3", "FP8_E4M3", "FP8", "NVFP4", "MXFP4", "F4"):
-            scale_name = self._find_scale_tensor_name(name)
-            if scale_name is not None:
-                scales, scale_dtype = self._fetch_scale_tensor(scale_name)
-        arr = decode_wire_tensor(raw, dt, shape, scales=scales, scale_dtype=scale_dtype)
+        arr = self._decode_provider_tensor(name, raw, dt, shape)
         return arr, {
             "bytes": hi - lo,
             "dtype": dt,
@@ -748,7 +829,7 @@ class UniversalHttpWeightProvider:
             "model_ground_digest": self.contract.ground_digest,
             "name": name,
             "provenance": prov,
-            "shape": list(shape),
+            "shape": list(arr.shape),
         }
 
     def fetch_rows(self, name: str, row_indices: Sequence[int]) -> tuple[np.ndarray, dict[str, Any]]:
@@ -763,13 +844,7 @@ class UniversalHttpWeightProvider:
         meta = tensors[name]
         e_lo, e_hi, sub_shape, dt = slice_fused_3d_expert_offsets(meta, expert_idx)
         raw, prov = self.mem._fetch_shard_span(shard, data_base + e_lo, data_base + e_hi)
-        scales: np.ndarray | None = None
-        scale_dtype = "F32"
-        if dt.upper() in ("F8_E4M3", "FP8_E4M3", "FP8", "NVFP4", "MXFP4", "F4"):
-            scale_name = self._find_scale_tensor_name(name)
-            if scale_name is not None:
-                scales, scale_dtype = self._fetch_scale_tensor(scale_name, expert_idx=expert_idx)
-        arr = decode_wire_tensor(raw, dt, sub_shape, scales=scales, scale_dtype=scale_dtype)
+        arr = self._decode_provider_tensor(name, raw, dt, sub_shape, expert_idx=expert_idx)
         return arr, {
             "bytes": e_hi - e_lo,
             "dtype": dt,
@@ -778,7 +853,7 @@ class UniversalHttpWeightProvider:
             "full_tensor_bytes": int(meta["offsets"][1]) - int(meta["offsets"][0]),
             "name": name,
             "provenance": prov,
-            "shape": list(sub_shape),
+            "shape": list(arr.shape),
         }
 
     def inspect_architecture(self) -> dict[str, Any]:
@@ -966,14 +1041,45 @@ class ProceduralGroundWeightProvider:
         self,
         operators: Mapping[str, StructuralLinearOperator],
         *,
+        vectors: Mapping[str, np.ndarray] | None = None,
+        config: Mapping[str, Any] | None = None,
         model_id: str = "vl-procedural/ground-model",
         revision: str = "1",
     ) -> None:
         self.model_id = model_id
+        self.repo_id = model_id
         self.revision = revision
+        self.config: dict[str, Any] = dict(config or {})
         self._ops: dict[str, StructuralLinearOperator] = dict(operators)
+        self._vectors: dict[str, np.ndarray] = {
+            str(k): np.ascontiguousarray(v, dtype=np.float32).copy()
+            for k, v in (vectors or {}).items()
+        }
         self.synthesized_calls: int = 0
         self.structural_eval_calls: int = 0
+        descriptors: dict[str, dict[str, Any]] = {
+            k: {"ground_digest": op.ground_digest, "shape": [op.rows, op.cols]}
+            for k, op in sorted(self._ops.items())
+        }
+        for k, arr in sorted(self._vectors.items()):
+            norm_arr = np.where(arr == 0.0, np.float32(0.0), arr)
+            descriptors[k] = {"sha256": sha256_hex(norm_arr.tobytes()), "shape": list(arr.shape)}
+        self.contract = ModelGroundContract(
+            model_id=self.model_id,
+            revision=self.revision,
+            architecture=self.inspect_architecture(),
+            tensor_descriptors=descriptors,
+            evidence_scope="SYNTHETIC",
+        )
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self._ops or name in self._vectors
+
+    def has_structural_op(self, name: str) -> bool:
+        return name in self._ops
+
+    def prefetch_tensors(self, names: Sequence[str], *, max_workers: int = 4) -> None:
+        return None
 
     def eval_structural(self, name: str, x_mk: np.ndarray) -> np.ndarray:
         """Zero-materialization pure Virtual-Layer operator evaluation."""
@@ -981,6 +1087,16 @@ class ProceduralGroundWeightProvider:
         return self._ops[name].matvec(x_mk)
 
     def fetch_weight(self, name: str) -> tuple[np.ndarray, dict[str, Any]]:
+        if name in self._vectors:
+            w = self._vectors[name].copy()
+            return w, {
+                "bytes": int(w.nbytes),
+                "dtype": "F32",
+                "evidence_scope": "SYNTHETIC",
+                "name": name,
+                "provenance": "PROCEDURAL_GROUND_SYNTHESIS",
+                "shape": list(w.shape),
+            }
         if name not in self._ops:
             raise KeyError(f"Unknown procedural operator {name!r}.")
         self.synthesized_calls += 1

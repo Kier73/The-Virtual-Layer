@@ -13,8 +13,10 @@ Subcommands:
 - `daemon`      — Start persistent `VL-Daemon` HTTP JSON runtime (`DiskPageSpace` + `PersistentStructuralMemory` + `VLRouter` + `VL-VI`).
 - `mcp`         — Start live Model Context Protocol (`MCP` JSON-RPC 2.0 over stdio) server for external VIs / AI agents.
 - `route`       — Route any `VL-IR` JSON task (auto-analyzed or explicit) through persistent `VLRouter` & print verified receipt.
-- `infer`       — Run real end-to-end multi-layer inference (`SmolLM2-135M-Instruct` etc.) over `DiskPageSpace` + RTX CUDA + `ErrorEnclosureCertificate`.
-- `infer-moe`   — Run real sharded sparse Top-K MoE inference (`Qwen/Qwen3-30B-A3B`, `OLMoE`) streaming ONLY active experts over HTTP `Range:`.
+- `infer`         — Run real end-to-end multi-layer inference (`SmolLM2-135M-Instruct` etc.) over `DiskPageSpace` + RTX CUDA + `ErrorEnclosureCertificate`.
+- `infer-moe`     — Run real sharded sparse Top-K MoE inference (`Qwen/Qwen3-30B-A3B`, `OLMoE`) streaming ONLY active experts over HTTP `Range:`.
+- `observe`       — Observe raw HTTP/HTML/JSON/table/text/bytes at face value via active Structural-Vision perception (`vl.perception`).
+- `inspect-model` — Classify any HuggingFace model along 5 orthogonal axes (`Container x WireQuant x TokenMixer x Residual x FFN`) & 8 GB RTX VRAM budget (`--fast` for config-only probe).
 """
 
 from __future__ import annotations
