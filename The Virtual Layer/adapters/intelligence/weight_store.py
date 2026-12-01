@@ -1,0 +1,865 @@
+r"""Stage 5 Universal `WeightProvider`, All-Format Wire Codecs (`FP8`/`NVFP4`/`MXFP4`/`AWQ`/`BF16`),
+Fused-3D MoE Slicing, 5-Axis 2026 Frontier Architecture Registry, Composable Primitives
+(`GDN`, `ShortConv`, `mHC`), and `ProceduralGroundWeightProvider` (`adapters/intelligence/weight_store.py`).
+
+Governing Factorization:
+$$\mathcal{M} = \text{Container} \times \text{WireQuant} \times \text{TokenMixer} \times \text{Residual} \times \text{FFN}$$
+$$\mathcal{W}: (\text{tensor\_name},\; \text{slice\_spec},\; \text{precision\_mode}) \longrightarrow \texttt{ResidentWeightHandle} \cup \texttt{Refusal}.$$
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import numpy as np
+
+from adapters.cuda import VramResidentPool, dequantize_fp4_e2m1_grouped
+from adapters.intelligence import IntelligenceError, SafetensorsRangeReader
+from adapters.intelligence.inference import ShardedSafetensorsRangeMemory
+from vl.accel import BRIDGE
+from vl.canonical import domain_digest
+from vl.perception import ActiveStreamObserver, ModelGroundContract, StreamRoute
+
+# Precomputed 256-entry OCP FP8 E4M3 lookup table (exact IEEE/OCP semantics; 0x7F/0xFF -> NaN)
+def _build_fp8_e4m3_lut() -> np.ndarray:
+    lut = np.empty(256, dtype=np.float32)
+    for u in range(256):
+        if u in (0x7F, 0xFF):
+            lut[u] = np.float32("nan")
+            continue
+        sign = -1.0 if (u & 0x80) else 1.0
+        exp = (u >> 3) & 0x0F
+        mant = u & 0x07
+        if exp == 0:
+            lut[u] = np.float32(sign * (2.0**-6) * (mant / 8.0))
+        else:
+            lut[u] = np.float32(sign * (2.0 ** (exp - 7)) * (1.0 + mant / 8.0))
+    return lut
+
+
+FP8_E4M3_LUT: np.ndarray = _build_fp8_e4m3_lut()
+RTX4060_SAFE_VRAM_CAP_BYTES: int = int(6.80 * (1024**3))
+
+
+# ============================================================================
+# 1. Unified `WeightProvider` Protocol
+# ============================================================================
+
+
+class WeightProvider(Protocol):
+    """Source-agnostic weight acquisition contract shared by HTTP streaming and procedural Grounds."""
+
+    def fetch_weight(self, name: str) -> tuple[np.ndarray, dict[str, Any]]: ...
+
+    def fetch_rows(self, name: str, row_indices: Sequence[int]) -> tuple[np.ndarray, dict[str, Any]]: ...
+
+    def fetch_expert_slice(self, name: str, expert_idx: int) -> tuple[np.ndarray, dict[str, Any]]: ...
+
+    def inspect_architecture(self) -> dict[str, Any]: ...
+
+    def stats(self) -> dict[str, Any]: ...
+
+    def close(self) -> None: ...
+
+
+# ============================================================================
+# 2. All-Format Wire Decoders (`BF16`, `F16`, `FP8`, `NVFP4`/`MXFP4`, `AWQ`/`GPTQ`)
+# ============================================================================
+
+
+def dequant_ue8m0_bytes(scale_bytes: np.ndarray) -> np.ndarray:
+    """Decode OCP `UE8M0` exponent bytes (`2^(u - 127)`, `0xFF -> NaN`) into float32."""
+    u = np.asarray(scale_bytes, dtype=np.uint8)
+    out = np.ldexp(np.ones(u.shape, dtype=np.float32), u.astype(np.int32) - 127)
+    out = np.where(u == np.uint8(0xFF), np.float32("nan"), out)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def decode_fp8_e4m3_block(
+    q_bytes: bytes | memoryview | np.ndarray,
+    shape: tuple[int, ...],
+    *,
+    scales: np.ndarray | None = None,
+    scale_dtype: str = "F32",
+    block_rows: int = 128,
+    block_cols: int = 128,
+) -> np.ndarray:
+    """Decode OCP `F8_E4M3` tensor with optional block-wise FP32 (`weight_scale_inv`) or `UE8M0` scales."""
+    raw_u8 = (
+        np.asarray(q_bytes, dtype=np.uint8).reshape(shape)
+        if isinstance(q_bytes, np.ndarray)
+        else np.frombuffer(q_bytes, dtype=np.uint8).reshape(shape)
+    )
+    if scales is not None and scale_dtype == "UE8M0" and len(shape) == 2 and block_rows > 0 and block_cols > 0:
+        # Fast native Rust `vl-core` block decoder for any 2D UE8M0 block grid!
+        s_u8 = np.ascontiguousarray(scales, dtype=np.uint8)
+        try:
+            return np.ascontiguousarray(
+                BRIDGE.dequant_f8_e4m3_ue8m0_f32(raw_u8, s_u8, block_rows, block_cols),
+                dtype=np.float32,
+            )
+        except ValueError as exc:
+            raise IntelligenceError(str(exc)) from exc
+    vals = FP8_E4M3_LUT[raw_u8]
+    if not np.isfinite(vals).all():
+        raise IntelligenceError("Non-finite FP8 E4M3 byte encountered during wire decode.")
+    if scales is None:
+        return np.ascontiguousarray(vals, dtype=np.float32)
+    sc = dequant_ue8m0_bytes(scales) if scale_dtype == "UE8M0" else np.asarray(scales, dtype=np.float32)
+    if not np.isfinite(sc).all():
+        raise IntelligenceError("Non-finite FP8 block scale encountered.")
+    if sc.ndim == 0 or sc.size == 1:
+        return np.ascontiguousarray(vals * float(sc.reshape(-1)[0]), dtype=np.float32)
+    if vals.ndim != 2 or sc.ndim != 2:
+        raise IntelligenceError("Block-scaled FP8 decoding requires 2D weights and 2D scales.")
+    rows, cols = vals.shape
+    if rows == 0 or cols == 0:
+        return np.ascontiguousarray(vals, dtype=np.float32)
+    br = np.arange(rows) // block_rows
+    bc = np.arange(cols) // block_cols
+    if br[-1] >= sc.shape[0] or bc[-1] >= sc.shape[1]:
+        raise IntelligenceError("FP8 block scale tensor is smaller than weight block grid.")
+    return np.ascontiguousarray(vals * sc[np.ix_(br, bc)], dtype=np.float32)
+
+
+def decode_packed_int4_awq_gptq(
+    qweight_i32: np.ndarray,
+    scales_f32: np.ndarray,
+    *,
+    qzeros_i32: np.ndarray | None = None,
+    group_size: int = 128,
+    zero_point_default: float = 8.0,
+) -> np.ndarray:
+    """Decode packed `AWQ`/`GPTQ` INT4 (`int32` holding 8 4-bit unsigned nibbles along K) -> `[N, K]` FP32.
+
+    Convention: `qweight_i32` has shape `[N, K // 8]` (8 contiguous 4-bit nibbles per uint32 word,
+    LSB first), `scales_f32` has shape `[N, ceil(K / group_size)]`, optional `qzeros_i32` has shape
+    `[N, ceil(num_groups / 8)]` or unpacked `[N, num_groups]`.
+    """
+    qw = np.ascontiguousarray(qweight_i32).view(np.uint32)
+    sc = np.ascontiguousarray(scales_f32, dtype=np.float32)
+    if qw.ndim != 2 or sc.ndim != 2 or qw.shape[0] != sc.shape[0]:
+        raise IntelligenceError("Invalid shapes for packed AWQ/GPTQ INT4 decode.")
+    n_out, packed_k = int(qw.shape[0]), int(qw.shape[1])
+    k_in = packed_k * 8
+    shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+    unpacked = ((qw[:, :, None] >> shifts[None, None, :]) & np.uint32(0x0F)).reshape(n_out, k_in).astype(np.float32)
+
+    num_groups = (k_in + group_size - 1) // group_size
+    if sc.shape[1] != num_groups:
+        raise IntelligenceError(f"Expected {num_groups} scale groups for K={k_in}, got {sc.shape[1]}.")
+    grp_idx = np.arange(k_in) // group_size
+    if qzeros_i32 is None:
+        zeros = np.full((n_out, num_groups), float(zero_point_default), dtype=np.float32)
+    else:
+        qz = np.asarray(qzeros_i32)
+        if qz.shape == (n_out, num_groups):
+            zeros = qz.astype(np.float32)
+        else:
+            qz_u32 = np.ascontiguousarray(qz).view(np.uint32)
+            qz_unp = ((qz_u32[:, :, None] >> shifts[None, None, :]) & np.uint32(0x0F)).reshape(n_out, -1)
+            zeros = qz_unp[:, :num_groups].astype(np.float32)
+    return np.ascontiguousarray((unpacked - zeros[:, grp_idx]) * sc[:, grp_idx], dtype=np.float32)
+
+
+def decode_wire_tensor(
+    raw: bytes | memoryview,
+    dtype: str,
+    shape: tuple[int, ...],
+    *,
+    scales: np.ndarray | None = None,
+    scale_dtype: str = "F32",
+    qzeros: np.ndarray | None = None,
+    group_size: int | None = None,
+    block_rows: int = 128,
+    block_cols: int = 128,
+) -> np.ndarray:
+    """Universal Stage 5 wire decoder covering standard, FP8, NVFP4, MXFP4, and AWQ/GPTQ tensors."""
+    dt = dtype.upper()
+    if dt in ("F32", "F64", "F16", "BF16", "U8", "I32", "I64"):
+        return SafetensorsRangeReader.decode_tensor_bytes(raw, dt, shape)
+    if dt in ("F8_E4M3", "FP8_E4M3", "FP8"):
+        return decode_fp8_e4m3_block(
+            raw, shape, scales=scales, scale_dtype=scale_dtype, block_rows=block_rows, block_cols=block_cols
+        )
+    if dt in ("NVFP4", "MXFP4", "F4", "FP4_E2M1"):
+        if len(shape) != 2:
+            raise IntelligenceError(f"{dt} decode requires 2D logical shape [N, K].")
+        n_out, k_in = int(shape[0]), int(shape[1])
+        gs = (32 if dt == "MXFP4" else 16) if group_size is None else int(group_size)
+        k_packed = (k_in + 1) // 2
+        packed = np.frombuffer(raw, dtype=np.uint8).reshape(n_out, k_packed)
+        if scales is None:
+            num_groups = (k_in + gs - 1) // gs
+            sc = np.ones((n_out, num_groups), dtype=np.float32)
+        elif scale_dtype == "UE8M0":
+            sc = dequant_ue8m0_bytes(scales)
+        elif scale_dtype in ("F8_E4M3", "FP8_E4M3"):
+            sc = FP8_E4M3_LUT[np.asarray(scales, dtype=np.uint8)]
+        else:
+            sc = np.asarray(scales, dtype=np.float32)
+        return dequantize_fp4_e2m1_grouped(packed, sc, k_in=k_in, group_size=gs)
+    if dt in ("AWQ_INT4", "GPTQ_INT4"):
+        if len(shape) != 2 or scales is None:
+            raise IntelligenceError(f"{dt} decode requires logical [N, K] shape and group scales.")
+        n_out, k_in = int(shape[0]), int(shape[1])
+        if k_in % 8 != 0:
+            raise IntelligenceError(f"{dt} K dimension must be divisible by 8, got {k_in}.")
+        qw = np.frombuffer(raw, dtype="<i4").reshape(n_out, k_in // 8)
+        return decode_packed_int4_awq_gptq(
+            qw, scales, qzeros_i32=qzeros, group_size=128 if group_size is None else int(group_size)
+        )
+    raise IntelligenceError(f"Unsupported wire tensor dtype {dtype!r}.")
+
+
+def slice_fused_3d_expert_offsets(
+    tensor_meta: Mapping[str, Any], expert_idx: int
+) -> tuple[int, int, tuple[int, int], str]:
+    """Compute exact byte-range `[rel_lo, rel_hi)` of expert `expert_idx` inside a fused 3D MoE tensor `[E, D_out, D_in]`."""
+    shape = tuple(int(s) for s in tensor_meta["shape"])
+    if len(shape) != 3:
+        raise IntelligenceError(f"Expected 3D fused MoE tensor [E, D_out, D_in], got shape {shape}.")
+    num_experts, d_out, d_in = shape
+    if isinstance(expert_idx, bool) or not isinstance(expert_idx, int) or not (0 <= expert_idx < num_experts):
+        raise IntelligenceError(f"expert_idx {expert_idx} out of bounds for num_experts={num_experts}.")
+    lo, hi = int(tensor_meta["offsets"][0]), int(tensor_meta["offsets"][1])
+    total_bytes = hi - lo
+    if total_bytes % num_experts != 0:
+        raise IntelligenceError("Fused 3D MoE tensor byte length is not divisible by num_experts.")
+    expert_bytes = total_bytes // num_experts
+    e_lo = lo + expert_idx * expert_bytes
+    e_hi = e_lo + expert_bytes
+    return e_lo, e_hi, (d_out, d_in), str(tensor_meta["dtype"])
+
+
+# ============================================================================
+# 3. 5-Axis Composable 2026 Frontier Architecture Registry & 8 GB VRAM Budgeter
+# ============================================================================
+
+
+def unwrap_text_config(config: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str]:
+    """Unwrap VLM `text_config` wrapper (Qwen3.5/3.8, GLM-5.3, DeepSeek-V4.1, Gemma 3/4) cleanly."""
+    if isinstance(config.get("text_config"), Mapping):
+        inner = dict(config["text_config"])
+        if "model_type" not in inner and "model_type" in config:
+            inner["model_type"] = config["model_type"]
+        if "quantization_config" not in inner and "quantization_config" in config:
+            inner["quantization_config"] = config["quantization_config"]
+        return inner, True, "model.language_model."
+    return dict(config), False, "model."
+
+
+def inspect_model_architecture(
+    config: Mapping[str, Any],
+    *,
+    tensor_names: Sequence[str] | None = None,
+    total_model_bytes: int | None = None,
+    vram_cap_bytes: int = RTX4060_SAFE_VRAM_CAP_BYTES,
+) -> dict[str, Any]:
+    """Classify ANY 2024-2026 open model along the 5 orthogonal axes + compute 8 GB RTX 4060 VRAM budget."""
+    text_cfg, is_multimodal, default_prefix = unwrap_text_config(config)
+    model_type = str(text_cfg.get("model_type") or config.get("model_type") or "unknown").lower()
+
+    # Axis 1: Container
+    container = "multimodal_text_config" if is_multimodal else "standard_text"
+
+    # Axis 2: WireQuant
+    qcfg = text_cfg.get("quantization_config") or config.get("quantization_config") or {}
+    qmethod = str(qcfg.get("quant_method") or qcfg.get("quant_algo") or "").lower()
+    dtype_str = str(text_cfg.get("torch_dtype") or config.get("torch_dtype") or "bfloat16").lower()
+    if "nvfp4" in qmethod or "fp4" in qmethod:
+        wire_quant = "nvfp4"
+    elif "mxfp4" in qmethod:
+        wire_quant = "mxfp4"
+    elif "fp8" in qmethod or "f8_e4m3" in dtype_str:
+        wire_quant = "fp8_block"
+    elif "awq" in qmethod:
+        wire_quant = "awq_int4"
+    elif "gptq" in qmethod:
+        wire_quant = "gptq_int4"
+    elif "bfloat16" in dtype_str or dtype_str == "bf16":
+        wire_quant = "bf16"
+    elif "float16" in dtype_str or dtype_str == "f16":
+        wire_quant = "f16"
+    elif "float32" in dtype_str or dtype_str == "f32":
+        wire_quant = "f32"
+    else:
+        wire_quant = "bf16"
+
+    # Axis 3: TokenMixer
+    layer_types = text_cfg.get("layer_types") or []
+    layer_types_l = [str(lt).lower() for lt in layer_types] if isinstance(layer_types, Sequence) else []
+    has_gdn = any("linear_attention" in lt or "deltanet" in lt or "gdn" in lt for lt in layer_types_l) or (
+        "linear_num_key_heads" in text_cfg
+        or "linear_conv_kernel_dim" in text_cfg
+        or model_type in ("qwen4_exp", "qwen3_5_moe")
+    )
+    has_mla = (
+        text_cfg.get("kv_lora_rank") is not None
+        or model_type in ("deepseek_v41", "deepseek_v3", "glm5_next", "ernie5_5_moe")
+    )
+    has_shortconv = any("conv" in lt or "ssm" in lt for lt in layer_types_l) or model_type in ("lfm3", "lfm2")
+    n_heads = int(text_cfg.get("num_attention_heads") or 16)
+    n_kv_heads = int(text_cfg.get("num_key_value_heads") or n_heads)
+    if has_gdn:
+        token_mixer = "hybrid_gdn_gqa"
+    elif has_mla:
+        token_mixer = "mla"
+    elif has_shortconv:
+        token_mixer = "hybrid_shortconv_gqa"
+    elif n_kv_heads == 1:
+        token_mixer = "mqa"
+    else:
+        token_mixer = "gqa"
+
+    # Axis 4: Residual Connector (`mHC` Birkhoff vs standard)
+    has_mhc = bool(
+        text_cfg.get("use_mhc")
+        or text_cfg.get("mhc_streams")
+        or text_cfg.get("hyper_connection_streams")
+        or (tensor_names is not None and any("mhc" in n.lower() or "hyper_conn" in n.lower() for n in tensor_names))
+        or model_type in ("glm5_next",)
+    )
+    residual = "mhc_birkhoff" if has_mhc else "standard"
+
+    # Axis 5: FFN / MoE
+    num_experts = int(
+        text_cfg.get("num_experts")
+        or text_cfg.get("num_local_experts")
+        or text_cfg.get("n_routed_experts")
+        or 0
+    )
+    top_k = int(text_cfg.get("num_experts_per_tok") or text_cfg.get("top_k") or (1 if num_experts == 0 else 2))
+    has_shared_expert = bool(
+        text_cfg.get("shared_expert_intermediate_size")
+        or text_cfg.get("n_shared_experts")
+        or text_cfg.get("moe_shared_expert_intermediate_size")
+    )
+    if num_experts >= 128 and (top_k / float(num_experts)) <= 0.05:
+        ffn = "ultra_sparse_moe"
+    elif num_experts > 0:
+        ffn = "sparse_moe"
+    else:
+        ffn = "dense_swiglu"
+
+    # 8 GB RTX 4060 VRAM Feasibility Equation
+    n_layers = int(text_cfg.get("num_hidden_layers") or 24)
+    hidden = int(text_cfg.get("hidden_size") or 2048)
+    vocab = int(text_cfg.get("vocab_size") or 32768)
+    head_dim = int(text_cfg.get("head_dim") or (hidden // max(1, n_heads)))
+    inter = int(
+        text_cfg.get("moe_intermediate_size")
+        or text_cfg.get("intermediate_size")
+        or (hidden * 4)
+    )
+    bytes_per_param_i4 = 0.5625  # 0.5 B packed nibble + 4 B / 128 group scale
+    bytes_per_param_fp4 = 0.75   # 0.5 B packed E2M1 + 4 B / 16 NVFP4 scale
+
+    # Shared non-expert attention/router/head parameters
+    attn_params_per_layer = (
+        hidden * (n_heads * head_dim)
+        + 2 * hidden * (n_kv_heads * head_dim)
+        + (n_heads * head_dim) * hidden
+        + (hidden * num_experts if num_experts > 0 else 3 * hidden * inter)
+    )
+    lm_head_params = vocab * hidden
+    shared_params = n_layers * attn_params_per_layer + lm_head_params
+    shared_bytes_i4 = int(shared_params * bytes_per_param_i4)
+    kv_state_reserve = 256 * 1024 * 1024  # 256 MiB working KV/GDN/scratch reserve
+
+    one_expert_params = 3 * hidden * inter if num_experts > 0 else 0
+    one_expert_bytes_i4 = int(one_expert_params * bytes_per_param_i4) if one_expert_params else 0
+    one_expert_bytes_fp4 = int(one_expert_params * bytes_per_param_fp4) if one_expert_params else 0
+
+    headroom_bytes = max(0, vram_cap_bytes - shared_bytes_i4 - kv_state_reserve)
+    resident_experts_i4 = (headroom_bytes // one_expert_bytes_i4) if one_expert_bytes_i4 > 0 else 0
+    resident_experts_fp4 = (headroom_bytes // one_expert_bytes_fp4) if one_expert_bytes_fp4 > 0 else 0
+    total_experts_all_layers = num_experts * n_layers
+    active_pct = round(100.0 * top_k / float(num_experts), 3) if num_experts > 0 else 100.0
+
+    # Detect fused 3D expert naming if tensor_names supplied
+    fused_3d_experts = bool(
+        tensor_names is not None
+        and any("experts.gate_up_proj" in n or "experts.w1" in n for n in tensor_names)
+    )
+
+    return {
+        "active_expert_pct": active_pct,
+        "axes": {
+            "container": container,
+            "ffn": ffn,
+            "residual": residual,
+            "token_mixer": token_mixer,
+            "wire_quant": wire_quant,
+        },
+        "default_tensor_prefix": default_prefix,
+        "fused_3d_experts": fused_3d_experts,
+        "has_shared_expert": has_shared_expert,
+        "head_dim": head_dim,
+        "hidden_size": hidden,
+        "is_multimodal_wrapper": is_multimodal,
+        "kv_lora_rank": text_cfg.get("kv_lora_rank"),
+        "model_type": model_type,
+        "num_attention_heads": n_heads,
+        "num_experts": num_experts,
+        "num_experts_per_tok": top_k,
+        "num_hidden_layers": n_layers,
+        "num_key_value_heads": n_kv_heads,
+        "total_model_bytes": total_model_bytes,
+        "vram_budget_8gb": {
+            "fits_shared_in_8gb_int4": (shared_bytes_i4 + kv_state_reserve) <= vram_cap_bytes,
+            "one_expert_mib_fp4": round(one_expert_bytes_fp4 / (1024**2), 3),
+            "one_expert_mib_int4": round(one_expert_bytes_i4 / (1024**2), 3),
+            "resident_experts_fp4": int(resident_experts_fp4),
+            "resident_experts_int4": int(resident_experts_i4),
+            "resident_fraction_int4": (
+                round(min(1.0, resident_experts_i4 / float(total_experts_all_layers)), 4)
+                if total_experts_all_layers > 0
+                else (1.0 if (shared_bytes_i4 + kv_state_reserve) <= vram_cap_bytes else 0.0)
+            ),
+            "safe_cap_gib": round(vram_cap_bytes / (1024**3), 2),
+            "shared_weights_mib_int4": round(shared_bytes_i4 / (1024**2), 2),
+        },
+    }
+
+
+# ============================================================================
+# 4. Composable 2026 Frontier Primitives (`GDN`, `ShortConv`, `mHC` Birkhoff)
+# ============================================================================
+
+
+def realize_causal_conv1d_step(
+    x_t: np.ndarray,
+    weight_ck: np.ndarray,
+    history_prev: np.ndarray,
+    *,
+    bias_c: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-step causal depthwise conv1d (`[C]` + history `[K-1, C]` -> `(y_t[C], history_next[K-1, C])`)."""
+    x64 = np.asarray(x_t, dtype=np.float64).ravel()
+    w64 = np.asarray(weight_ck, dtype=np.float64)
+    h64 = np.asarray(history_prev, dtype=np.float64)
+    if w64.ndim != 2:
+        raise IntelligenceError("weight_ck must have shape [C, K].")
+    c_dim, k_len = int(w64.shape[0]), int(w64.shape[1])
+    if x64.shape != (c_dim,) or h64.shape != (max(0, k_len - 1), c_dim):
+        raise IntelligenceError("Shape mismatch in realize_causal_conv1d_step.")
+    window = np.vstack([h64, x64[None, :]]) if k_len > 1 else x64[None, :]
+    # window is [K, C], w64 is [C, K] -> elementwise dot along K per channel
+    y = np.sum(window.T * w64, axis=1)
+    if bias_c is not None:
+        y = y + np.asarray(bias_c, dtype=np.float64).ravel()
+    next_hist = window[1:, :].copy() if k_len > 1 else np.empty((0, c_dim), dtype=np.float64)
+    return y.astype(np.float32), next_hist.astype(np.float32)
+
+
+def realize_gated_deltanet_step(
+    q_t: np.ndarray,
+    k_t: np.ndarray,
+    v_t: np.ndarray,
+    alpha_t: np.ndarray,
+    beta_t: np.ndarray,
+    state_prev: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Exact Gated DeltaNet (`GDN`) linear-attention recurrence (Qwen3.5 / Qwen3.8):
+    $$S_t = \alpha_t\, S_{t-1}\bigl(I - \beta_t\, k_t k_t^\top\bigr) + \beta_t\, v_t k_t^\top,
+      \qquad y_t = S_t\, q_t.$$
+    Shapes: `q_t, k_t`: `[H, d_k]`; `v_t`: `[H, d_v]`; `alpha_t, beta_t`: `[H]`;
+    `state_prev`: `[H, d_v, d_k]`. Constant $O(H d_k d_v)$ state!
+    """
+    q64 = np.asarray(q_t, dtype=np.float64)
+    k64 = np.asarray(k_t, dtype=np.float64)
+    v64 = np.asarray(v_t, dtype=np.float64)
+    a64 = np.asarray(alpha_t, dtype=np.float64).ravel()
+    b64 = np.asarray(beta_t, dtype=np.float64).ravel()
+    s64 = np.asarray(state_prev, dtype=np.float64)
+    if s64.ndim != 3:
+        raise IntelligenceError("GDN state_prev must have shape [H, d_v, d_k].")
+    n_heads, d_v, d_k = s64.shape
+    if (
+        q64.shape != (n_heads, d_k)
+        or k64.shape != (n_heads, d_k)
+        or v64.shape != (n_heads, d_v)
+        or a64.shape != (n_heads,)
+        or b64.shape != (n_heads,)
+    ):
+        raise IntelligenceError("Shape mismatch in realize_gated_deltanet_step.")
+    # Decay previous state: S_dec = alpha_t * S_{t-1}
+    s_dec = a64[:, None, None] * s64
+    # Delta error: v_pred = S_dec @ k_t  -> shape [H, d_v]
+    v_pred = np.einsum("hvk,hk->hv", s_dec, k64)
+    # Rank-1 delta update: S_t = S_dec + beta_t * (v_t - v_pred) outer k_t
+    delta_v = b64[:, None] * (v64 - v_pred)
+    s_next = s_dec + np.einsum("hv,hk->hvk", delta_v, k64)
+    # Readout: y_t = S_t @ q_t -> shape [H, d_v]
+    y_t = np.einsum("hvk,hk->hv", s_next, q64)
+    return y_t.astype(np.float32), s_next.astype(np.float32)
+
+
+def realize_shortconv_step(
+    x_t: np.ndarray,
+    w_in: np.ndarray,
+    conv_w: np.ndarray,
+    w_out: np.ndarray,
+    history_prev: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """LiquidAI LFM3-style gated causal ShortConv token mixer step."""
+    x64 = np.asarray(x_t, dtype=np.float64).ravel()
+    proj = (x64 @ np.asarray(w_in, dtype=np.float64).T)
+    d = x64.shape[0]
+    if proj.shape[0] != 3 * d:
+        raise IntelligenceError("w_in must map hidden d -> 3*d (B, C, x_proj) in realize_shortconv_step.")
+    b_gate, c_gate, x_in = proj[:d], proj[d : 2 * d], proj[2 * d :]
+    conv_in = (b_gate * x_in).astype(np.float32)
+    conv_out, next_hist = realize_causal_conv1d_step(conv_in, conv_w, history_prev)
+    gated = c_gate * conv_out.astype(np.float64)
+    y = gated @ np.asarray(w_out, dtype=np.float64).T
+    return y.astype(np.float32), next_hist
+
+
+def realize_mhc_residual(
+    streams_sd: np.ndarray,
+    h_pre_s: np.ndarray,
+    h_post_s: np.ndarray,
+    h_res_logits_ss: np.ndarray,
+    branch_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    sinkhorn_iters: int = 20,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Manifold-Constrained Hyper-Connections (`mHC` Birkhoff residual, GLM-5.3 / DeepSeek-V4.1):
+    $$H_{\text{res}} = \operatorname{Sinkhorn}(H_{\text{logits}}) \in \mathcal{B}_S, \qquad
+      X_{\text{next}} = H_{\text{res}} X + h_{\text{post}} \otimes f(h_{\text{pre}}^\top X).$$
+    Backed directly by native `vl-core` `sinkhorn_birkhoff_f32`!
+    """
+    x = np.asarray(streams_sd, dtype=np.float32)
+    hp = np.asarray(h_pre_s, dtype=np.float32).ravel()
+    hq = np.asarray(h_post_s, dtype=np.float32).ravel()
+    logits = np.ascontiguousarray(h_res_logits_ss, dtype=np.float32)
+    if x.ndim != 2 or logits.ndim != 2 or logits.shape[0] != logits.shape[1] or logits.shape[0] != x.shape[0]:
+        raise IntelligenceError("Invalid mHC stream/matrix shapes.")
+    hc = int(x.shape[0])
+    if hp.shape != (hc,) or hq.shape != (hc,):
+        raise IntelligenceError("h_pre_s and h_post_s must match stream count S.")
+    mixes = np.concatenate([hp, hq, logits.ravel()]).astype(np.float32)[None, :]
+    scale = np.ones(3, dtype=np.float32)
+    base = np.zeros((2 + hc) * hc, dtype=np.float32)
+    pre_out, post_out, comb_out = BRIDGE.sinkhorn_birkhoff_f32(
+        mixes, scale, base, hc, sinkhorn_iters=sinkhorn_iters, eps=eps
+    )
+    h_pre = np.asarray(pre_out[0], dtype=np.float64)
+    h_post = np.asarray(post_out[0], dtype=np.float64)
+    h_res = np.asarray(comb_out[0], dtype=np.float32)
+    branch_in = h_pre @ x.astype(np.float64)
+    branch_out = np.asarray(branch_fn(branch_in.astype(np.float32)), dtype=np.float64).ravel()
+    mixed = h_res.astype(np.float64) @ x.astype(np.float64) + np.outer(h_post, branch_out)
+    return mixed.astype(np.float32), h_res
+
+
+# ============================================================================
+# 5. `UniversalHttpWeightProvider` (Active-Perception Streaming Over HTTP `Range:`)
+# ============================================================================
+
+
+class UniversalHttpWeightProvider:
+    """Stage 5 `WeightProvider` coupling `ShardedSafetensorsRangeMemory`, all wire codecs,
+    fused-3D MoE slicing, 4-identity `ModelGroundContract`, and `ActiveStreamObserver`!
+    """
+
+    def __init__(
+        self,
+        mem: ShardedSafetensorsRangeMemory,
+        *,
+        vram_pool: VramResidentPool | None = None,
+        active_observer: ActiveStreamObserver | None = None,
+    ) -> None:
+        self.mem = mem
+        self.vram_pool = vram_pool
+        self.active_observer = active_observer if active_observer is not None else ActiveStreamObserver(
+            dimension=32, stream_id=f"weights:{mem.repo_id}"
+        )
+        self.arch = inspect_model_architecture(
+            mem.config,
+            tensor_names=list(mem.weight_map.keys()),
+            total_model_bytes=mem.total_model_bytes,
+        )
+        self.contract = ModelGroundContract(
+            model_id=mem.repo_id,
+            revision=mem.revision,
+            architecture=self.arch,
+            tensor_descriptors={"tensor_count": {"value": len(mem.weight_map)}},
+            evidence_scope="OBSERVED_RANGE",
+        )
+        self.active_routes: dict[str, int] = {"WARMUP": 0, "ROUTINE": 0, "INSPECT": 0, "NOVEL": 0}
+
+    def observe_activation_step(self, hidden_vec: Sequence[float], *, unit_id: str) -> StreamRoute:
+        """Feed live hidden/router state into two-timescale `ActiveStreamObserver` to direct prefetch/precision."""
+        step = self.active_observer.observe_vector(hidden_vec, unit_id=unit_id)
+        self.active_routes[step.route.value] = self.active_routes.get(step.route.value, 0) + 1
+        return step.route
+
+    def fetch_weight(self, name: str) -> tuple[np.ndarray, dict[str, Any]]:
+        if name not in self.mem.weight_map:
+            raise KeyError(f"Tensor {name!r} not in model weight_map.")
+        shard = self.mem.weight_map[name]
+        data_base, tensors = self.mem._ensure_shard_header(shard)
+        meta = tensors[name]
+        lo, hi = meta["offsets"]
+        raw, prov = self.mem._fetch_shard_span(shard, data_base + lo, data_base + hi)
+        dt = str(meta["dtype"])
+        shape = tuple(int(s) for s in meta["shape"])
+        scale_name = f"{name}_scale_inv"
+        scales: np.ndarray | None = None
+        if dt.upper() in ("F8_E4M3", "FP8_E4M3") and self.mem.has_tensor(scale_name):
+            scales, _ = self.mem.fetch_tensor(scale_name)
+        arr = decode_wire_tensor(raw, dt, shape, scales=scales)
+        return arr, {
+            "bytes": hi - lo,
+            "dtype": dt,
+            "evidence_scope": "OBSERVED_RANGE",
+            "model_ground_digest": self.contract.ground_digest,
+            "name": name,
+            "provenance": prov,
+            "shape": list(shape),
+        }
+
+    def fetch_rows(self, name: str, row_indices: Sequence[int]) -> tuple[np.ndarray, dict[str, Any]]:
+        return self.mem.fetch_tensor_rows(name, row_indices)
+
+    def fetch_expert_slice(self, name: str, expert_idx: int) -> tuple[np.ndarray, dict[str, Any]]:
+        """Fetch ONLY expert `expert_idx` bytes from a fused 3D MoE tensor `[E, D_out, D_in]`."""
+        if name not in self.mem.weight_map:
+            raise KeyError(f"Tensor {name!r} not in model weight_map.")
+        shard = self.mem.weight_map[name]
+        data_base, tensors = self.mem._ensure_shard_header(shard)
+        meta = tensors[name]
+        e_lo, e_hi, sub_shape, dt = slice_fused_3d_expert_offsets(meta, expert_idx)
+        raw, prov = self.mem._fetch_shard_span(shard, data_base + e_lo, data_base + e_hi)
+        arr = decode_wire_tensor(raw, dt, sub_shape)
+        return arr, {
+            "bytes": e_hi - e_lo,
+            "dtype": dt,
+            "evidence_scope": "OBSERVED_RANGE",
+            "expert_idx": expert_idx,
+            "full_tensor_bytes": int(meta["offsets"][1]) - int(meta["offsets"][0]),
+            "name": name,
+            "provenance": prov,
+            "shape": list(sub_shape),
+        }
+
+    def inspect_architecture(self) -> dict[str, Any]:
+        return dict(self.arch)
+
+    def stats(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "active_routes": dict(self.active_routes),
+            "architecture": self.arch["axes"],
+            "model_ground_digest": self.contract.ground_digest,
+            "range_memory": self.mem.stats(),
+        }
+        if self.vram_pool is not None:
+            out["vram_pool"] = self.vram_pool.stats()
+        return out
+
+    def close(self) -> None:
+        self.mem.close()
+        if self.vram_pool is not None:
+            self.vram_pool.close()
+
+
+# ============================================================================
+# 6. `StructuralLinearOperator` & `ProceduralGroundWeightProvider` (Stage 5 M5.6)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class StructuralLinearOperator:
+    r"""Exact sufficient-statistic operator from `VL-64`:
+    $$y_i = (\alpha + \beta i)\sum_j x_j + (\gamma + \delta i)\sum_j j x_j
+      + \sum_{q=0}^{P-1} c_{(q - s i)\bmod P}\tilde{x}_q + U_i(V^\top x) + (\Delta x)_i.$$
+    Evaluates in $O(M + N + M P + R(M + N) + |\operatorname{supp}(\Delta)|)$ WITHOUT materializing $W \in \mathbb{R}^{M \times N}$!
+    """
+
+    rows: int
+    cols: int
+    alpha: float = 0.0
+    beta: float = 0.0
+    gamma: float = 0.0
+    delta: float = 0.0
+    orbit: tuple[float, ...] = ()
+    stride: int = 1
+    u_mat: np.ndarray | None = None  # [rows, rank]
+    v_mat: np.ndarray | None = None  # [cols, rank]
+    sparse_delta: tuple[tuple[int, int, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.rows < 1 or self.cols < 1:
+            raise IntelligenceError("StructuralLinearOperator requires rows >= 1 and cols >= 1.")
+        if (self.u_mat is None) != (self.v_mat is None):
+            raise IntelligenceError("u_mat and v_mat must either both be provided or both None.")
+        if self.u_mat is not None and self.v_mat is not None:
+            u = np.ascontiguousarray(self.u_mat, dtype=np.float32)
+            v = np.ascontiguousarray(self.v_mat, dtype=np.float32)
+            if u.ndim != 2 or v.ndim != 2 or u.shape[0] != self.rows or v.shape[0] != self.cols or u.shape[1] != v.shape[1]:
+                raise IntelligenceError("Invalid low-rank (U, V) shapes in StructuralLinearOperator.")
+            object.__setattr__(self, "u_mat", u)
+            object.__setattr__(self, "v_mat", v)
+
+    @property
+    def rank(self) -> int:
+        return int(self.u_mat.shape[1]) if self.u_mat is not None else 0
+
+    @property
+    def ground_digest(self) -> str:
+        return domain_digest(
+            "vl.structural-linear-operator.v1",
+            {
+                "alpha": self.alpha,
+                "beta": self.beta,
+                "cols": self.cols,
+                "delta": self.delta,
+                "gamma": self.gamma,
+                "orbit": list(self.orbit),
+                "rank": self.rank,
+                "rows": self.rows,
+                "sparse_nnz": len(self.sparse_delta),
+                "stride": self.stride,
+            },
+        )
+
+    def matvec(self, x_mk: np.ndarray) -> np.ndarray:
+        """Evaluate `Y = X @ W^T` purely via sufficient statistics in sub-quadratic time."""
+        x = np.asarray(x_mk, dtype=np.float64)
+        single = x.ndim == 1
+        x2 = x[None, :] if single else x
+        if x2.ndim != 2 or x2.shape[1] != self.cols:
+            raise IntelligenceError(f"Expected input width {self.cols}, got shape {x.shape}.")
+        m_batch = x2.shape[0]
+        j_idx = np.arange(self.cols, dtype=np.float64)
+        i_idx = np.arange(self.rows, dtype=np.float64)
+        s0 = np.sum(x2, axis=1, keepdims=True)                      # [M, 1]
+        s1 = np.sum(x2 * j_idx[None, :], axis=1, keepdims=True)     # [M, 1]
+        out = s0 * (self.alpha + self.beta * i_idx)[None, :] + s1 * (self.gamma + self.delta * i_idx)[None, :]
+
+        period = len(self.orbit)
+        if period > 0:
+            orb = np.asarray(self.orbit, dtype=np.float64)
+            folded = np.zeros((m_batch, period), dtype=np.float64)
+            for q in range(period):
+                folded[:, q] = np.sum(x2[:, q::period], axis=1)
+            shifts = (self.stride * np.arange(self.rows, dtype=np.int64)) % period
+            q_grid = np.arange(period, dtype=np.int64)[None, :]
+            orb_mat = orb[(q_grid - shifts[:, None]) % period]  # [rows, P]
+            out = out + folded @ orb_mat.T
+
+        if self.u_mat is not None and self.v_mat is not None:
+            z_rank = x2 @ self.v_mat.astype(np.float64)
+            out = out + z_rank @ self.u_mat.astype(np.float64).T
+
+        for r, c, val in self.sparse_delta:
+            if 0 <= r < self.rows and 0 <= c < self.cols:
+                out[:, r] += float(val) * x2[:, c]
+
+        res = out.astype(np.float32)
+        return res[0] if single else res
+
+    def materialize_dense(self) -> np.ndarray:
+        """Synthesize explicit `[rows, cols]` FP32 matrix (for GPU upload / parity verification)."""
+        i_idx = np.arange(self.rows, dtype=np.float64)[:, None]
+        j_idx = np.arange(self.cols, dtype=np.float64)[None, :]
+        w = (self.alpha + self.beta * i_idx) + (self.gamma + self.delta * i_idx) * j_idx
+        period = len(self.orbit)
+        if period > 0:
+            orb = np.asarray(self.orbit, dtype=np.float64)
+            idx = (np.arange(self.cols, dtype=np.int64)[None, :] - (self.stride * np.arange(self.rows, dtype=np.int64))[:, None]) % period
+            w = w + orb[idx]
+        if self.u_mat is not None and self.v_mat is not None:
+            w = w + self.u_mat.astype(np.float64) @ self.v_mat.astype(np.float64).T
+        for r, c, val in self.sparse_delta:
+            if 0 <= r < self.rows and 0 <= c < self.cols:
+                w[r, c] += float(val)
+        return np.ascontiguousarray(w, dtype=np.float32)
+
+
+class ProceduralGroundWeightProvider:
+    """Stage 5 M5.6 `WeightProvider` synthesizing weights purely from `StructuralLinearOperator` Grounds.
+
+    Zero network bytes, zero static checkpoint storage — plugs directly into `VramResidentPool`
+    and `ErrorEnclosureCertificate` with bit-exact parity against direct sufficient-statistic matvec!
+    """
+
+    def __init__(
+        self,
+        operators: Mapping[str, StructuralLinearOperator],
+        *,
+        model_id: str = "vl-procedural/ground-model",
+        revision: str = "1",
+    ) -> None:
+        self.model_id = model_id
+        self.revision = revision
+        self._ops: dict[str, StructuralLinearOperator] = dict(operators)
+        self.synthesized_calls: int = 0
+        self.structural_eval_calls: int = 0
+
+    def eval_structural(self, name: str, x_mk: np.ndarray) -> np.ndarray:
+        """Zero-materialization pure Virtual-Layer operator evaluation."""
+        self.structural_eval_calls += 1
+        return self._ops[name].matvec(x_mk)
+
+    def fetch_weight(self, name: str) -> tuple[np.ndarray, dict[str, Any]]:
+        if name not in self._ops:
+            raise KeyError(f"Unknown procedural operator {name!r}.")
+        self.synthesized_calls += 1
+        op = self._ops[name]
+        w = op.materialize_dense()
+        return w, {
+            "bytes": int(w.nbytes),
+            "dtype": "F32",
+            "evidence_scope": "SYNTHETIC",
+            "ground_digest": op.ground_digest,
+            "name": name,
+            "provenance": "PROCEDURAL_GROUND_SYNTHESIS",
+            "shape": [op.rows, op.cols],
+        }
+
+    def fetch_rows(self, name: str, row_indices: Sequence[int]) -> tuple[np.ndarray, dict[str, Any]]:
+        w, meta = self.fetch_weight(name)
+        idx = [int(i) for i in row_indices]
+        return np.ascontiguousarray(w[idx], dtype=np.float32), {
+            **meta,
+            "rows_requested": len(idx),
+        }
+
+    def fetch_expert_slice(self, name: str, expert_idx: int) -> tuple[np.ndarray, dict[str, Any]]:
+        key = f"{name}.expert.{expert_idx}"
+        if key in self._ops:
+            return self.fetch_weight(key)
+        return self.fetch_weight(name)
+
+    def inspect_architecture(self) -> dict[str, Any]:
+        return {
+            "axes": {
+                "container": "procedural_ground",
+                "ffn": "structural_operator",
+                "residual": "standard",
+                "token_mixer": "procedural",
+                "wire_quant": "procedural_exact",
+            },
+            "model_id": self.model_id,
+            "operator_count": len(self._ops),
+            "revision": self.revision,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "network_bytes_fetched": 0,
+            "operator_count": len(self._ops),
+            "structural_eval_calls": self.structural_eval_calls,
+            "synthesized_calls": self.synthesized_calls,
+        }
+
+    def close(self) -> None:
+        return None

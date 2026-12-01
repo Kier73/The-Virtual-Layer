@@ -35,6 +35,7 @@ from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
 from vl.canonical import CanonicalError, parse_strict_json
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
+from vl.perception import inspect_raw_artifact
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
 from vl.triad import EpistemicAdmissionError, EpistemicStatus
 from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
@@ -226,6 +227,60 @@ class VLDaemonRuntime:
             mode=str(payload.get("mode", "dense")),
         )
 
+    def observe_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Observe raw internet/application data at face value (`vl.perception.inspect_raw_artifact`)."""
+        if "data_b64" in payload and payload["data_b64"] is not None:
+            raw: bytes | str = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
+        elif "text" in payload and payload["text"] is not None:
+            raw = str(payload["text"])
+        else:
+            raise VLRouterError("observe_raw requires 'text' or 'data_b64'.")
+        return inspect_raw_artifact(
+            raw,
+            source=str(payload.get("source", "daemon-raw")),
+            modality=str(payload.get("modality", "auto")),
+            dimension=int(payload.get("dimension", 64)),
+            top_k=int(payload.get("top_k", 5)),
+        )
+
+    def inspect_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Classify any HuggingFace model (or inline config) along the 5 orthogonal axes & 8 GB VRAM budget."""
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import ShardedSafetensorsRangeMemory
+        from adapters.intelligence.weight_store import inspect_model_architecture
+
+        vram_cap = int(float(payload.get("vram_gb", 6.8)) * (1024**3))
+        if isinstance(payload.get("config"), Mapping):
+            arch = inspect_model_architecture(
+                payload["config"],
+                tensor_names=payload.get("tensor_names"),
+                total_model_bytes=payload.get("total_model_bytes"),
+                vram_cap_bytes=vram_cap,
+            )
+            return {"architecture": arch, "mode": "inline_config", "status": "PASS"}
+        repo_id = str(payload.get("repo_id", "")).strip()
+        if not repo_id:
+            raise VLRouterError("inspect_model requires 'repo_id' or inline 'config'.")
+        mem = ShardedSafetensorsRangeMemory(
+            repo_id, page_space=self.page_space, revision=str(payload.get("revision", "main"))
+        )
+        try:
+            arch = inspect_model_architecture(
+                mem.config,
+                tensor_names=list(mem.weight_map.keys()),
+                total_model_bytes=mem.total_model_bytes,
+                vram_cap_bytes=vram_cap,
+            )
+            return {
+                "architecture": arch,
+                "mode": "remote_header_probe",
+                "range_memory_stats": mem.stats(),
+                "repo_id": repo_id,
+                "status": "PASS",
+            }
+        finally:
+            mem.close()
+
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
@@ -399,6 +454,10 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.audit_vi_consensus(body))
                     elif path == "/v1/vi/infer":
                         self._send_json(200, rt.run_vi_inference(body))
+                    elif path == "/v1/observe":
+                        self._send_json(200, rt.observe_raw(body))
+                    elif path == "/v1/inspect-model":
+                        self._send_json(200, rt.inspect_model(body))
                     elif path == "/v1/audit":
                         self._send_json(200, rt.audit_bundle(body))
                     else:
@@ -532,6 +591,12 @@ class VLDaemonClient:
 
     def run_vi_inference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/vi/infer", payload)
+
+    def observe_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/observe", payload)
+
+    def inspect_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/inspect-model", payload)
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/audit", bundle)

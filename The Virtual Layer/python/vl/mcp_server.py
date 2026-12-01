@@ -137,6 +137,34 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "name": "vl_vi_infer",
     },
     {
+        "description": "Observe any raw internet/application payload (HTTP, HTML, JSON, CSV/TSV, text, bytes) at face value via Structural-Vision active perception.",
+        "inputSchema": {
+            "properties": {
+                "data_b64": {"type": "string"},
+                "dimension": {"default": 64, "type": "integer"},
+                "modality": {"default": "auto", "type": "string"},
+                "source": {"default": "mcp-raw", "type": "string"},
+                "text": {"type": "string"},
+                "top_k": {"default": 5, "type": "integer"},
+            },
+            "type": "object",
+        },
+        "name": "vl_observe_raw",
+    },
+    {
+        "description": "Classify any open-source HuggingFace model (or inline config.json) along the 5 orthogonal axes (Container/WireQuant/TokenMixer/Residual/FFN) and compute 8 GB VRAM feasibility budget.",
+        "inputSchema": {
+            "properties": {
+                "config": {"type": "object"},
+                "repo_id": {"type": "string"},
+                "revision": {"default": "main", "type": "string"},
+                "vram_gb": {"default": 6.8, "type": "number"},
+            },
+            "type": "object",
+        },
+        "name": "vl_inspect_model",
+    },
+    {
         "description": "Independently audit a bundle via zero-import standalone `verifiers/audit.py`.",
         "inputSchema": {
             "properties": {"bundle": {"type": "object"}},
@@ -192,6 +220,10 @@ class VLMcpServer:
             return self.backend.audit_vi_consensus(args)
         if name == "vl_vi_infer":
             return self.backend.run_vi_inference(args)
+        if name == "vl_observe_raw":
+            return self.backend.observe_raw(args)
+        if name == "vl_inspect_model":
+            return self.backend.inspect_model(args)
         if name == "vl_audit_bundle":
             bundle = args.get("bundle")
             if not isinstance(bundle, Mapping):

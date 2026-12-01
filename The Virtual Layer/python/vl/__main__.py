@@ -145,6 +145,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_moe.add_argument("--data-dir", type=str, default=default_data_dir)
     p_moe.add_argument("--no-cuda", action="store_true")
 
+    p_obs = sub.add_parser("observe", help="Observe raw HTTP/HTML/JSON/table/text/bytes at face value via active Structural-Vision perception.")
+    p_obs.add_argument("--file", dest="obs_file", type=str, default=None)
+    p_obs.add_argument("--text", dest="obs_text", type=str, default=None)
+    p_obs.add_argument("--modality", type=str, default="auto")
+    p_obs.add_argument("--top-k", type=int, default=5)
+    p_obs.add_argument("--dim", type=int, default=64)
+
+    p_im = sub.add_parser("inspect-model", help="Classify any HF model along 5 orthogonal axes & compute 8 GB RTX VRAM feasibility budget.")
+    p_im.add_argument("--repo", type=str, required=True)
+    p_im.add_argument("--revision", type=str, default="main")
+    p_im.add_argument("--vram-gb", type=float, default=6.8)
+    p_im.add_argument("--data-dir", type=str, default=default_data_dir)
+
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
 
@@ -423,6 +436,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             page_space=ps,
             mode="moe",
         )
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "observe":
+        from vl.perception import inspect_raw_artifact
+
+        if ns.obs_file:
+            raw_data: bytes | str = Path(ns.obs_file).read_bytes()
+            src = ns.obs_file
+        elif ns.obs_text is not None:
+            raw_data = ns.obs_text
+            src = "cli:inline"
+        else:
+            raise SystemExit("vl observe requires --file <path> or --text <str>.")
+        res = inspect_raw_artifact(
+            raw_data, source=src, modality=ns.modality, dimension=ns.dim, top_k=ns.top_k
+        )
+        _print_json(res)
+        return 0
+
+    if cmd == "inspect-model":
+        _ensure_workspace_root()
+        from vl.daemon import VLDaemonRuntime
+
+        rt = VLDaemonRuntime(ns.data_dir)
+        res = rt.inspect_model({"repo_id": ns.repo, "revision": ns.revision, "vram_gb": ns.vram_gb})
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 
