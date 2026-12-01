@@ -325,7 +325,7 @@ class VLDaemonRuntime:
         n_layers = _req_int("n_layers", 3, 1, 16)
         hidden_size = _req_int("hidden_size", 32, 4, 512)
         n_heads = _req_int("n_heads", 4, 1, 32)
-        n_kv_heads = _req_int("n_kv_heads", 2, 1, n_heads)
+        n_kv_heads = _req_int("n_kv_heads", min(2, n_heads), 1, n_heads)
         intermediate_size = _req_int("intermediate_size", hidden_size * 2, 4, 2048)
         vocab_size = _req_int("vocab_size", 64, 8, 4096)
         rank = _req_int("rank", 4, 1, 64)
@@ -400,8 +400,13 @@ class VLDaemonRuntime:
         approved_hosts = frozenset(h.strip().lower() for h in raw_hosts)
 
         min_conf_raw = payload.get("min_confidence", 0.55)
-        if isinstance(min_conf_raw, bool) or not isinstance(min_conf_raw, (int, float)) or not math.isfinite(float(min_conf_raw)):
-            raise VLRouterError("navigate_raw 'min_confidence' must be a finite number.")
+        if (
+            isinstance(min_conf_raw, bool)
+            or not isinstance(min_conf_raw, (int, float))
+            or not math.isfinite(float(min_conf_raw))
+            or not (0.0 <= float(min_conf_raw) <= 1.0)
+        ):
+            raise VLRouterError("navigate_raw 'min_confidence' must be a finite number in [0.0, 1.0].")
         min_conf = float(min_conf_raw)
 
         with self._nav_lock:
@@ -449,6 +454,7 @@ class VLDaemonRuntime:
                 effect_ledger=self.effect_ledger,
                 approved_hosts=approved_hosts,
                 min_confidence=min_conf,
+                page_space=self.page_space,
             )
 
             if payload.get("url"):

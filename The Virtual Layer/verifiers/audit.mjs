@@ -1887,6 +1887,11 @@ export function auditProceduralModelGenome(bundle) {
     if (mode === "procedural_seed" && (fNum !== 0n || rNum !== 0n)) {
       throw new AuditError(`procedural_seed genome tensor ${t.name} must have exact 0 error`);
     }
+    if ((fNum === 0n) !== (rNum === 0n)) {
+      throw new AuditError(
+        `Inconsistent Frobenius error for ${t.name}: frob_err_num===0 iff rel_frob_err_num===0`
+      );
+    }
     if (rNum * maxRelDen > maxRelNum * rDen) {
       maxRelNum = rNum;
       maxRelDen = rDen;

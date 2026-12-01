@@ -947,7 +947,8 @@ class _PooledWeightSlot:
         self._pinned = pinned
         self._w_loader_arr = np.ascontiguousarray(w_nk, dtype=np.float32)
         self.w_cpu = self._w_loader_arr if keep_cpu_ref else None
-        self._pool.put_or_get(pool_key, self._w_loader_arr, quant_mode=quant_mode, pinned=pinned)
+        entry = self._pool.put_or_get(pool_key, self._w_loader_arr, quant_mode=quant_mode, pinned=pinned)
+        self.frob_err: float = float(entry.frob_err)
 
     @property
     def on_gpu(self) -> bool:
@@ -987,13 +988,13 @@ class _ProceduralLinearSlot:
 
 
 class InlineProjectionLifter:
-    r"""Certified online subspace lifter wrapping any exact linear slot $W \in \mathbb{R}^{M \times N}$.
+    r"""Certified online subspace lifter wrapping any exact or quantized linear slot $W_q \in \mathbb{R}^{M \times N}$.
 
-    Governing equation (zero-assumption Cauchy-Schwarz bound for linear maps):
+    Governing equation (zero-assumption Cauchy-Schwarz + Higham FP32 basis-error bound):
     $$\delta_t = \bigl\|h_t - Q_k(Q_k^\top h_t)\bigr\|_2, \qquad
-      \bigl\|W h_t - Y_k(Q_k^\top h_t)\bigr\|_2 \le \|W\|_F\,\delta_t, \qquad Y_k = W Q_k.$$
-    Whenever $\delta_t \le \tau_{\text{rel}}\|h_t\|_2$ AND $\|W\|_F\delta_t \le \tau_{\text{abs}}$,
-    evaluates purely in the Virtual Layer ($O(k(M+N))$) with ZERO dense/VRAM reads of $W$!
+      \bigl\|W_q h_t - Y_k(Q_k^\top h_t)\bigr\|_2 \le \|W_q\|_F\,\delta_t + \sum_{j=1}^k |c_j|\,\eta_j + \gamma_{k+1}\|Y_k\|_F\|c\|_2.$$
+    Whenever $\delta_t \le \tau_{\text{rel}}\|h_t\|_2$ AND the total certified bound $\le \tau_{\text{abs}}$,
+    evaluates purely in the Virtual Layer ($O(k(M+N))$) with ZERO dense/VRAM reads of $W_q$!
     """
 
     def __init__(
@@ -1011,14 +1012,23 @@ class InlineProjectionLifter:
         self.base_slot = base_slot
         self.n_out = int(n_out)
         self.k_in = int(k_in)
-        self.weight_frob_norm = float(weight_frob_norm)
+        wf = float(weight_frob_norm)
+        if not math.isfinite(wf) or wf < 0.0:
+            raise IntelligenceError(f"weight_frob_norm must be finite and >= 0, got {weight_frob_norm!r}.")
+        self.weight_frob_norm = wf
         self.max_rank = max(1, min(int(max_rank), self.k_in))
         self.rel_tol = float(rel_tol)
         self.abs_tol = float(abs_tol)
         self.name = name
 
+        # Exact IEEE-754 binary32 Higham rounding factor gamma_{K+1} for dot-product accumulation
+        u32 = 2.0**-24
+        mu = (self.k_in + 1) * u32
+        self._gamma_k = (mu / max(1.0 - mu, 0.5)) if mu < 0.5 else 1.0
+
         self._q_basis: np.ndarray | None = None  # [k_in, r] float64 orthonormal
-        self._y_basis: np.ndarray | None = None  # [n_out, r] float64 exact images W @ Q
+        self._y_basis: np.ndarray | None = None  # [n_out, r] float64 exact images W_q @ Q
+        self._y_err_bounds: list[float] = []     # per-column upper bound eta_j >= ||y_j - W_q q_j||_2
         self.lifted_evals: int = 0
         self.teacher_evals: int = 0
         self.flops_saved: int = 0
@@ -1047,6 +1057,11 @@ class InlineProjectionLifter:
 
         for t in range(n_rows):
             h = x2[t].astype(np.float64)
+            if not np.isfinite(h).all():
+                # Never lift and NEVER poison orthonormal basis with NaN/Inf!
+                out[t] = self.base_slot.linear_f32(x2[t : t + 1])[0]
+                self.teacher_evals += 1
+                continue
             h_norm = float(np.linalg.norm(h))
             if h_norm == 0.0:
                 out[t] = 0.0
@@ -1058,11 +1073,16 @@ class InlineProjectionLifter:
                 c1 = self._q_basis.T @ h
                 r1 = h - (self._q_basis @ c1)
                 delta = float(np.linalg.norm(r1))
-                cert_err = self.weight_frob_norm * delta
+                r_cur = int(self._q_basis.shape[1])
+                basis_err = float(np.dot(np.abs(c1), np.asarray(self._y_err_bounds, dtype=np.float64)))
+                u32 = 2.0**-24
+                y_norm_est = float(np.linalg.norm(self._y_basis, ord="fro"))
+                c_norm = float(np.linalg.norm(c1))
+                # Include FP32 cast/reduction rounding on Y @ c1
+                cert_err = self.weight_frob_norm * delta + basis_err + ((r_cur + 2) * u32) * y_norm_est * c_norm
                 if delta <= self.rel_tol * h_norm and cert_err <= self.abs_tol:
                     out[t] = (self._y_basis @ c1).astype(np.float32)
                     self.lifted_evals += 1
-                    r_cur = int(self._q_basis.shape[1])
                     self.flops_saved += max(0, 2 * self.n_out * self.k_in - 2 * r_cur * (self.n_out + self.k_in))
                     if cert_err > self.max_certified_error:
                         self.max_certified_error = cert_err
@@ -1075,6 +1095,8 @@ class InlineProjectionLifter:
             y_t = self.base_slot.linear_f32(x2[t : t + 1])[0]
             out[t] = y_t
             self.teacher_evals += 1
+            if not np.isfinite(y_t).all():
+                continue
 
             cur_r = self.rank
             if cur_r < self.max_rank:
@@ -1085,18 +1107,28 @@ class InlineProjectionLifter:
                     r_norm = float(np.linalg.norm(r_orth))
                     if r_norm > 1e-9 * h_norm:
                         q_new = r_orth / r_norm
-                        if r_norm >= 1e-2 * h_norm:
+                        if r_norm >= 0.99 * h_norm:
+                            # Already orthogonal to existing span: zero subtraction amplification!
                             c_tot = c1 + c2
                             y_new = (y_t.astype(np.float64) - (self._y_basis @ c_tot)) / r_norm
+                            err_prev = float(np.dot(np.abs(c_tot), np.asarray(self._y_err_bounds, dtype=np.float64)))
+                            eta_new = (self._gamma_k * self.weight_frob_norm * h_norm + err_prev) / r_norm
                         else:
+                            # Evaluate unit basis vector directly to prevent Gram-Schmidt error amplification!
                             y_new = self.base_slot.linear_f32(q_new.astype(np.float32)[None, :])[0].astype(np.float64)
+                            if not np.isfinite(y_new).all():
+                                continue
+                            eta_new = self._gamma_k * self.weight_frob_norm
                         self._q_basis = np.column_stack([self._q_basis, q_new])
                         self._y_basis = np.column_stack([self._y_basis, y_new])
+                        self._y_err_bounds.append(float(eta_new))
                 else:
                     q_new = h / h_norm
                     y_new = y_t.astype(np.float64) / h_norm
+                    eta_new = self._gamma_k * self.weight_frob_norm
                     self._q_basis = q_new[:, None]
                     self._y_basis = y_new[:, None]
+                    self._y_err_bounds.append(float(eta_new))
 
         return out[0] if single else out
 
@@ -1118,25 +1150,42 @@ class InlineProjectionLifter:
 
 
 class InlineMoERouterLifter:
-    r"""Exact Cauchy-Schwarz Top-$k$ MoE Router Lifter (`NOC-002` margin invariance):
+    r"""Exact Cauchy-Schwarz Top-$k$ MoE Router Lifter (`NOC-002` margin + softmax-weight invariance):
     $$\epsilon_R = \max_e \|r_e\|_2\,\delta_t, \qquad
       \hat{s}_{(k)} - \hat{s}_{(k+1)} > 2\epsilon_R \implies \operatorname{TopK}(\hat{s}) \equiv \operatorname{TopK}(R h_t).$$
+    When `norm_topk_only=True` and $\epsilon_R > \tau_{\text{logit}}$, computes ONLY the $k$ exact active
+    rows $R_{\text{TopK}} h_t$ ($O(k d) \ll O(E d)$) so BOTH Top-$k$ indices AND normalized Top-$k$ softmax
+    weights are **100% exact**. When full-vocab softmax is required (`norm_topk_only=False` or $k = E$),
+    additionally enforces $\epsilon_R \le \tau_{\text{logit}}$ so $\|p(\hat{s}) - p(s)\|_1 \le 2\tau_{\text{logit}}$.
     """
 
-    def __init__(self, router_w: np.ndarray, *, max_rank: int = 16) -> None:
+    def __init__(self, router_w: np.ndarray, *, max_rank: int = 16, logit_tol: float = 1e-3) -> None:
         self.router_w = np.ascontiguousarray(router_w, dtype=np.float64)
         if self.router_w.ndim != 2 or self.router_w.shape[0] < 1 or self.router_w.shape[1] < 1:
             raise IntelligenceError(f"Invalid MoE router weight shape {self.router_w.shape}.")
+        if not np.isfinite(self.router_w).all():
+            raise IntelligenceError("Non-finite MoE router weight.")
+        lt = float(logit_tol)
+        if not math.isfinite(lt) or lt < 0.0:
+            raise IntelligenceError(f"logit_tol must be finite and >= 0, got {logit_tol!r}.")
         self.n_experts, self.k_in = int(self.router_w.shape[0]), int(self.router_w.shape[1])
         self.max_row_norm = float(np.max(np.linalg.norm(self.router_w, axis=1)))
         self.max_rank = max(1, min(int(max_rank), self.k_in))
+        self.logit_tol = lt
         self._q_basis: np.ndarray | None = None
         self._y_basis: np.ndarray | None = None
         self.lifted_tokens: int = 0
+        self.refined_topk_tokens: int = 0
         self.teacher_tokens: int = 0
 
-    def route_scores(self, h_td: np.ndarray, *, top_k: int) -> tuple[np.ndarray, dict[str, Any]]:
-        """Evaluate router logits `[T, E]`, lifting tokens with mathematically invariant Top-$k$ margins!"""
+    def route_scores(
+        self,
+        h_td: np.ndarray,
+        *,
+        top_k: int,
+        norm_topk_only: bool = False,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Evaluate router logits `[T, E]`, lifting tokens with mathematically invariant Top-$k$ margins & weights!"""
         h64 = np.asarray(h_td, dtype=np.float64)
         if h64.ndim != 2 or h64.shape[1] != self.k_in:
             raise IntelligenceError(f"InlineMoERouterLifter expected width {self.k_in}, got {h64.shape}.")
@@ -1147,6 +1196,10 @@ class InlineMoERouterLifter:
 
         for t in range(seq_len):
             h = h64[t]
+            if not np.isfinite(h).all():
+                logits[t] = self.router_w @ h
+                self.teacher_tokens += 1
+                continue
             h_norm = float(np.linalg.norm(h))
             if self._q_basis is not None and self._y_basis is not None and h_norm > 0.0:
                 c1 = self._q_basis.T @ h
@@ -1155,17 +1208,34 @@ class InlineMoERouterLifter:
                 eps_r = self.max_row_norm * delta
                 s_hat = self._y_basis @ c1
                 if k_eff < self.n_experts:
-                    part = np.partition(s_hat, self.n_experts - k_eff)
-                    kth = float(np.min(part[self.n_experts - k_eff :]))
-                    kp1th = float(np.max(part[: self.n_experts - k_eff]))
+                    part_idx = np.argpartition(s_hat, self.n_experts - k_eff)
+                    top_idx = part_idx[self.n_experts - k_eff :]
+                    bot_idx = part_idx[: self.n_experts - k_eff]
+                    kth = float(np.min(s_hat[top_idx]))
+                    kp1th = float(np.max(s_hat[bot_idx]))
                     margin = kth - kp1th
+                    if margin > 2.0 * eps_r:
+                        if eps_r <= self.logit_tol:
+                            logits[t] = s_hat
+                            self.lifted_tokens += 1
+                            lifted_now += 1
+                            continue
+                        if norm_topk_only:
+                            # Exact Top-k indices certified! Compute ONLY those k rows in O(k*d) << O(E*d)!
+                            s_ref = np.full(self.n_experts, -1e30, dtype=np.float64)
+                            s_ref[top_idx] = self.router_w[top_idx] @ h
+                            logits[t] = s_ref
+                            self.lifted_tokens += 1
+                            self.refined_topk_tokens += 1
+                            lifted_now += 1
+                            continue
                 else:
-                    margin = float("inf")
-                if margin > 2.0 * eps_r:
-                    logits[t] = s_hat
-                    self.lifted_tokens += 1
-                    lifted_now += 1
-                    continue
+                    # k_eff == n_experts: lift ONLY when full logit perturbation is strictly <= logit_tol!
+                    if eps_r <= self.logit_tol:
+                        logits[t] = s_hat
+                        self.lifted_tokens += 1
+                        lifted_now += 1
+                        continue
             else:
                 r1 = h
 
@@ -1195,6 +1265,7 @@ class InlineMoERouterLifter:
             "lifted_tokens": self.lifted_tokens,
             "p_lift": (float(self.lifted_tokens) / float(tot)) if tot > 0 else 0.0,
             "rank": 0 if self._q_basis is None else int(self._q_basis.shape[1]),
+            "refined_topk_tokens": self.refined_topk_tokens,
             "teacher_tokens": self.teacher_tokens,
         }
 
@@ -1327,13 +1398,17 @@ class StreamingTransformerEngine:
             self.cfg.get("use_mhc")
             or self.cfg.get("mhc")
             or self.cfg.get("mhc_streams")
+            or self.cfg.get("hc_count")
+            or self.cfg.get("hc_lowrank")
             or self.cfg.get("hc_mult")
             or self.cfg.get("hc_sinkhorn_iters")
             or self.cfg.get("hyper_connection_streams")
             or self._has_tensor(f"{self._model_prefix}layers.0.mhc_attn.h_pre")
+            or self._has_tensor(f"{self._model_prefix}layers.0.attn_hyper_connection.hc_norm.weight")
         )
         self.mhc_streams: int = int(
             self.cfg.get("mhc_streams")
+            or self.cfg.get("hc_count")
             or self.cfg.get("hc_mult")
             or self.cfg.get("hyper_connection_streams")
             or 4
@@ -1450,9 +1525,9 @@ class StreamingTransformerEngine:
         else:
             sl = _LinearWeightSlot(w, use_cuda=self.use_cuda, also_quantize_i8=also_i8)
         if self.inline_lifting and allow_lift and not also_i8 and w.ndim == 2:
-            w_frob = float(np.linalg.norm(w.astype(np.float64), ord="fro"))
-            if self.weight_quant_mode != "fp32":
-                w_frob *= 1.05  # conservative upper enclosure for quantized resident weights
+            # Exact triangle-inequality upper bound on resident (possibly quantized) weight norm:
+            # ||W_q||_F <= ||W||_F + ||W - W_q||_F (zero heuristic fudge factors!)
+            w_frob = float(np.linalg.norm(w.astype(np.float64), ord="fro")) + float(getattr(sl, "frob_err", 0.0))
             sl = InlineProjectionLifter(
                 sl,
                 n_out=int(w.shape[0]),
@@ -1742,7 +1817,7 @@ class StreamingTransformerEngine:
             ld["sc_conv_w"] = np.ascontiguousarray(conv_w, dtype=np.float32)
             ld["sc_w_in_raw"] = np.ascontiguousarray(w_in, dtype=np.float32)
             ld["sc_w_out_raw"] = np.ascontiguousarray(w_out, dtype=np.float32)
-            if self.vram_pool is not None:
+            if self.vram_pool is not None or self.inline_lifting:
                 ld["sc_in_slot"] = self._make_slot(w_in, pool_key=f"{self.repo_id}:{pfx}.sc.in")
                 ld["sc_out_slot"] = self._make_slot(w_out, pool_key=f"{self.repo_id}:{pfx}.sc.out")
         elif mixer == "mla":
@@ -2431,6 +2506,7 @@ class StreamingTransformerEngine:
             "decode_tokens_per_sec": round(max(1, len(generated_ids) - 1) / decode_s, 2) if len(generated_ids) > 1 else None,
             "early_exit_bound_mode": ee_bound_mode,
             "early_exits_certified": early_exits_certified,
+            "end_to_end_exact_body": bool(self.weight_quant_mode == "fp32" and not self.inline_lifting),
             "escalated_to_f32_count": escalated_to_f32_count,
             "generated_token_ids": generated_ids,
             "inline_lifting_stats": self.inline_lifting_stats(),
@@ -2576,7 +2652,7 @@ class StreamingTransformerEngine:
                     if rl is None:
                         rl = InlineMoERouterLifter(router_w, max_rank=self.inline_lift_max_rank)
                         self._moe_router_lifters[l_idx] = rl
-                    r_logits, _ = rl.route_scores(h_mlp, top_k=top_k)
+                    r_logits, _ = rl.route_scores(h_mlp, top_k=top_k, norm_topk_only=norm_topk)
                 else:
                     r_logits = h_mlp.astype(np.float64) @ router_w.astype(np.float64).T
                 r_probs = np.exp(r_logits - np.max(r_logits, axis=-1, keepdims=True))
@@ -2818,6 +2894,7 @@ class LocalModelVIAgent:
         )
         all_certified = (
             bool(inf["token_receipts"])
+            and bool(inf.get("end_to_end_exact_body", True))
             and not used_empirical_ee
             and all(r["certified_invariant"] or r["escalated_to_f32"] for r in inf["token_receipts"])
         )

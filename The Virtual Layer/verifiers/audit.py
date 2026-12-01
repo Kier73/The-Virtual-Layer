@@ -1679,6 +1679,10 @@ def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
                 raise AuditError(f"dense_vector procedural_bytes must equal dense_bytes for {t_name!r}.")
         if mode == "procedural_seed" and (f_num != 0 or r_num != 0):
             raise AuditError(f"procedural_seed genome tensor {t_name!r} must have exact 0 error.")
+        if (f_num == 0) != (r_num == 0):
+            raise AuditError(
+                f"Inconsistent Frobenius error for {t_name!r}: frob_err_num==0 iff rel_frob_err_num==0."
+            )
         _ = f_den  # validated positive int
         q_rel = Fraction(r_num, r_den)
         if q_rel > max_rel_q:

@@ -372,6 +372,8 @@ def inspect_model_architecture(
         text_cfg.get("use_mhc")
         or text_cfg.get("mhc")
         or text_cfg.get("mhc_streams")
+        or text_cfg.get("hc_count")
+        or text_cfg.get("hc_lowrank")
         or text_cfg.get("hc_mult")
         or text_cfg.get("hc_sinkhorn_iters")
         or text_cfg.get("hyper_connection_streams")
@@ -1191,13 +1193,15 @@ class ProceduralGroundWeightProvider:
 
 
 def _rational_upper_bound(val: float, *, scale: int = 1_000_000_000) -> tuple[int, int]:
-    """Return compact exact rational `(num, den)` with `num / den >= val` (strict upper enclosure)."""
+    """Return compact exact rational `(num, den)` with `Fraction(num, den) >= Fraction.from_float(val)`
+    computed purely in exact integer arithmetic (never suffers binary64 rounding under-approximation!)."""
     v = float(val)
     if not math.isfinite(v) or v < 0.0:
         raise IntelligenceError(f"Error bound must be finite and >= 0, got {val!r}.")
     if v == 0.0:
         return 0, 1
-    num = int(math.ceil(v * scale))
+    q = Fraction.from_float(v)
+    num = (q.numerator * scale + q.denominator - 1) // q.denominator
     if num == 0:
         num = 1
     g = math.gcd(num, scale)
@@ -1616,9 +1620,26 @@ def synthesize_procedural_model_genome(
     exact `0` approximation error (`procedural_seed` is exact by construction) and mounts straight into
     `StreamingTransformerEngine` via `genome.to_provider()`!
     """
-    if n_layers < 1 or hidden_size < 4 or hidden_size % n_heads != 0 or n_heads % n_kv_heads != 0:
-        raise IntelligenceError("Invalid procedural model dimensions.")
+    for pname, pval, lo in (
+        ("n_layers", n_layers, 1),
+        ("hidden_size", hidden_size, 4),
+        ("n_heads", n_heads, 1),
+        ("n_kv_heads", n_kv_heads, 1),
+        ("intermediate_size", intermediate_size, 1),
+        ("vocab_size", vocab_size, 2),
+        ("rank", rank, 1),
+        ("orbit_len", orbit_len, 0),
+        ("sparse_nnz", sparse_nnz, 0),
+    ):
+        if isinstance(pval, bool) or not isinstance(pval, int) or pval < lo:
+            raise IntelligenceError(f"Invalid procedural model parameter {pname}={pval!r} (expected int >= {lo}).")
+    if use_mhc and (isinstance(mhc_streams, bool) or not isinstance(mhc_streams, int) or mhc_streams < 1):
+        raise IntelligenceError(f"Invalid mhc_streams={mhc_streams!r} when use_mhc=True.")
+    if hidden_size % n_heads != 0 or n_heads % n_kv_heads != 0:
+        raise IntelligenceError("Invalid procedural model dimensions: hidden_size % n_heads and n_heads % n_kv_heads must be 0.")
     head_dim = hidden_size // n_heads
+    if head_dim < 2 or head_dim % 2 != 0:
+        raise IntelligenceError(f"Procedural model head_dim={head_dim} must be an even integer >= 2 for RoPE compatibility.")
     if layer_types is None:
         raw_lt = [("shortconv" if i % 3 == 0 else ("gdn" if i % 3 == 1 else "full_attention")) for i in range(n_layers)]
     else:
@@ -1632,17 +1653,22 @@ def synthesize_procedural_model_genome(
             "hidden_size": hidden_size,
             "intermediate_size": intermediate_size,
             "layer_types": raw_lt,
+            "mhc_streams": mhc_streams if use_mhc else 0,
             "model_id": model_id,
             "n_heads": n_heads,
             "n_kv_heads": n_kv_heads,
             "n_layers": n_layers,
+            "orbit_len": orbit_len,
+            "rank": rank,
             "seed": str(seed),
+            "sparse_nnz": sparse_nnz,
             "use_mhc": bool(use_mhc),
             "vocab_size": vocab_size,
         },
     )
     kv_lora_rank = max(4, hidden_size // 4)
-    qk_rope_dim = max(2, head_dim // 2)
+    # RoPE dimension MUST be an even integer <= head_dim (e.g. head_dim=6 -> qk_rope_dim=2, NOT 3!)
+    qk_rope_dim = max(2, (head_dim // 2) & ~1) if head_dim >= 4 else 2
     qk_nope_dim = head_dim - qk_rope_dim
 
     cfg: dict[str, Any] = {

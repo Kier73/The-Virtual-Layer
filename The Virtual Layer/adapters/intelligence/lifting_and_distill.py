@@ -18,6 +18,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 import http.client
 import math
+import re
 import ssl
 from typing import Any
 import urllib.parse
@@ -1041,7 +1042,7 @@ class RawFormatVLStudent:
         quant_mode: str = "int4",
         group_size: int | None = None,
     ) -> list[str]:
-        """Upload trained student linear projections into `VramResidentPool` (`fp32`/`int8`/`int4`/`fp4`)."""
+        """Upload (or atomically refresh) trained student linear projections into `VramResidentPool`."""
         keys: list[str] = []
         for name in ("W1", "W2", "W_act", "W_pred"):
             k = f"{prefix}.{name}"
@@ -1051,6 +1052,7 @@ class RawFormatVLStudent:
                 quant_mode=quant_mode,
                 group_size=group_size,
                 pinned=True,
+                replace=True,
             )
             keys.append(k)
         return keys
@@ -1102,8 +1104,20 @@ _DANGEROUS_HTML_TAGS: frozenset[str] = frozenset(
 _UNSAFE_URI_SCHEMES: tuple[str, ...] = ("javascript:", "data:", "vbscript:", "file:", "blob:", "about:")
 
 
+def _normalize_approved_hosts(approved_hosts: Sequence[str] | frozenset[str] | set[str]) -> frozenset[str]:
+    out: set[str] = set()
+    for h in approved_hosts:
+        if isinstance(h, str):
+            norm = h.strip().lower()
+            if norm.startswith("[") and norm.endswith("]"):
+                norm = norm[1:-1]
+            if norm:
+                out.add(norm)
+    return frozenset(out)
+
+
 def _check_safe_url(raw_url: str, approved_hosts_lower: frozenset[str]) -> str | None:
-    """Return refusal reason if `raw_url` violates scheme, control-char, backslash, or host allowlist policy."""
+    """Return refusal reason if `raw_url` violates scheme, userinfo, port, control-char, backslash, or host allowlist policy."""
     if not raw_url:
         return None
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
@@ -1116,13 +1130,29 @@ def _check_safe_url(raw_url: str, approved_hosts_lower: frozenset[str]) -> str |
     low = trimmed.lower()
     if low.startswith(_UNSAFE_URI_SCHEMES):
         return f"Refused unsafe URI scheme in {trimmed!r}."
-    parsed = urllib.parse.urlparse(trimmed)
-    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
-        return f"Refused scheme {parsed.scheme!r}."
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+    except ValueError as exc:
+        return f"Refused malformed URL {trimmed!r}: {exc}"
+    if parsed.username is not None or parsed.password is not None:
+        return f"Refused URL containing userinfo credentials: {trimmed!r}."
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        return f"Refused URL with invalid port {trimmed!r}: {exc}"
+    if port is not None and not (1 <= port <= 65535):
+        return f"Refused URL with out-of-range port {port} in {trimmed!r}."
+    if parsed.scheme:
+        if parsed.scheme.lower() not in ("http", "https"):
+            return f"Refused scheme {parsed.scheme!r}."
+        if not parsed.hostname:
+            return f"Refused scheme-relative or hostless URL {trimmed!r}."
     if trimmed.startswith("//") and not parsed.hostname:
         return f"Refused malformed protocol-relative URL {trimmed!r}."
-    if parsed.hostname and parsed.hostname.lower() not in approved_hosts_lower:
-        return f"Host {parsed.hostname!r} not in receiver approved_hosts."
+    if parsed.hostname:
+        host_norm = parsed.hostname.lower().strip("[]")
+        if host_norm not in approved_hosts_lower:
+            return f"Host {parsed.hostname!r} not in receiver approved_hosts."
     return None
 
 
@@ -1147,7 +1177,7 @@ def verify_student_action_admissibility(
     conf = float(proposal.get("confidence", 0.0))
     meta = proposal.get("target_metadata") or {}
     obs_dg = str(proposal.get("observation_digest", ""))
-    approved_lower = frozenset(h.strip().lower() for h in approved_hosts if isinstance(h, str) and h.strip())
+    approved_lower = _normalize_approved_hosts(approved_hosts)
 
     if action not in allowed_actions:
         return {"admitted": False, "decision": "REFUSE", "reason": f"Action {action!r} not in receiver allowlist."}
@@ -1183,6 +1213,10 @@ def verify_student_action_admissibility(
                 refusal = _check_safe_url(str(raw_val), approved_lower)
                 if refusal is not None:
                     return {"admitted": False, "decision": "REFUSE", "reason": refusal}
+        if str(meta.get("name", "")).strip().lower() == "location" and meta.get("value") is not None:
+            refusal = _check_safe_url(str(meta["value"]), approved_lower)
+            if refusal is not None:
+                return {"admitted": False, "decision": "REFUSE", "reason": refusal}
 
     # Respect caller-declared epistemic status; default to CERTIFIED_GROUND only after passing all receiver guards
     raw_ep = proposal.get("epistemic_status")
@@ -1267,15 +1301,18 @@ def _raw_http_fetch_no_redirect(
     timeout_seconds: float = 10.0,
 ) -> tuple[int, dict[str, str], bytes]:
     """Zero-dependency raw HTTP/HTTPS client with strict host allowlist, byte cap, and NO auto-redirects."""
-    approved_lower = frozenset(h.strip().lower() for h in approved_hosts if isinstance(h, str) and h.strip())
+    approved_lower = _normalize_approved_hosts(approved_hosts)
     refusal = _check_safe_url(url, approved_lower)
     if refusal is not None:
         raise AuthorityRefusedError(refusal)
+    method_up = str(method).strip().upper()
+    if method_up not in ("GET", "POST", "HEAD"):
+        raise AuthorityRefusedError(f"Unsupported HTTP method {method!r}; allowed: GET, POST, HEAD.")
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
         raise AuthorityRefusedError(f"Unsupported or incomplete URL {url!r}.")
-    if parsed.hostname.lower() not in approved_lower:
+    if parsed.hostname.lower().strip("[]") not in approved_lower:
         raise AuthorityRefusedError(f"Host {parsed.hostname!r} not in approved_hosts.")
 
     target = parsed.path or "/"
@@ -1301,7 +1338,7 @@ def _raw_http_fetch_no_redirect(
     else:
         conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout_seconds)
     try:
-        conn.request(method.upper(), target, body=body, headers=req_hdrs)
+        conn.request(method_up, target, body=body, headers=req_hdrs)
         resp = conn.getresponse()
         raw_body = resp.read(max_response_bytes + 1)
         if len(raw_body) > max_response_bytes:
@@ -1622,6 +1659,19 @@ class RawFormatVLNavigator:
         lambda_pred: float = 0.15,
     ) -> dict[str, Any]:
         """Train dual-head Action + Unit-Pointer + Linear CKA + Predictive Latent directly on sheaf-audited traces."""
+        if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1:
+            raise LiftingError("epochs must be a positive integer.")
+        if not (
+            math.isfinite(float(lr))
+            and float(lr) > 0.0
+            and math.isfinite(float(lambda_ptr))
+            and float(lambda_ptr) >= 0.0
+            and math.isfinite(float(lambda_cka))
+            and float(lambda_cka) >= 0.0
+            and math.isfinite(float(lambda_pred))
+            and float(lambda_pred) >= 0.0
+        ):
+            raise LiftingError("Invalid training hyperparameters for RawFormatVLNavigator.")
         traces = [tr for tr in harvester.admitted_traces if tr.honest_teachers]
         if not traces:
             raise LiftingError("No sheaf-admitted honest traces available for RawFormatVLNavigator training.")
@@ -1765,7 +1815,7 @@ class RawFormatVLNavigator:
         quant_mode: str = "fp32",
         group_size: int | None = None,
     ) -> list[str]:
-        """Mount all 6 linear operators (`W1`, `W2`, `W_act`, `W_pq`, `W_pk`, `W_pred`) onto RTX CUDA `VramResidentPool`."""
+        """Mount (or atomically refresh) all 6 linear operators onto RTX CUDA `VramResidentPool`."""
         keys: list[str] = []
         for name in ("W1", "W2", "W_act", "W_pq", "W_pk", "W_pred"):
             k = f"{prefix}.{name}"
@@ -1775,6 +1825,7 @@ class RawFormatVLNavigator:
                 quant_mode=quant_mode,
                 group_size=group_size,
                 pinned=True,
+                replace=True,
             )
             keys.append(k)
         return keys
@@ -1861,6 +1912,9 @@ class RawFormatVLNavigator:
         )
 
 
+_JSON_PATH_TOKEN_RE = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]")
+
+
 def _extract_raw_action_value(
     action: str,
     obs: StructuralObservation,
@@ -1882,24 +1936,25 @@ def _extract_raw_action_value(
         parsed = parse_strict_json(raw_bytes)
         path = str(unit.metadata.get("path") or unit.provenance.locator or "$")
         cur: Any = parsed
-        if path.startswith("$."):
-            for seg in path[2:].split("."):
-                if "[" in seg and seg.endswith("]"):
-                    key_part, idx_part = seg[:-1].split("[", 1)
-                    if key_part and isinstance(cur, Mapping) and key_part in cur:
-                        cur = cur[key_part]
-                    if isinstance(cur, list) and idx_part.isdigit():
-                        idx_i = int(idx_part)
-                        if 0 <= idx_i < len(cur):
-                            cur = cur[idx_i]
-                elif isinstance(cur, Mapping) and seg in cur:
-                    cur = cur[seg]
+        if path.startswith("$") and len(path) > 1:
+            for key_tok, idx_tok in _JSON_PATH_TOKEN_RE.findall(path[1:]):
+                if key_tok:
+                    if isinstance(cur, Mapping) and key_tok in cur:
+                        cur = cur[key_tok]
+                elif idx_tok:
+                    idx_i = int(idx_tok)
+                    if isinstance(cur, list) and 0 <= idx_i < len(cur):
+                        cur = cur[idx_i]
         return {"extracted": cur, "json_path": path, "unit_kind": unit.kind}
     if action == "TABLE_QUERY":
-        # If target is a table_row, assemble all child cells in deterministic column order!
+        # Support BOTH table_row and table_cell targets, assembling all sibling cells in column order!
         row_cells: dict[int, str] = {}
+        r_idx: int | None = None
         if unit.kind == "table_row" and "row_index" in unit.metadata:
             r_idx = int(unit.metadata["row_index"])
+        elif unit.kind == "table_cell" and "row" in unit.metadata:
+            r_idx = int(unit.metadata["row"])
+        if r_idx is not None:
             for other in obs.units:
                 if other.kind == "table_cell" and other.metadata.get("row") == r_idx:
                     row_cells[int(other.metadata.get("col", 0))] = str(other.metadata.get("preview", ""))
@@ -1909,11 +1964,14 @@ def _extract_raw_action_value(
             if headers and row_cells
             else {str(c): row_cells[c] for c in sorted(row_cells)}
         )
-        return {
+        out_tbl: dict[str, Any] = {
             "locator": unit.provenance.locator,
             "metadata": dict(unit.metadata),
             "row": row_map if row_map else None,
         }
+        if unit.kind == "table_cell":
+            out_tbl["cell_value"] = str(unit.metadata.get("preview", ""))
+        return out_tbl
     return {"locator": unit.provenance.locator, "metadata": dict(unit.metadata)}
 
 
@@ -1965,13 +2023,16 @@ class AutopoieticRawNavigator:
         stream_observer: ActiveStreamObserver | None = None,
         http_fetcher: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
         max_response_bytes: int = 2 * 1024 * 1024,
+        page_space: PageSpace | None = None,
         vram_pool: VramResidentPool | None = None,
         vram_prefix: str = "vl_nav",
+        vram_quant_mode: str = "fp32",
+        vram_group_size: int | None = None,
     ) -> None:
         self.navigator = navigator
         self.hypervisor = hypervisor
         self.effect_ledger = effect_ledger
-        self.approved_hosts = frozenset(h.strip().lower() for h in approved_hosts if isinstance(h, str) and h.strip())
+        self.approved_hosts = _normalize_approved_hosts(approved_hosts)
         self.min_confidence = float(min_confidence)
         self.min_pointer_confidence = float(min_pointer_confidence)
         self.harvester = harvester if harvester is not None else MultiModelTraceHarvester()
@@ -1979,8 +2040,11 @@ class AutopoieticRawNavigator:
         self.stream_observer = stream_observer if stream_observer is not None else ActiveStreamObserver()
         self._http_fetcher = http_fetcher if http_fetcher is not None else _raw_http_fetch_no_redirect
         self.max_response_bytes = int(max_response_bytes)
+        self.page_space = page_space
         self.vram_pool = vram_pool
         self.vram_prefix = vram_prefix
+        self.vram_quant_mode = vram_quant_mode
+        self.vram_group_size = vram_group_size
 
         # Tier-0 pinned `(observation_digest, intention_tag) -> (action, target_unit_id)` lift cache!
         self._lift_pins: dict[tuple[str, str], tuple[str, str | None]] = {}
@@ -2001,7 +2065,8 @@ class AutopoieticRawNavigator:
         if post_err is not None:
             raise AuthorityRefusedError(post_err)
         parsed = urllib.parse.urlparse(resolved)
-        if parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() not in self.approved_hosts:
+        host_norm = (parsed.hostname or "").lower().strip("[]")
+        if parsed.scheme.lower() not in ("http", "https") or host_norm not in self.approved_hosts:
             raise AuthorityRefusedError(f"Resolved URL {resolved!r} outside approved_hosts.")
         return resolved
 
@@ -2120,6 +2185,13 @@ class AutopoieticRawNavigator:
                                 steps=4,
                                 lr=0.01,
                             )
+                        if self.vram_pool is not None:
+                            self.navigator.mount_to_vram_pool(
+                                self.vram_pool,
+                                prefix=self.vram_prefix,
+                                quant_mode=self.vram_quant_mode,
+                                group_size=self.vram_group_size,
+                            )
             else:
                 self.native_steps += 1
 
@@ -2149,7 +2221,6 @@ class AutopoieticRawNavigator:
         action = str(proposal["action"])
         meta = proposal.get("target_metadata") or {}
         t_uid = proposal.get("target_unit_id")
-        intent_id = f"nav-{gate['receipt_digest'][:20]}"
 
         # Execute the authorized raw action inside EffectLedger WAL!
         next_bytes: bytes | None = None
@@ -2192,6 +2263,14 @@ class AutopoieticRawNavigator:
                 }
             next_url = resolved_url
             method = "POST" if (action == "DOM_SUBMIT_FORM" and str(meta.get("method", "GET")).upper() == "POST") else "GET"
+            http_intent_payload = {
+                "action": action,
+                "method": method,
+                "observation_digest": obs_dg,
+                "target_unit_id": t_uid,
+                "url": resolved_url,
+            }
+            http_intent_id = f"nav-http-{domain_digest('vl.nav-http-intent.v1', http_intent_payload)[:24]}"
             if execute_network:
                 def _do_http() -> dict[str, Any]:
                     st, hdrs, body = self._http_fetcher(
@@ -2203,44 +2282,69 @@ class AutopoieticRawNavigator:
                     wire = _format_raw_http_wire(st, hdrs, body) if 300 <= st < 400 else body
                     p_sha = sha256_hex(wire)
                     self._http_payload_cache[p_sha] = wire
+                    page_digs: list[str] = []
+                    if self.page_space is not None:
+                        if wire:
+                            page_digs = [
+                                self.page_space.put_page(wire[off : off + PAGE_SIZE_BYTES])
+                                for off in range(0, len(wire), PAGE_SIZE_BYTES)
+                            ]
+                        else:
+                            page_digs = [self.page_space.put_page(b"")]
                     return {
                         "content_type": hdrs.get("content-type", ""),
                         "http_status": st,
+                        "payload_page_digests": page_digs,
                         "payload_sha256": p_sha,
                         "response_bytes_len": len(wire),
                         "url": resolved_url,
                     }
 
                 rec, _ = self.effect_ledger.execute_idempotent(
-                    intent_id,
-                    {"action": action, "method": method, "observation_digest": obs_dg, "url": resolved_url},
+                    http_intent_id,
+                    http_intent_payload,
                     _do_http,
                 )
                 p_sha = str(rec.get("payload_sha256", ""))
                 if p_sha in self._http_payload_cache:
                     next_bytes = self._http_payload_cache[p_sha]
-                else:
-                    # Replay across process restart: re-fetch read-only response cleanly
+                elif self.page_space is not None and rec.get("payload_page_digests"):
+                    raw_len = int(rec.get("response_bytes_len", 0))
+                    restored_wire = b"".join(
+                        self.page_space.get_page(str(d)) for d in rec["payload_page_digests"]
+                    )[:raw_len]
+                    if sha256_hex(restored_wire) != p_sha:
+                        raise AuthorityRefusedError("Corrupted PageSpace CAS payload during EffectLedger replay.")
+                    next_bytes = restored_wire
+                    self._http_payload_cache[p_sha] = restored_wire
+                elif method == "GET":
+                    # Read-only GET replay fallback when no durable PageSpace was supplied
                     st, hdrs, body = self._http_fetcher(
                         resolved_url,
-                        method=method,
+                        method="GET",
                         approved_hosts=self.approved_hosts,
                         max_response_bytes=self.max_response_bytes,
                     )
                     next_bytes = _format_raw_http_wire(st, hdrs, body) if 300 <= st < 400 else body
                     self._http_payload_cache[sha256_hex(next_bytes)] = next_bytes
+                else:
+                    # NEVER re-execute a non-idempotent POST side effect after an EffectLedger hit!
+                    next_bytes = None
                 extracted = dict(rec)
                 self.executed_effects += 1
             else:
                 extracted = {"dry_run_url": resolved_url, "method": method}
         else:
+            ext_intent_payload = {"action": action, "observation_digest": obs_dg, "target_unit_id": t_uid}
+            ext_intent_id = f"nav-ext-{domain_digest('vl.nav-ext-intent.v1', ext_intent_payload)[:24]}"
+
             def _do_extract() -> dict[str, Any]:
                 val = _extract_raw_action_value(action, obs, raw_bytes, t_uid)
                 return {"action": action, "result": val, "target_unit_id": t_uid}
 
             rec, _ = self.effect_ledger.execute_idempotent(
-                intent_id,
-                {"action": action, "observation_digest": obs_dg, "target_unit_id": t_uid},
+                ext_intent_id,
+                ext_intent_payload,
                 _do_extract,
             )
             extracted = rec["result"]
