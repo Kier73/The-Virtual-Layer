@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 from typing import Any, Protocol
 
@@ -374,7 +375,13 @@ def inspect_model_architecture(
         or text_cfg.get("hc_mult")
         or text_cfg.get("hc_sinkhorn_iters")
         or text_cfg.get("hyper_connection_streams")
-        or (tensor_names is not None and any("mhc" in n.lower() or "hyper_conn" in n.lower() for n in tensor_names))
+        or (
+            tensor_names is not None
+            and any(
+                "mhc" in n.lower() or "hyper_conn" in n.lower() or "hyper_connection" in n.lower()
+                for n in tensor_names
+            )
+        )
         or model_type.startswith("glm5_next")
     )
     residual = "mhc_birkhoff" if has_mhc else "standard"
@@ -900,6 +907,7 @@ class StructuralLinearOperator:
     u_mat: np.ndarray | None = None  # [rows, rank]
     v_mat: np.ndarray | None = None  # [cols, rank]
     sparse_delta: tuple[tuple[int, int, float], ...] = ()
+    diag_vec: np.ndarray | None = None  # optional [min(rows, cols)] exact diagonal
 
     def __post_init__(self) -> None:
         if (
@@ -934,6 +942,13 @@ class StructuralLinearOperator:
             v.setflags(write=False)
             object.__setattr__(self, "u_mat", u)
             object.__setattr__(self, "v_mat", v)
+        if self.diag_vec is not None:
+            dv = np.ascontiguousarray(self.diag_vec, dtype=np.float32).copy()
+            exp_len = min(self.rows, self.cols)
+            if dv.ndim != 1 or dv.shape[0] != exp_len or not np.isfinite(dv).all():
+                raise IntelligenceError(f"diag_vec must be finite 1D length {exp_len}.")
+            dv.setflags(write=False)
+            object.__setattr__(self, "diag_vec", dv)
         clean_delta: list[tuple[int, int, float]] = []
         for r, c, val in self.sparse_delta:
             if (
@@ -955,26 +970,34 @@ class StructuralLinearOperator:
         return int(self.u_mat.shape[1]) if self.u_mat is not None else 0
 
     @property
+    def procedural_bytes(self) -> int:
+        diag_b = (4 * min(self.rows, self.cols)) if self.diag_vec is not None else 0
+        orbit_b = 4 * len(self.orbit)
+        lr_b = 4 * self.rank * (self.rows + self.cols)
+        sp_b = 12 * len(self.sparse_delta)
+        return diag_b + orbit_b + lr_b + sp_b
+
+    @property
     def ground_digest(self) -> str:
         u_sha = sha256_hex(np.where(self.u_mat == 0.0, np.float32(0.0), self.u_mat).tobytes()) if self.u_mat is not None else None
         v_sha = sha256_hex(np.where(self.v_mat == 0.0, np.float32(0.0), self.v_mat).tobytes()) if self.v_mat is not None else None
-        return domain_digest(
-            "vl.structural-linear-operator.v1",
-            {
-                "alpha": float(self.alpha),
-                "beta": float(self.beta),
-                "cols": self.cols,
-                "delta": float(self.delta),
-                "gamma": float(self.gamma),
-                "orbit": [float(x) for x in self.orbit],
-                "rank": self.rank,
-                "rows": self.rows,
-                "sparse_delta": [[r, c, float(v)] for r, c, v in sorted(self.sparse_delta)],
-                "stride": self.stride,
-                "u_mat_sha256": u_sha,
-                "v_mat_sha256": v_sha,
-            },
-        )
+        body: dict[str, Any] = {
+            "alpha": float(self.alpha),
+            "beta": float(self.beta),
+            "cols": self.cols,
+            "delta": float(self.delta),
+            "gamma": float(self.gamma),
+            "orbit": [float(x) for x in self.orbit],
+            "rank": self.rank,
+            "rows": self.rows,
+            "sparse_delta": [[r, c, float(v)] for r, c, v in sorted(self.sparse_delta)],
+            "stride": self.stride,
+            "u_mat_sha256": u_sha,
+            "v_mat_sha256": v_sha,
+        }
+        if self.diag_vec is not None:
+            body["diag_sha256"] = sha256_hex(np.where(self.diag_vec == 0.0, np.float32(0.0), self.diag_vec).tobytes())
+        return domain_digest("vl.structural-linear-operator.v1", body)
 
     def matvec(self, x_mk: np.ndarray) -> np.ndarray:
         """Evaluate `Y = X @ W^T` purely via sufficient statistics in sub-quadratic time."""
@@ -989,6 +1012,10 @@ class StructuralLinearOperator:
         s0 = np.sum(x2, axis=1, keepdims=True)                      # [M, 1]
         s1 = np.sum(x2 * j_idx[None, :], axis=1, keepdims=True)     # [M, 1]
         out = s0 * (self.alpha + self.beta * i_idx)[None, :] + s1 * (self.gamma + self.delta * i_idx)[None, :]
+
+        if self.diag_vec is not None:
+            m_diag = min(self.rows, self.cols)
+            out[:, :m_diag] += x2[:, :m_diag] * self.diag_vec.astype(np.float64)[None, :]
 
         period = len(self.orbit)
         if period > 0:
@@ -1017,6 +1044,10 @@ class StructuralLinearOperator:
         i_idx = np.arange(self.rows, dtype=np.float64)[:, None]
         j_idx = np.arange(self.cols, dtype=np.float64)[None, :]
         w = (self.alpha + self.beta * i_idx) + (self.gamma + self.delta * i_idx) * j_idx
+        if self.diag_vec is not None:
+            m_diag = min(self.rows, self.cols)
+            d_idx = np.arange(m_diag, dtype=np.int64)
+            w[d_idx, d_idx] += self.diag_vec.astype(np.float64)
         period = len(self.orbit)
         if period > 0:
             orb = np.asarray(self.orbit, dtype=np.float64)
@@ -1151,3 +1182,607 @@ class ProceduralGroundWeightProvider:
 
     def close(self) -> None:
         return None
+
+
+# ============================================================================
+# 7. Stage 7: `ProceduralModelGenome` (`vl.procedural-model-genome.v1`)
+#    Teacher-to-Procedural-Ground Compiler & Seed-Driven Hybrid Synthesizer
+# ============================================================================
+
+
+def _rational_upper_bound(val: float, *, scale: int = 1_000_000_000) -> tuple[int, int]:
+    """Return compact exact rational `(num, den)` with `num / den >= val` (strict upper enclosure)."""
+    v = float(val)
+    if not math.isfinite(v) or v < 0.0:
+        raise IntelligenceError(f"Error bound must be finite and >= 0, got {val!r}.")
+    if v == 0.0:
+        return 0, 1
+    num = int(math.ceil(v * scale))
+    if num == 0:
+        num = 1
+    g = math.gcd(num, scale)
+    return num // g, scale // g
+
+
+def compile_structural_operator_from_matrix(
+    matrix: np.ndarray,
+    *,
+    max_rank: int = 16,
+    max_sparse_outliers: int = 64,
+    include_diag: bool = True,
+) -> tuple[StructuralLinearOperator, float, float]:
+    r"""Compile a dense 2D matrix $W \in \mathbb{R}^{M \times N}$ into a certified `StructuralLinearOperator`:
+    $$\hat{W} = \operatorname{diag}(d) + U V^\top + \Delta, \qquad
+      \varepsilon_{\text{Frob}} = \|W - \hat{W}\|_F, \quad
+      \varepsilon_{\text{rel}} = \frac{\varepsilon_{\text{Frob}}}{\max(\|W\|_F, 10^{-12})}.$$
+    Returns `(operator, frob_err, rel_frob_err)` where `frob_err` includes FP32 factor rounding!
+    """
+    w64 = np.asarray(matrix, dtype=np.float64)
+    if w64.ndim != 2 or w64.shape[0] < 1 or w64.shape[1] < 1:
+        raise IntelligenceError(f"Expected non-empty 2D matrix, got shape {w64.shape}.")
+    if not np.isfinite(w64).all():
+        raise IntelligenceError("Non-finite matrix passed to compile_structural_operator_from_matrix.")
+    if isinstance(max_rank, bool) or not isinstance(max_rank, int) or max_rank < 0:
+        raise IntelligenceError("max_rank must be an integer >= 0.")
+    if isinstance(max_sparse_outliers, bool) or not isinstance(max_sparse_outliers, int) or max_sparse_outliers < 0:
+        raise IntelligenceError("max_sparse_outliers must be an integer >= 0.")
+
+    rows, cols = int(w64.shape[0]), int(w64.shape[1])
+    rem = w64.copy()
+    diag_f32: np.ndarray | None = None
+    if include_diag:
+        m_diag = min(rows, cols)
+        d_idx = np.arange(m_diag, dtype=np.int64)
+        diag_f32 = rem[d_idx, d_idx].astype(np.float32)
+        rem[d_idx, d_idx] -= diag_f32.astype(np.float64)
+
+    u_mat: np.ndarray | None = None
+    v_mat: np.ndarray | None = None
+    eff_max_rank = min(max_rank, rows, cols)
+    if eff_max_rank > 0:
+        u_svd, s_svd, vt_svd = np.linalg.svd(rem, full_matrices=False)
+        keep = int(np.sum(s_svd[:eff_max_rank] > 1e-12))
+        if keep > 0:
+            rt_s = np.sqrt(s_svd[:keep])
+            u_mat = np.ascontiguousarray((u_svd[:, :keep] * rt_s[None, :]).astype(np.float32))
+            v_mat = np.ascontiguousarray((vt_svd[:keep, :].T * rt_s[None, :]).astype(np.float32))
+            rem = rem - (u_mat.astype(np.float64) @ v_mat.astype(np.float64).T)
+
+    sparse_delta: list[tuple[int, int, float]] = []
+    eff_sparse = min(max_sparse_outliers, rows * cols)
+    if eff_sparse > 0:
+        flat_abs = np.abs(rem).ravel()
+        if float(np.max(flat_abs)) > 1e-9:
+            if eff_sparse < flat_abs.size:
+                top_idx = np.argpartition(-flat_abs, eff_sparse - 1)[:eff_sparse]
+                top_idx = top_idx[np.argsort(-flat_abs[top_idx])]
+            else:
+                top_idx = np.argsort(-flat_abs)
+            for idx_flat in top_idx:
+                r_i, c_j = divmod(int(idx_flat), cols)
+                val = float(np.float32(rem[r_i, c_j]))
+                if abs(val) > 1e-9:
+                    sparse_delta.append((r_i, c_j, val))
+
+    op = StructuralLinearOperator(
+        rows=rows,
+        cols=cols,
+        u_mat=u_mat,
+        v_mat=v_mat,
+        sparse_delta=tuple(sparse_delta),
+        diag_vec=diag_f32,
+    )
+    w_hat = op.materialize_dense().astype(np.float64)
+    frob_err = float(np.linalg.norm(w64 - w_hat, ord="fro"))
+    w_norm = float(np.linalg.norm(w64, ord="fro"))
+    rel_frob_err = frob_err / max(w_norm, 1e-12)
+    return op, frob_err, rel_frob_err
+
+
+@dataclass(frozen=True)
+class ProceduralTensorRecord:
+    """Auditable per-tensor entry inside `vl.procedural-model-genome.v1`."""
+
+    name: str
+    kind: str  # "structural_2d" | "dense_vector"
+    shape: tuple[int, ...]
+    has_diag: bool
+    orbit_len: int
+    rank: int
+    sparse_nnz: int
+    dense_bytes: int
+    procedural_bytes: int
+    frob_err_num: int
+    frob_err_den: int
+    rel_frob_err_num: int
+    rel_frob_err_den: int
+    factor_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dense_bytes": self.dense_bytes,
+            "factor_digest": self.factor_digest,
+            "frob_err_den": self.frob_err_den,
+            "frob_err_num": self.frob_err_num,
+            "has_diag": self.has_diag,
+            "kind": self.kind,
+            "name": self.name,
+            "orbit_len": self.orbit_len,
+            "procedural_bytes": self.procedural_bytes,
+            "rank": self.rank,
+            "rel_frob_err_den": self.rel_frob_err_den,
+            "rel_frob_err_num": self.rel_frob_err_num,
+            "shape": list(self.shape),
+            "sparse_nnz": self.sparse_nnz,
+        }
+
+
+def _canonicalize_arch_no_floats(obj: Any) -> Any:
+    """Convert nested config values to float-free canonical JSON (exact Python/JS/Rust digest parity)."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise IntelligenceError(f"Non-finite float {obj!r} in procedural genome architecture.")
+        if obj.is_integer():
+            return int(obj)
+        return f"{obj:.12g}"
+    if isinstance(obj, Mapping):
+        return {str(k): _canonicalize_arch_no_floats(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(obj, Sequence) and not isinstance(obj, (bytes, bytearray)):
+        return [_canonicalize_arch_no_floats(v) for v in obj]
+    return str(obj)
+
+
+@dataclass(frozen=True)
+class ProceduralModelGenome:
+    r"""Cryptographically certified Virtual Layer Model Genome (`vl.procedural-model-genome.v1`).
+
+    Represents an entire neural model (or compiled layer slice of a real streamed teacher) purely via
+    `StructuralLinearOperator` Grounds + compact 1D vectors, with exact rational Frobenius error
+    enclosures and byte-exact compression ratios verifiable by both `audit.py` and `audit.mjs`.
+    """
+
+    model_id: str
+    synthesis_mode: str  # "compiled_from_teacher" | "procedural_seed"
+    seed_digest: str | None
+    config: Mapping[str, Any]
+    operators: Mapping[str, StructuralLinearOperator]
+    vectors: Mapping[str, np.ndarray]
+    records: tuple[ProceduralTensorRecord, ...]
+    genome_digest: str
+
+    @property
+    def dense_bytes_total(self) -> int:
+        return sum(r.dense_bytes for r in self.records)
+
+    @property
+    def procedural_bytes_total(self) -> int:
+        return sum(r.procedural_bytes for r in self.records)
+
+    @property
+    def compression_ratio(self) -> float:
+        return float(self.dense_bytes_total) / float(max(1, self.procedural_bytes_total))
+
+    @property
+    def max_rel_frob_error(self) -> Fraction:
+        if not self.records:
+            return Fraction(0)
+        return max(Fraction(r.rel_frob_err_num, r.rel_frob_err_den) for r in self.records)
+
+    def to_certificate(self) -> dict[str, Any]:
+        """Emit standalone JSON bundle (`vl.procedural-model-genome.v1`) for `audit.py` & `audit.mjs`."""
+        max_rel = self.max_rel_frob_error
+        dense_tot = self.dense_bytes_total
+        proc_tot = self.procedural_bytes_total
+        body = {
+            "architecture": _canonicalize_arch_no_floats(self.config),
+            "compression_ratio_den": proc_tot,
+            "compression_ratio_num": dense_tot,
+            "dense_bytes_total": dense_tot,
+            "max_rel_frob_error_den": int(max_rel.denominator),
+            "max_rel_frob_error_num": int(max_rel.numerator),
+            "model_id": self.model_id,
+            "procedural_bytes_total": proc_tot,
+            "schema": "vl.procedural-model-genome.v1",
+            "seed_digest": self.seed_digest,
+            "synthesis_mode": self.synthesis_mode,
+            "tensors": [r.to_dict() for r in self.records],
+        }
+        return {**body, "genome_digest": self.genome_digest}
+
+    def to_provider(self, *, revision: str = "procedural-v1") -> ProceduralGroundWeightProvider:
+        """Mount this genome directly as a zero-download `ProceduralGroundWeightProvider`."""
+        return ProceduralGroundWeightProvider(
+            self.operators,
+            vectors=self.vectors,
+            config=self.config,
+            model_id=self.model_id,
+            revision=revision,
+        )
+
+
+def _finalize_procedural_genome(
+    *,
+    model_id: str,
+    synthesis_mode: str,
+    seed_digest: str | None,
+    config: Mapping[str, Any],
+    operators: Mapping[str, StructuralLinearOperator],
+    vectors: Mapping[str, np.ndarray],
+    records: Sequence[ProceduralTensorRecord],
+) -> ProceduralModelGenome:
+    if synthesis_mode not in ("compiled_from_teacher", "procedural_seed"):
+        raise IntelligenceError(f"Unsupported synthesis_mode {synthesis_mode!r}.")
+    sorted_recs = tuple(sorted(records, key=lambda r: r.name))
+    if not sorted_recs:
+        raise IntelligenceError("ProceduralModelGenome requires at least one tensor record.")
+    dense_tot = sum(r.dense_bytes for r in sorted_recs)
+    proc_tot = sum(r.procedural_bytes for r in sorted_recs)
+    if proc_tot <= 0:
+        raise IntelligenceError("ProceduralModelGenome procedural_bytes_total must be > 0.")
+    max_rel = max(Fraction(r.rel_frob_err_num, r.rel_frob_err_den) for r in sorted_recs)
+    body = {
+        "architecture": _canonicalize_arch_no_floats(config),
+        "compression_ratio_den": proc_tot,
+        "compression_ratio_num": dense_tot,
+        "dense_bytes_total": dense_tot,
+        "max_rel_frob_error_den": int(max_rel.denominator),
+        "max_rel_frob_error_num": int(max_rel.numerator),
+        "model_id": model_id,
+        "procedural_bytes_total": proc_tot,
+        "schema": "vl.procedural-model-genome.v1",
+        "seed_digest": seed_digest,
+        "synthesis_mode": synthesis_mode,
+        "tensors": [r.to_dict() for r in sorted_recs],
+    }
+    dg = domain_digest("vl.procedural-model-genome.v1", body)
+    return ProceduralModelGenome(
+        model_id=model_id,
+        synthesis_mode=synthesis_mode,
+        seed_digest=seed_digest,
+        config=dict(config),
+        operators=dict(operators),
+        vectors={k: np.ascontiguousarray(v, dtype=np.float32).copy() for k, v in vectors.items()},
+        records=sorted_recs,
+        genome_digest=dg,
+    )
+
+
+def compile_procedural_genome_from_weights(
+    model_id: str,
+    config: Mapping[str, Any],
+    weights_map: Mapping[str, np.ndarray],
+    *,
+    max_rank: int = 16,
+    max_sparse_outliers: int = 64,
+    include_diag: bool = True,
+    max_rel_frob_error: float | None = None,
+    keep_dense_names: Sequence[str] = (),
+) -> ProceduralModelGenome:
+    """Compile any model weight dictionary (including live streamed teacher weights!) into a certified
+    `ProceduralModelGenome` (`vl.procedural-model-genome.v1`).
+
+    Refuses honestly (`IntelligenceError`) if `max_rel_frob_error` is specified and cannot be met
+    within the declared `(max_rank, max_sparse_outliers)` budget!
+    """
+    if not weights_map:
+        raise IntelligenceError("compile_procedural_genome_from_weights requires non-empty weights_map.")
+    keep_set = set(keep_dense_names)
+    operators: dict[str, StructuralLinearOperator] = {}
+    vectors: dict[str, np.ndarray] = {}
+    records: list[ProceduralTensorRecord] = []
+
+    for name in sorted(weights_map.keys()):
+        arr = np.ascontiguousarray(weights_map[name], dtype=np.float32)
+        if not np.isfinite(arr).all():
+            raise IntelligenceError(f"Non-finite weight tensor {name!r}.")
+        dense_b = 4 * int(arr.size)
+        if arr.ndim == 2 and name not in keep_set and min(arr.shape) > 1:
+            op, frob_err, rel_err = compile_structural_operator_from_matrix(
+                arr,
+                max_rank=max_rank,
+                max_sparse_outliers=max_sparse_outliers,
+                include_diag=include_diag,
+            )
+            if max_rel_frob_error is not None and rel_err > float(max_rel_frob_error):
+                raise IntelligenceError(
+                    f"Procedural compilation refused for {name!r}: rel_frob_err={rel_err:.6g} "
+                    f"> max_rel_frob_error={max_rel_frob_error:.6g} at rank={max_rank}, sparse={max_sparse_outliers}."
+                )
+            f_num, f_den = _rational_upper_bound(frob_err)
+            r_num, r_den = _rational_upper_bound(rel_err)
+            operators[name] = op
+            records.append(
+                ProceduralTensorRecord(
+                    name=name,
+                    kind="structural_2d",
+                    shape=(int(arr.shape[0]), int(arr.shape[1])),
+                    has_diag=(op.diag_vec is not None),
+                    orbit_len=len(op.orbit),
+                    rank=op.rank,
+                    sparse_nnz=len(op.sparse_delta),
+                    dense_bytes=dense_b,
+                    procedural_bytes=op.procedural_bytes,
+                    frob_err_num=f_num,
+                    frob_err_den=f_den,
+                    rel_frob_err_num=r_num,
+                    rel_frob_err_den=r_den,
+                    factor_digest=op.ground_digest,
+                )
+            )
+        else:
+            norm_arr = np.where(arr == 0.0, np.float32(0.0), arr)
+            vectors[name] = arr
+            records.append(
+                ProceduralTensorRecord(
+                    name=name,
+                    kind="dense_vector",
+                    shape=tuple(int(s) for s in arr.shape),
+                    has_diag=False,
+                    orbit_len=0,
+                    rank=0,
+                    sparse_nnz=0,
+                    dense_bytes=dense_b,
+                    procedural_bytes=dense_b,
+                    frob_err_num=0,
+                    frob_err_den=1,
+                    rel_frob_err_num=0,
+                    rel_frob_err_den=1,
+                    factor_digest=sha256_hex(norm_arr.tobytes()),
+                )
+            )
+
+    return _finalize_procedural_genome(
+        model_id=model_id,
+        synthesis_mode="compiled_from_teacher",
+        seed_digest=None,
+        config=config,
+        operators=operators,
+        vectors=vectors,
+        records=records,
+    )
+
+
+def _deterministic_seed_rng(seed_digest: str, tensor_name: str) -> np.random.Generator:
+    """Derive a cross-platform reproducible PCG64 stream from `(seed_digest, tensor_name)`."""
+    h = sha256_hex(f"{seed_digest}:{tensor_name}".encode())
+    seed_int = int.from_bytes(bytes.fromhex(h[:16]), "little")
+    return np.random.default_rng(seed_int)
+
+
+def _synth_structural_op(
+    seed_digest: str,
+    name: str,
+    rows: int,
+    cols: int,
+    *,
+    rank: int,
+    orbit_len: int = 4,
+    sparse_nnz: int = 8,
+    scale: float = 0.08,
+) -> StructuralLinearOperator:
+    rng = _deterministic_seed_rng(seed_digest, name)
+    eff_r = max(1, min(int(rank), rows, cols))
+    u = (rng.standard_normal((rows, eff_r)) * math.sqrt(scale / eff_r)).astype(np.float32)
+    v = (rng.standard_normal((cols, eff_r)) * math.sqrt(scale / eff_r)).astype(np.float32)
+    m_diag = min(rows, cols)
+    diag = (rng.standard_normal(m_diag) * (scale * 0.25)).astype(np.float32)
+    eff_orb = max(0, int(orbit_len))
+    orbit = tuple(float(np.float32(x)) for x in (rng.standard_normal(eff_orb) * (scale * 0.1))) if eff_orb > 0 else ()
+    eff_sp = max(0, min(int(sparse_nnz), rows * cols))
+    used_rc: set[tuple[int, int]] = set()
+    delta: list[tuple[int, int, float]] = []
+    for _ in range(eff_sp):
+        r_i = int(rng.integers(0, rows))
+        c_j = int(rng.integers(0, cols))
+        if (r_i, c_j) in used_rc:
+            continue
+        used_rc.add((r_i, c_j))
+        delta.append((r_i, c_j, float(np.float32(rng.standard_normal() * (scale * 0.5)))))
+    return StructuralLinearOperator(
+        rows=rows,
+        cols=cols,
+        orbit=orbit,
+        stride=1,
+        u_mat=u,
+        v_mat=v,
+        sparse_delta=tuple(delta),
+        diag_vec=diag,
+    )
+
+
+def synthesize_procedural_model_genome(
+    model_id: str,
+    *,
+    seed: int | str = "vl-procedural-2026",
+    n_layers: int = 3,
+    hidden_size: int = 64,
+    n_heads: int = 4,
+    n_kv_heads: int = 2,
+    intermediate_size: int = 128,
+    vocab_size: int = 256,
+    layer_types: Sequence[str] | None = None,
+    use_mhc: bool = False,
+    mhc_streams: int = 4,
+    rank: int = 6,
+    orbit_len: int = 4,
+    sparse_nnz: int = 8,
+) -> ProceduralModelGenome:
+    """Zero-download procedural model synthesizer generating a runnable multi-layer hybrid
+    (`gqa` / `gdn` / `shortconv` / `mla` + optional `mHC` Birkhoff) model purely from a SHA-256 seed!
+
+    Every 2D projection is synthesized directly as a compact `StructuralLinearOperator` Ground with
+    exact `0` approximation error (`procedural_seed` is exact by construction) and mounts straight into
+    `StreamingTransformerEngine` via `genome.to_provider()`!
+    """
+    if n_layers < 1 or hidden_size < 4 or hidden_size % n_heads != 0 or n_heads % n_kv_heads != 0:
+        raise IntelligenceError("Invalid procedural model dimensions.")
+    head_dim = hidden_size // n_heads
+    if layer_types is None:
+        raw_lt = [("shortconv" if i % 3 == 0 else ("gdn" if i % 3 == 1 else "full_attention")) for i in range(n_layers)]
+    else:
+        if len(layer_types) != n_layers:
+            raise IntelligenceError("len(layer_types) must equal n_layers.")
+        raw_lt = [str(lt) for lt in layer_types]
+
+    seed_dg = domain_digest(
+        "vl.procedural-seed.v1",
+        {
+            "hidden_size": hidden_size,
+            "intermediate_size": intermediate_size,
+            "layer_types": raw_lt,
+            "model_id": model_id,
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "n_layers": n_layers,
+            "seed": str(seed),
+            "use_mhc": bool(use_mhc),
+            "vocab_size": vocab_size,
+        },
+    )
+    kv_lora_rank = max(4, hidden_size // 4)
+    qk_rope_dim = max(2, head_dim // 2)
+    qk_nope_dim = head_dim - qk_rope_dim
+
+    cfg: dict[str, Any] = {
+        "head_dim": head_dim,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "kv_lora_rank": kv_lora_rank,
+        "layer_types": raw_lt,
+        "mhc_streams": mhc_streams if use_mhc else 0,
+        "model_type": "vl_procedural_hybrid",
+        "num_attention_heads": n_heads,
+        "num_hidden_layers": n_layers,
+        "num_key_value_heads": n_kv_heads,
+        "qk_rope_head_dim": qk_rope_dim,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": True,
+        "use_mhc": bool(use_mhc),
+        "vocab_size": vocab_size,
+    }
+
+    operators: dict[str, StructuralLinearOperator] = {}
+    vectors: dict[str, np.ndarray] = {}
+    records: list[ProceduralTensorRecord] = []
+
+    def _add_op(name: str, r_dim: int, c_dim: int, *, sc: float = 0.08) -> None:
+        op = _synth_structural_op(
+            seed_dg,
+            name,
+            r_dim,
+            c_dim,
+            rank=rank,
+            orbit_len=orbit_len,
+            sparse_nnz=sparse_nnz,
+            scale=sc,
+        )
+        operators[name] = op
+        records.append(
+            ProceduralTensorRecord(
+                name=name,
+                kind="structural_2d",
+                shape=(r_dim, c_dim),
+                has_diag=(op.diag_vec is not None),
+                orbit_len=len(op.orbit),
+                rank=op.rank,
+                sparse_nnz=len(op.sparse_delta),
+                dense_bytes=4 * r_dim * c_dim,
+                procedural_bytes=op.procedural_bytes,
+                frob_err_num=0,
+                frob_err_den=1,
+                rel_frob_err_num=0,
+                rel_frob_err_den=1,
+                factor_digest=op.ground_digest,
+            )
+        )
+
+    def _add_vec(name: str, arr: np.ndarray) -> None:
+        a32 = np.ascontiguousarray(arr, dtype=np.float32)
+        norm_a = np.where(a32 == 0.0, np.float32(0.0), a32)
+        vectors[name] = a32
+        b = 4 * int(a32.size)
+        records.append(
+            ProceduralTensorRecord(
+                name=name,
+                kind="dense_vector",
+                shape=tuple(int(s) for s in a32.shape),
+                has_diag=False,
+                orbit_len=0,
+                rank=0,
+                sparse_nnz=0,
+                dense_bytes=b,
+                procedural_bytes=b,
+                frob_err_num=0,
+                frob_err_den=1,
+                rel_frob_err_num=0,
+                rel_frob_err_den=1,
+                factor_digest=sha256_hex(norm_a.tobytes()),
+            )
+        )
+
+    _add_op("model.embed_tokens.weight", vocab_size, hidden_size, sc=0.12)
+    _add_vec("model.norm.weight", np.ones(hidden_size, dtype=np.float32))
+
+    for i, lt_raw in enumerate(raw_lt):
+        pfx = f"model.layers.{i}"
+        lt = lt_raw.lower()
+        _add_vec(f"{pfx}.input_layernorm.weight", np.ones(hidden_size, dtype=np.float32))
+        _add_vec(f"{pfx}.post_attention_layernorm.weight", np.ones(hidden_size, dtype=np.float32))
+        _add_op(f"{pfx}.mlp.gate_proj.weight", intermediate_size, hidden_size)
+        _add_op(f"{pfx}.mlp.up_proj.weight", intermediate_size, hidden_size)
+        _add_op(f"{pfx}.mlp.down_proj.weight", hidden_size, intermediate_size)
+
+        if "linear" in lt or "gdn" in lt or "deltanet" in lt:
+            _add_op(f"{pfx}.linear_attn.q_proj.weight", hidden_size, hidden_size)
+            _add_op(f"{pfx}.linear_attn.k_proj.weight", hidden_size, hidden_size)
+            _add_op(f"{pfx}.linear_attn.v_proj.weight", hidden_size, hidden_size)
+            _add_op(f"{pfx}.linear_attn.a_proj.weight", n_heads, hidden_size)
+            _add_op(f"{pfx}.linear_attn.b_proj.weight", n_heads, hidden_size)
+            _add_op(f"{pfx}.linear_attn.o_proj.weight", hidden_size, hidden_size)
+            rng_c = _deterministic_seed_rng(seed_dg, f"{pfx}.linear_attn.conv1d.weight")
+            _add_vec(
+                f"{pfx}.linear_attn.conv1d.weight",
+                (rng_c.standard_normal((hidden_size, 1, 4)) * 0.1).astype(np.float32),
+            )
+        elif "conv" in lt or "ssm" in lt:
+            _add_op(f"{pfx}.conv.in_proj.weight", 3 * hidden_size, hidden_size)
+            _add_op(f"{pfx}.conv.out_proj.weight", hidden_size, hidden_size)
+            rng_c = _deterministic_seed_rng(seed_dg, f"{pfx}.conv.conv.weight")
+            _add_vec(
+                f"{pfx}.conv.conv.weight",
+                (rng_c.standard_normal((hidden_size, 1, 4)) * 0.1).astype(np.float32),
+            )
+        elif "mla" in lt or "latent" in lt:
+            _add_op(f"{pfx}.self_attn.q_proj.weight", n_heads * (qk_nope_dim + qk_rope_dim), hidden_size)
+            _add_op(f"{pfx}.self_attn.kv_a_proj_with_mqa.weight", kv_lora_rank + qk_rope_dim, hidden_size)
+            _add_vec(f"{pfx}.self_attn.kv_a_layernorm.weight", np.ones(kv_lora_rank, dtype=np.float32))
+            _add_op(f"{pfx}.self_attn.kv_b_proj.weight", n_heads * (qk_nope_dim + head_dim), kv_lora_rank)
+            _add_op(f"{pfx}.self_attn.o_proj.weight", hidden_size, n_heads * head_dim)
+        else:
+            _add_op(f"{pfx}.self_attn.q_proj.weight", n_heads * head_dim, hidden_size)
+            _add_op(f"{pfx}.self_attn.k_proj.weight", n_kv_heads * head_dim, hidden_size)
+            _add_op(f"{pfx}.self_attn.v_proj.weight", n_kv_heads * head_dim, hidden_size)
+            _add_op(f"{pfx}.self_attn.o_proj.weight", hidden_size, n_heads * head_dim)
+
+        if use_mhc:
+            for branch in ("mhc_attn", "mhc_ffn"):
+                rng_m = _deterministic_seed_rng(seed_dg, f"{pfx}.{branch}")
+                _add_vec(f"{pfx}.{branch}.h_pre", (rng_m.standard_normal(mhc_streams) * 0.1).astype(np.float32))
+                _add_vec(f"{pfx}.{branch}.h_post", (rng_m.standard_normal(mhc_streams) * 0.1).astype(np.float32))
+                _add_vec(
+                    f"{pfx}.{branch}.h_res_logits",
+                    (np.eye(mhc_streams, dtype=np.float32) * 3.0 + rng_m.standard_normal((mhc_streams, mhc_streams)) * 0.1).astype(np.float32),
+                )
+
+    return _finalize_procedural_genome(
+        model_id=model_id,
+        synthesis_mode="procedural_seed",
+        seed_digest=seed_dg,
+        config=cfg,
+        operators=operators,
+        vectors=vectors,
+        records=records,
+    )

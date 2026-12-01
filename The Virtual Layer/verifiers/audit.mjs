@@ -855,10 +855,63 @@ export function runSelftest(vectorsPath = null) {
     stage56Checks++;
   }
 
+  // Stage 7 selftest: vl.procedural-model-genome.v1 positive + negative forgery controls
+  let stage7Checks = 0;
+  const pt0 = {
+    dense_bytes: 1024,
+    factor_digest: "a".repeat(64),
+    frob_err_den: 1000,
+    frob_err_num: 1,
+    has_diag: true,
+    kind: "structural_2d",
+    name: "model.layers.0.q_proj",
+    orbit_len: 4,
+    procedural_bytes: 64 + 16 + 256 + 24,
+    rank: 2,
+    rel_frob_err_den: 1000,
+    rel_frob_err_num: 2,
+    shape: [16, 16],
+    sparse_nnz: 2,
+  };
+  const genBody = {
+    architecture: { hidden_size: 16, num_hidden_layers: 1 },
+    compression_ratio_den: 360,
+    compression_ratio_num: 1024,
+    dense_bytes_total: 1024,
+    max_rel_frob_error_den: 500,
+    max_rel_frob_error_num: 1,
+    model_id: "selftest-proc",
+    procedural_bytes_total: 360,
+    schema: "vl.procedural-model-genome.v1",
+    seed_digest: null,
+    synthesis_mode: "compiled_from_teacher",
+    tensors: [pt0],
+  };
+  const genOk = { ...genBody, genome_digest: domainDigest("vl.procedural-model-genome.v1", genBody) };
+  if (auditProceduralModelGenome(genOk).status !== "PASS") throw new AuditError("Selftest procedural genome failed");
+  stage7Checks++;
+  for (const badGen of [
+    { ...genOk, genome_digest: "0".repeat(64) },
+    { ...genOk, procedural_bytes_total: 359, compression_ratio_den: 359 },
+    { ...genOk, max_rel_frob_error_num: 0 },
+    { ...genOk, tensors: [{ ...pt0, procedural_bytes: 356 }] },
+    { ...genOk, synthesis_mode: "procedural_seed", seed_digest: "b".repeat(64) },
+  ]) {
+    let rejected = false;
+    try {
+      auditProceduralModelGenome(badGen);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.procedural-model-genome.v1 unexpectedly accepted");
+    stage7Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
     stage56_checks: stage56Checks,
+    stage7_checks: stage7Checks,
     status: "PASS",
     verifier: "audit.mjs",
   };
@@ -1703,6 +1756,166 @@ export function auditModelStateSnapshotV2(bundle) {
   };
 }
 
+export function auditProceduralModelGenome(bundle) {
+  const reqKeys = [
+    "architecture",
+    "compression_ratio_den",
+    "compression_ratio_num",
+    "dense_bytes_total",
+    "genome_digest",
+    "max_rel_frob_error_den",
+    "max_rel_frob_error_num",
+    "model_id",
+    "procedural_bytes_total",
+    "schema",
+    "seed_digest",
+    "synthesis_mode",
+    "tensors",
+  ];
+  if (!hasExactKeysJs(bundle, reqKeys)) throw new AuditError("Malformed vl.procedural-model-genome.v1 key set");
+  if (bundle.schema !== "vl.procedural-model-genome.v1") {
+    throw new AuditError(`Expected schema vl.procedural-model-genome.v1, got ${bundle.schema}`);
+  }
+  if (typeof bundle.model_id !== "string" || !bundle.model_id.trim()) {
+    throw new AuditError("model_id must be a non-empty string");
+  }
+  const mode = bundle.synthesis_mode;
+  if (mode !== "compiled_from_teacher" && mode !== "procedural_seed") {
+    throw new AuditError(`Unsupported synthesis_mode ${mode}`);
+  }
+  if (mode === "procedural_seed") {
+    requireSha256HexJs(bundle.seed_digest, "seed_digest");
+  } else if (bundle.seed_digest !== null) {
+    throw new AuditError("compiled_from_teacher genome must have seed_digest=null");
+  }
+  if (!bundle.architecture || typeof bundle.architecture !== "object" || Array.isArray(bundle.architecture)) {
+    throw new AuditError("architecture must be a JSON object");
+  }
+
+  const reqInt = (v, field, lo = 0) => {
+    if (typeof v !== "number" || !Number.isInteger(v) || !Number.isSafeInteger(v) || v < lo) {
+      throw new AuditError(`Field ${field} must be integer >= ${lo}`);
+    }
+    return BigInt(v);
+  };
+
+  const declDense = reqInt(bundle.dense_bytes_total, "dense_bytes_total", 1);
+  const declProc = reqInt(bundle.procedural_bytes_total, "procedural_bytes_total", 1);
+  const compNum = reqInt(bundle.compression_ratio_num, "compression_ratio_num", 1);
+  const compDen = reqInt(bundle.compression_ratio_den, "compression_ratio_den", 1);
+  if (compNum !== declDense || compDen !== declProc) {
+    throw new AuditError("compression_ratio_(num/den) must equal (dense_bytes_total, procedural_bytes_total)");
+  }
+  const declMaxNum = reqInt(bundle.max_rel_frob_error_num, "max_rel_frob_error_num", 0);
+  const declMaxDen = reqInt(bundle.max_rel_frob_error_den, "max_rel_frob_error_den", 1);
+  const declDg = requireSha256HexJs(bundle.genome_digest, "genome_digest");
+
+  if (!Array.isArray(bundle.tensors) || bundle.tensors.length === 0) {
+    throw new AuditError("tensors must be a non-empty array");
+  }
+  const tKeys = [
+    "dense_bytes",
+    "factor_digest",
+    "frob_err_den",
+    "frob_err_num",
+    "has_diag",
+    "kind",
+    "name",
+    "orbit_len",
+    "procedural_bytes",
+    "rank",
+    "rel_frob_err_den",
+    "rel_frob_err_num",
+    "shape",
+    "sparse_nnz",
+  ];
+  let prevName = null;
+  let sumDense = 0n;
+  let sumProc = 0n;
+  let maxRelNum = 0n;
+  let maxRelDen = 1n;
+
+  for (let i = 0; i < bundle.tensors.length; i++) {
+    const t = bundle.tensors[i];
+    if (!hasExactKeysJs(t, tKeys)) throw new AuditError(`Malformed tensor record at index ${i}`);
+    if (typeof t.name !== "string" || !t.name.trim()) throw new AuditError(`Invalid tensor name at index ${i}`);
+    if (prevName !== null && compareCodePoints(prevName, t.name) >= 0) {
+      throw new AuditError("tensors must be strictly sorted by unique name");
+    }
+    prevName = t.name;
+    if (t.kind !== "structural_2d" && t.kind !== "dense_vector") {
+      throw new AuditError(`Unsupported tensor kind ${t.kind} for ${t.name}`);
+    }
+    if (!Array.isArray(t.shape) || t.shape.length === 0) {
+      throw new AuditError(`shape must be non-empty array for ${t.name}`);
+    }
+    let prod = 1n;
+    const shapeBi = [];
+    for (const d of t.shape) {
+      const db = reqInt(d, `tensors[${t.name}].shape[]`, 1);
+      shapeBi.push(db);
+      prod *= db;
+    }
+    if (typeof t.has_diag !== "boolean") throw new AuditError(`has_diag must be boolean for ${t.name}`);
+    const orbitLen = reqInt(t.orbit_len, `tensors[${t.name}].orbit_len`, 0);
+    const rank = reqInt(t.rank, `tensors[${t.name}].rank`, 0);
+    const sparseNnz = reqInt(t.sparse_nnz, `tensors[${t.name}].sparse_nnz`, 0);
+    const tDense = reqInt(t.dense_bytes, `tensors[${t.name}].dense_bytes`, 1);
+    const tProc = reqInt(t.procedural_bytes, `tensors[${t.name}].procedural_bytes`, 0);
+    const fNum = reqInt(t.frob_err_num, `tensors[${t.name}].frob_err_num`, 0);
+    reqInt(t.frob_err_den, `tensors[${t.name}].frob_err_den`, 1);
+    const rNum = reqInt(t.rel_frob_err_num, `tensors[${t.name}].rel_frob_err_num`, 0);
+    const rDen = reqInt(t.rel_frob_err_den, `tensors[${t.name}].rel_frob_err_den`, 1);
+    requireSha256HexJs(t.factor_digest, `tensors[${t.name}].factor_digest`);
+
+    if (tDense !== 4n * prod) throw new AuditError(`dense_bytes mismatch for ${t.name}`);
+    if (t.kind === "structural_2d") {
+      if (shapeBi.length !== 2) throw new AuditError(`structural_2d tensor ${t.name} must have 2D shape`);
+      const [rows, cols] = shapeBi;
+      const minDim = rows < cols ? rows : cols;
+      if (rank > minDim || sparseNnz > rows * cols) {
+        throw new AuditError(`Invalid rank/sparse_nnz bounds for ${t.name}`);
+      }
+      const expProc = (t.has_diag ? 4n * minDim : 0n) + 4n * orbitLen + 4n * rank * (rows + cols) + 12n * sparseNnz;
+      if (tProc !== expProc) throw new AuditError(`procedural_bytes mismatch for ${t.name}`);
+    } else {
+      if (t.has_diag || orbitLen !== 0n || rank !== 0n || sparseNnz !== 0n || fNum !== 0n || rNum !== 0n) {
+        throw new AuditError(`dense_vector tensor ${t.name} must have zero structural/error params`);
+      }
+      if (tProc !== tDense) throw new AuditError(`dense_vector procedural_bytes must equal dense_bytes for ${t.name}`);
+    }
+    if (mode === "procedural_seed" && (fNum !== 0n || rNum !== 0n)) {
+      throw new AuditError(`procedural_seed genome tensor ${t.name} must have exact 0 error`);
+    }
+    if (rNum * maxRelDen > maxRelNum * rDen) {
+      maxRelNum = rNum;
+      maxRelDen = rDen;
+    }
+    sumDense += tDense;
+    sumProc += tProc;
+  }
+
+  if (sumDense !== declDense || sumProc !== declProc) {
+    throw new AuditError("Total dense/procedural byte sums do not match tensor records");
+  }
+  if (declMaxNum * maxRelDen !== maxRelNum * declMaxDen) {
+    throw new AuditError("max_rel_frob_error exact rational does not equal max across tensors");
+  }
+
+  const body = { ...bundle };
+  delete body.genome_digest;
+  const expDg = domainDigest("vl.procedural-model-genome.v1", body);
+  if (declDg !== expDg) throw new AuditError("ProceduralModelGenome genome_digest mismatch");
+  return {
+    compression_ratio: Math.round((Number(declDense) / Number(declProc)) * 10000) / 10000,
+    genome_digest: expDg,
+    model_id: bundle.model_id,
+    status: "PASS",
+    synthesis_mode: mode,
+    tensor_count: bundle.tensors.length,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -1727,6 +1940,8 @@ export function auditAnyBundle(bundle) {
       return auditLiftReceipt(bundle);
     case "vl.model-state-snapshot.v2":
       return auditModelStateSnapshotV2(bundle);
+    case "vl.procedural-model-genome.v1":
+      return auditProceduralModelGenome(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

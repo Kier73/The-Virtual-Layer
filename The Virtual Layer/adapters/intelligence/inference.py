@@ -986,6 +986,219 @@ class _ProceduralLinearSlot:
         return None
 
 
+class InlineProjectionLifter:
+    r"""Certified online subspace lifter wrapping any exact linear slot $W \in \mathbb{R}^{M \times N}$.
+
+    Governing equation (zero-assumption Cauchy-Schwarz bound for linear maps):
+    $$\delta_t = \bigl\|h_t - Q_k(Q_k^\top h_t)\bigr\|_2, \qquad
+      \bigl\|W h_t - Y_k(Q_k^\top h_t)\bigr\|_2 \le \|W\|_F\,\delta_t, \qquad Y_k = W Q_k.$$
+    Whenever $\delta_t \le \tau_{\text{rel}}\|h_t\|_2$ AND $\|W\|_F\delta_t \le \tau_{\text{abs}}$,
+    evaluates purely in the Virtual Layer ($O(k(M+N))$) with ZERO dense/VRAM reads of $W$!
+    """
+
+    def __init__(
+        self,
+        base_slot: Any,
+        *,
+        n_out: int,
+        k_in: int,
+        weight_frob_norm: float,
+        max_rank: int = 16,
+        rel_tol: float = 1e-3,
+        abs_tol: float = 1e-2,
+        name: str = "linear",
+    ) -> None:
+        self.base_slot = base_slot
+        self.n_out = int(n_out)
+        self.k_in = int(k_in)
+        self.weight_frob_norm = float(weight_frob_norm)
+        self.max_rank = max(1, min(int(max_rank), self.k_in))
+        self.rel_tol = float(rel_tol)
+        self.abs_tol = float(abs_tol)
+        self.name = name
+
+        self._q_basis: np.ndarray | None = None  # [k_in, r] float64 orthonormal
+        self._y_basis: np.ndarray | None = None  # [n_out, r] float64 exact images W @ Q
+        self.lifted_evals: int = 0
+        self.teacher_evals: int = 0
+        self.flops_saved: int = 0
+        self.max_certified_error: float = 0.0
+
+    @property
+    def on_gpu(self) -> bool:
+        return bool(getattr(self.base_slot, "on_gpu", False))
+
+    @property
+    def w_cpu(self) -> np.ndarray | None:
+        return getattr(self.base_slot, "w_cpu", None)
+
+    @property
+    def rank(self) -> int:
+        return 0 if self._q_basis is None else int(self._q_basis.shape[1])
+
+    def linear_f32(self, x_mk: np.ndarray) -> np.ndarray:
+        x_c = np.ascontiguousarray(x_mk, dtype=np.float32)
+        single = x_c.ndim == 1
+        x2 = x_c[None, :] if single else x_c
+        if x2.ndim != 2 or x2.shape[1] != self.k_in:
+            raise IntelligenceError(f"InlineProjectionLifter({self.name}) expected width {self.k_in}, got {x2.shape}.")
+        n_rows = int(x2.shape[0])
+        out = np.empty((n_rows, self.n_out), dtype=np.float32)
+
+        for t in range(n_rows):
+            h = x2[t].astype(np.float64)
+            h_norm = float(np.linalg.norm(h))
+            if h_norm == 0.0:
+                out[t] = 0.0
+                self.lifted_evals += 1
+                self.flops_saved += 2 * self.n_out * self.k_in
+                continue
+
+            if self._q_basis is not None and self._y_basis is not None:
+                c1 = self._q_basis.T @ h
+                r1 = h - (self._q_basis @ c1)
+                delta = float(np.linalg.norm(r1))
+                cert_err = self.weight_frob_norm * delta
+                if delta <= self.rel_tol * h_norm and cert_err <= self.abs_tol:
+                    out[t] = (self._y_basis @ c1).astype(np.float32)
+                    self.lifted_evals += 1
+                    r_cur = int(self._q_basis.shape[1])
+                    self.flops_saved += max(0, 2 * self.n_out * self.k_in - 2 * r_cur * (self.n_out + self.k_in))
+                    if cert_err > self.max_certified_error:
+                        self.max_certified_error = cert_err
+                    continue
+            else:
+                c1 = None
+                r1 = h
+
+            # Certified miss -> execute underlying operator and monotonically grow orthonormal span
+            y_t = self.base_slot.linear_f32(x2[t : t + 1])[0]
+            out[t] = y_t
+            self.teacher_evals += 1
+
+            cur_r = self.rank
+            if cur_r < self.max_rank:
+                if self._q_basis is not None and self._y_basis is not None and c1 is not None:
+                    # Second Gram-Schmidt pass for < 1e-14 orthogonality
+                    c2 = self._q_basis.T @ r1
+                    r_orth = r1 - (self._q_basis @ c2)
+                    r_norm = float(np.linalg.norm(r_orth))
+                    if r_norm > 1e-9 * h_norm:
+                        q_new = r_orth / r_norm
+                        if r_norm >= 1e-2 * h_norm:
+                            c_tot = c1 + c2
+                            y_new = (y_t.astype(np.float64) - (self._y_basis @ c_tot)) / r_norm
+                        else:
+                            y_new = self.base_slot.linear_f32(q_new.astype(np.float32)[None, :])[0].astype(np.float64)
+                        self._q_basis = np.column_stack([self._q_basis, q_new])
+                        self._y_basis = np.column_stack([self._y_basis, y_new])
+                else:
+                    q_new = h / h_norm
+                    y_new = y_t.astype(np.float64) / h_norm
+                    self._q_basis = q_new[:, None]
+                    self._y_basis = y_new[:, None]
+
+        return out[0] if single else out
+
+    def stats(self) -> dict[str, Any]:
+        tot = self.lifted_evals + self.teacher_evals
+        return {
+            "flops_saved": self.flops_saved,
+            "lifted_evals": self.lifted_evals,
+            "max_certified_error": self.max_certified_error,
+            "name": self.name,
+            "p_lift": (float(self.lifted_evals) / float(tot)) if tot > 0 else 0.0,
+            "rank": self.rank,
+            "teacher_evals": self.teacher_evals,
+            "total_evals": tot,
+        }
+
+    def close(self) -> None:
+        self.base_slot.close()
+
+
+class InlineMoERouterLifter:
+    r"""Exact Cauchy-Schwarz Top-$k$ MoE Router Lifter (`NOC-002` margin invariance):
+    $$\epsilon_R = \max_e \|r_e\|_2\,\delta_t, \qquad
+      \hat{s}_{(k)} - \hat{s}_{(k+1)} > 2\epsilon_R \implies \operatorname{TopK}(\hat{s}) \equiv \operatorname{TopK}(R h_t).$$
+    """
+
+    def __init__(self, router_w: np.ndarray, *, max_rank: int = 16) -> None:
+        self.router_w = np.ascontiguousarray(router_w, dtype=np.float64)
+        if self.router_w.ndim != 2 or self.router_w.shape[0] < 1 or self.router_w.shape[1] < 1:
+            raise IntelligenceError(f"Invalid MoE router weight shape {self.router_w.shape}.")
+        self.n_experts, self.k_in = int(self.router_w.shape[0]), int(self.router_w.shape[1])
+        self.max_row_norm = float(np.max(np.linalg.norm(self.router_w, axis=1)))
+        self.max_rank = max(1, min(int(max_rank), self.k_in))
+        self._q_basis: np.ndarray | None = None
+        self._y_basis: np.ndarray | None = None
+        self.lifted_tokens: int = 0
+        self.teacher_tokens: int = 0
+
+    def route_scores(self, h_td: np.ndarray, *, top_k: int) -> tuple[np.ndarray, dict[str, Any]]:
+        """Evaluate router logits `[T, E]`, lifting tokens with mathematically invariant Top-$k$ margins!"""
+        h64 = np.asarray(h_td, dtype=np.float64)
+        if h64.ndim != 2 or h64.shape[1] != self.k_in:
+            raise IntelligenceError(f"InlineMoERouterLifter expected width {self.k_in}, got {h64.shape}.")
+        seq_len = int(h64.shape[0])
+        logits = np.empty((seq_len, self.n_experts), dtype=np.float64)
+        k_eff = max(1, min(int(top_k), self.n_experts))
+        lifted_now = 0
+
+        for t in range(seq_len):
+            h = h64[t]
+            h_norm = float(np.linalg.norm(h))
+            if self._q_basis is not None and self._y_basis is not None and h_norm > 0.0:
+                c1 = self._q_basis.T @ h
+                r1 = h - (self._q_basis @ c1)
+                delta = float(np.linalg.norm(r1))
+                eps_r = self.max_row_norm * delta
+                s_hat = self._y_basis @ c1
+                if k_eff < self.n_experts:
+                    part = np.partition(s_hat, self.n_experts - k_eff)
+                    kth = float(np.min(part[self.n_experts - k_eff :]))
+                    kp1th = float(np.max(part[: self.n_experts - k_eff]))
+                    margin = kth - kp1th
+                else:
+                    margin = float("inf")
+                if margin > 2.0 * eps_r:
+                    logits[t] = s_hat
+                    self.lifted_tokens += 1
+                    lifted_now += 1
+                    continue
+            else:
+                r1 = h
+
+            s_exact = self.router_w @ h
+            logits[t] = s_exact
+            self.teacher_tokens += 1
+            cur_r = 0 if self._q_basis is None else int(self._q_basis.shape[1])
+            if cur_r < self.max_rank and h_norm > 0.0:
+                if self._q_basis is not None and self._y_basis is not None:
+                    c2 = self._q_basis.T @ r1
+                    r_orth = r1 - (self._q_basis @ c2)
+                    r_norm = float(np.linalg.norm(r_orth))
+                    if r_norm > 1e-9 * h_norm:
+                        q_new = r_orth / r_norm
+                        y_new = self.router_w @ q_new
+                        self._q_basis = np.column_stack([self._q_basis, q_new])
+                        self._y_basis = np.column_stack([self._y_basis, y_new])
+                else:
+                    q_new = h / h_norm
+                    y_new = s_exact / h_norm
+                    self._q_basis = q_new[:, None]
+                    self._y_basis = y_new[:, None]
+
+        tot = self.lifted_tokens + self.teacher_tokens
+        return logits, {
+            "lifted_now": lifted_now,
+            "lifted_tokens": self.lifted_tokens,
+            "p_lift": (float(self.lifted_tokens) / float(tot)) if tot > 0 else 0.0,
+            "rank": 0 if self._q_basis is None else int(self._q_basis.shape[1]),
+            "teacher_tokens": self.teacher_tokens,
+        }
+
+
 class StreamingTransformerEngine:
     r"""Real multi-layer dense, 2026 hybrid (`GDN`/`ShortConv`/`MLA`/`GQA` + `mHC` Birkhoff),
     and sharded Top-K MoE inference engine backed by `DiskPageSpace` + RTX CUDA + `CausalModelStateJournal`.
@@ -1012,6 +1225,10 @@ class StreamingTransformerEngine:
         vram_pool: Any | None = None,
         weight_quant_mode: str = "fp32",
         active_observer: Any | None = None,
+        inline_lifting: bool = False,
+        inline_lift_max_rank: int = 16,
+        inline_lift_rel_tol: float = 1e-3,
+        inline_lift_abs_tol: float = 1e-2,
     ) -> None:
         from adapters.intelligence.weight_store import UniversalHttpWeightProvider, unwrap_text_config
         from vl.perception import ModelGroundContract
@@ -1052,6 +1269,12 @@ class StreamingTransformerEngine:
         self.weight_quant_mode = str(weight_quant_mode).strip().lower()
         self.active_observer = active_observer
         self.active_routes: dict[str, int] = {"WARMUP": 0, "ROUTINE": 0, "INSPECT": 0, "NOVEL": 0}
+        self.inline_lifting = bool(inline_lifting)
+        self.inline_lift_max_rank = int(inline_lift_max_rank)
+        self.inline_lift_rel_tol = float(inline_lift_rel_tol)
+        self.inline_lift_abs_tol = float(inline_lift_abs_tol)
+        self._lifted_slots: list[InlineProjectionLifter] = []
+        self._moe_router_lifters: dict[int, InlineMoERouterLifter] = {}
 
         self.model_type = str(self.cfg.get("model_type", "llama"))
         self.hidden_size = int(self.cfg["hidden_size"])
@@ -1060,13 +1283,22 @@ class StreamingTransformerEngine:
         self.n_heads = int(self.cfg.get("num_attention_heads") or 1)
         self.n_kv_heads = int(self.cfg.get("num_key_value_heads", self.n_heads))
         self.head_dim = int(self.cfg.get("head_dim") or (self.hidden_size // max(1, self.n_heads)))
-        self.eps = float(self.cfg.get("rms_norm_eps") or 1e-5)
+        self.eps = float(self.cfg.get("rms_norm_eps") or self.cfg.get("norm_eps") or 1e-5)
         self.rope_theta = float(self.cfg.get("rope_theta") or 10000.0)
+        self.rope_parameters: Mapping[str, Any] = (
+            self.cfg.get("rope_parameters") if isinstance(self.cfg.get("rope_parameters"), Mapping) else {}
+        )
+        self.sliding_window: int | None = (
+            int(self.cfg["sliding_window"]) if self.cfg.get("sliding_window") is not None else None
+        )
+        self.use_sandwich_norm: bool = bool(self.cfg.get("use_sandwich_norm", False))
         self.tie_word_embeddings = bool(self.cfg.get("tie_word_embeddings", False))
 
         # Resolve model tensor prefix (`model.language_model.` for VLM checkpoints vs `model.`)
-        if self._has_tensor(f"{default_pfx}embed_tokens.weight") or self._has_tensor(
-            f"{default_pfx}layers.0.input_layernorm.weight"
+        if (
+            self._has_tensor(f"{default_pfx}embed_tokens.weight")
+            or self._has_tensor(f"{default_pfx}layers.0.input_layernorm.weight")
+            or self._has_tensor(f"{default_pfx}layers.0.operator_norm.weight")
         ):
             self._model_prefix = default_pfx
         else:
@@ -1083,6 +1315,13 @@ class StreamingTransformerEngine:
             self.eos_token_ids = frozenset()
             self.eos_token_id = None
 
+        raw_lt_cfg = self.cfg.get("layer_types")
+        self.raw_layer_types: list[str] = [
+            str(raw_lt_cfg[i]).strip().lower()
+            if (isinstance(raw_lt_cfg, Sequence) and not isinstance(raw_lt_cfg, (str, bytes)) and i < len(raw_lt_cfg))
+            else "full_attention"
+            for i in range(self.n_layers)
+        ]
         self.layer_types: list[str] = [self._resolve_layer_type(i) for i in range(self.n_layers)]
         self.use_mhc: bool = bool(
             self.cfg.get("use_mhc")
@@ -1179,6 +1418,8 @@ class StreamingTransformerEngine:
         for sl in self._slots:
             sl.close()
         self._slots.clear()
+        self._lifted_slots.clear()
+        self._moe_router_lifters.clear()
         self._dense_layers.clear()
         self._lm_head_slot = None
 
@@ -1195,6 +1436,8 @@ class StreamingTransformerEngine:
         also_i8: bool = False,
         pool_key: str | None = None,
         pinned: bool = False,
+        lift_name: str | None = None,
+        allow_lift: bool = True,
     ) -> Any:
         if self.vram_pool is not None and pool_key is not None and not also_i8:
             sl: Any = _PooledWeightSlot(
@@ -1204,11 +1447,47 @@ class StreamingTransformerEngine:
                 quant_mode=self.weight_quant_mode,
                 pinned=pinned,
             )
-            self._slots.append(sl)
-            return sl
-        sl = _LinearWeightSlot(w, use_cuda=self.use_cuda, also_quantize_i8=also_i8)
+        else:
+            sl = _LinearWeightSlot(w, use_cuda=self.use_cuda, also_quantize_i8=also_i8)
+        if self.inline_lifting and allow_lift and not also_i8 and w.ndim == 2:
+            w_frob = float(np.linalg.norm(w.astype(np.float64), ord="fro"))
+            if self.weight_quant_mode != "fp32":
+                w_frob *= 1.05  # conservative upper enclosure for quantized resident weights
+            sl = InlineProjectionLifter(
+                sl,
+                n_out=int(w.shape[0]),
+                k_in=int(w.shape[1]),
+                weight_frob_norm=w_frob,
+                max_rank=self.inline_lift_max_rank,
+                rel_tol=self.inline_lift_rel_tol,
+                abs_tol=self.inline_lift_abs_tol,
+                name=(lift_name or pool_key or "linear"),
+            )
+            self._lifted_slots.append(sl)
         self._slots.append(sl)
         return sl
+
+    def inline_lifting_stats(self) -> dict[str, Any] | None:
+        if not self.inline_lifting:
+            return None
+        lifted = sum(s.lifted_evals for s in self._lifted_slots)
+        teacher = sum(s.teacher_evals for s in self._lifted_slots)
+        tot = lifted + teacher
+        flops = sum(s.flops_saved for s in self._lifted_slots)
+        max_err = max((s.max_certified_error for s in self._lifted_slots), default=0.0)
+        router_lifted = sum(r.lifted_tokens for r in self._moe_router_lifters.values())
+        router_teacher = sum(r.teacher_tokens for r in self._moe_router_lifters.values())
+        return {
+            "flops_saved": flops,
+            "lifted_evals": lifted,
+            "max_certified_error": max_err,
+            "p_lift": (float(lifted) / float(tot)) if tot > 0 else 0.0,
+            "router_lifted_tokens": router_lifted,
+            "router_teacher_tokens": router_teacher,
+            "slots_tracked": len(self._lifted_slots),
+            "teacher_evals": teacher,
+            "total_evals": tot,
+        }
 
     def _make_named_slot(
         self,
@@ -1315,14 +1594,22 @@ class StreamingTransformerEngine:
             if self._has_tensor(f"{pfx}.post_attention_layernorm.weight")
             else f"{pfx}.ffn_norm.weight"
         )
+        if self._has_tensor(f"{pfx}.mlp.gate_proj.weight"):
+            gate_name = f"{pfx}.mlp.gate_proj.weight"
+            up_name = f"{pfx}.mlp.up_proj.weight"
+            down_name = f"{pfx}.mlp.down_proj.weight"
+        else:
+            gate_name = f"{pfx}.feed_forward.w1.weight"
+            up_name = f"{pfx}.feed_forward.w3.weight"
+            down_name = f"{pfx}.feed_forward.w2.weight"
 
-        prefetch_list: list[str] = [
-            attn_norm_name,
-            ffn_norm_name,
-            f"{pfx}.mlp.gate_proj.weight",
-            f"{pfx}.mlp.up_proj.weight",
-            f"{pfx}.mlp.down_proj.weight",
-        ]
+        prefetch_list: list[str] = [attn_norm_name, ffn_norm_name, gate_name, up_name, down_name]
+        post_op_norm_name = f"{pfx}.post_operator_norm.weight"
+        post_ffn_norm_name = f"{pfx}.post_ffn_norm.weight"
+        if self._has_tensor(post_op_norm_name):
+            prefetch_list.append(post_op_norm_name)
+        if self._has_tensor(post_ffn_norm_name):
+            prefetch_list.append(post_ffn_norm_name)
         if mixer == "gqa":
             prefetch_list.extend(
                 [
@@ -1338,6 +1625,7 @@ class StreamingTransformerEngine:
                 f"{pfx}.self_attn.v_proj.bias",
                 f"{pfx}.self_attn.q_norm.weight",
                 f"{pfx}.self_attn.k_norm.weight",
+                f"{pfx}.self_attn.gate_proj.weight",
             ):
                 if self._has_tensor(b_full):
                     prefetch_list.append(b_full)
@@ -1383,16 +1671,25 @@ class StreamingTransformerEngine:
             "attn_norm": attn_norm,
             "ffn_norm": ffn_norm,
             "mixer": mixer,
-            "w_gate": self._make_named_slot(f"{pfx}.mlp.gate_proj.weight", pool_key=f"{self.repo_id}:{pfx}.gate"),
-            "w_up": self._make_named_slot(f"{pfx}.mlp.up_proj.weight", pool_key=f"{self.repo_id}:{pfx}.up"),
-            "w_down": self._make_named_slot(f"{pfx}.mlp.down_proj.weight", pool_key=f"{self.repo_id}:{pfx}.down"),
+            "raw_layer_type": self.raw_layer_types[layer_idx],
+            "w_gate": self._make_named_slot(gate_name, pool_key=f"{self.repo_id}:{pfx}.gate"),
+            "w_up": self._make_named_slot(up_name, pool_key=f"{self.repo_id}:{pfx}.up"),
+            "w_down": self._make_named_slot(down_name, pool_key=f"{self.repo_id}:{pfx}.down"),
         }
+        if self._has_tensor(post_op_norm_name):
+            ld["post_op_norm"], _ = self._fetch_weight(post_op_norm_name)
+        if self._has_tensor(post_ffn_norm_name):
+            ld["post_ffn_norm"], _ = self._fetch_weight(post_ffn_norm_name)
 
         if mixer == "gqa":
             ld["wq"] = self._make_named_slot(f"{pfx}.self_attn.q_proj.weight", pool_key=f"{self.repo_id}:{pfx}.q")
             ld["wk"] = self._make_named_slot(f"{pfx}.self_attn.k_proj.weight", pool_key=f"{self.repo_id}:{pfx}.k")
             ld["wv"] = self._make_named_slot(f"{pfx}.self_attn.v_proj.weight", pool_key=f"{self.repo_id}:{pfx}.v")
             ld["wo"] = self._make_named_slot(f"{pfx}.self_attn.o_proj.weight", pool_key=f"{self.repo_id}:{pfx}.o")
+            if self._has_tensor(f"{pfx}.self_attn.gate_proj.weight"):
+                ld["attn_gate"] = self._make_named_slot(
+                    f"{pfx}.self_attn.gate_proj.weight", pool_key=f"{self.repo_id}:{pfx}.attn_gate"
+                )
             for b_short, b_full in (
                 ("bq", f"{pfx}.self_attn.q_proj.bias"),
                 ("bk", f"{pfx}.self_attn.k_proj.bias"),
@@ -1495,7 +1792,11 @@ class StreamingTransformerEngine:
         return ld
 
     def _ensure_head(self, *, adaptive_precision: bool) -> None:
-        norm_key = f"{self._model_prefix}norm.weight"
+        norm_key = (
+            f"{self._model_prefix}norm.weight"
+            if self._has_tensor(f"{self._model_prefix}norm.weight")
+            else f"{self._model_prefix}embedding_norm.weight"
+        )
         embed_key = f"{self._model_prefix}embed_tokens.weight"
         if self._final_norm is None:
             self._final_norm, _ = self._fetch_weight(norm_key)
@@ -1508,7 +1809,7 @@ class StreamingTransformerEngine:
             w_head, _ = self._fetch_weight(head_key)
             if head_key == embed_key:
                 self._embed_cpu = w_head
-            self._lm_head_slot = self._make_slot(w_head, also_i8=adaptive_precision)
+            self._lm_head_slot = self._make_slot(w_head, also_i8=adaptive_precision, allow_lift=False)
             self._lm_head_row_norms = np.linalg.norm(w_head.astype(np.float64), axis=1)
 
     def _lookup_embeddings(self, token_ids: Sequence[int]) -> np.ndarray:
@@ -1551,8 +1852,15 @@ class StreamingTransformerEngine:
                 q = self._rms_norm(q.reshape(-1, self.head_dim), ld["q_norm"]).reshape(seq_len, self.n_heads, self.head_dim)
                 k = self._rms_norm(k.reshape(-1, self.head_dim), ld["k_norm"]).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
-            q = apply_rotary_emb(q, positions, theta=self.rope_theta)
-            k = apply_rotary_emb(k, positions, theta=self.rope_theta)
+            raw_lt = str(ld.get("raw_layer_type", "full_attention"))
+            rp = self.rope_parameters.get(raw_lt)
+            if not isinstance(rp, Mapping):
+                rp = self.rope_parameters if ("rope_theta" in self.rope_parameters) else {}
+            layer_theta = float(rp.get("rope_theta", self.rope_theta))
+            layer_prf = float(rp.get("partial_rotary_factor", 1.0))
+
+            q = apply_rotary_emb(q, positions, theta=layer_theta, partial_rotary_factor=layer_prf)
+            k = apply_rotary_emb(k, positions, theta=layer_theta, partial_rotary_factor=layer_prf)
 
             if "k" not in st:
                 k_full = k
@@ -1570,13 +1878,24 @@ class StreamingTransformerEngine:
             total_len = int(k_rep.shape[0])
             scale = 1.0 / math.sqrt(self.head_dim)
             key_pos = np.arange(total_len, dtype=np.int64)[None, :]
-            mask = np.where(key_pos > positions[:, None], -1e30, 0.0)
+            if raw_lt == "sliding_attention" and self.sliding_window is not None and self.sliding_window > 0:
+                mask = np.where(
+                    (key_pos > positions[:, None]) | (key_pos <= positions[:, None] - self.sliding_window),
+                    -1e30,
+                    0.0,
+                )
+            else:
+                mask = np.where(key_pos > positions[:, None], -1e30, 0.0)
 
             attn_heads: list[np.ndarray] = []
             for hd in range(self.n_heads):
                 scores = (q[:, hd, :].astype(np.float64) @ k_rep[:, hd, :].astype(np.float64).T) * scale + mask
                 flash = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
                 attn_heads.append(flash.normalize().astype(np.float32))
+            if "attn_gate" in ld:
+                g_raw = ld["attn_gate"].linear_f32(h).astype(np.float64)
+                g_sig = (1.0 / (1.0 + np.exp(-np.clip(g_raw, -60.0, 60.0)))).astype(np.float32)
+                attn_heads = [attn_heads[hd] * g_sig[:, hd : hd + 1] for hd in range(self.n_heads)]
             return ld["wo"].linear_f32(np.concatenate(attn_heads, axis=-1))
 
         if mixer == "gdn":
@@ -1737,8 +2056,14 @@ class StreamingTransformerEngine:
                 x, ld["mhc_ffn"], lambda b_in: self._run_ffn_branch(ld, b_in)
             )
             return x
-        x = x + self._run_token_mixer(layer_idx, ld, x, positions)
-        x = x + self._run_ffn_branch(ld, x)
+        op_out = self._run_token_mixer(layer_idx, ld, x, positions)
+        if "post_op_norm" in ld:
+            op_out = self._rms_norm(op_out, ld["post_op_norm"])
+        x = x + op_out
+        ffn_out = self._run_ffn_branch(ld, x)
+        if "post_ffn_norm" in ld:
+            ffn_out = self._rms_norm(ffn_out, ld["post_ffn_norm"])
+        x = x + ffn_out
         return x
 
     def _resolve_default_state_kind(self) -> str:
@@ -2108,6 +2433,7 @@ class StreamingTransformerEngine:
             "early_exits_certified": early_exits_certified,
             "escalated_to_f32_count": escalated_to_f32_count,
             "generated_token_ids": generated_ids,
+            "inline_lifting_stats": self.inline_lifting_stats(),
             "int8_certified_count": int8_certified_count,
             "layer_types": list(self.layer_types),
             "layers_executed_total": layers_executed_total,
@@ -2245,7 +2571,14 @@ class StreamingTransformerEngine:
 
                 # Router gate -> select ONLY Top-K active experts per token!
                 h_mlp = self._rms_norm(x, ffn_norm)
-                r_logits = h_mlp.astype(np.float64) @ router_w.astype(np.float64).T
+                if self.inline_lifting:
+                    rl = self._moe_router_lifters.get(l_idx)
+                    if rl is None:
+                        rl = InlineMoERouterLifter(router_w, max_rank=self.inline_lift_max_rank)
+                        self._moe_router_lifters[l_idx] = rl
+                    r_logits, _ = rl.route_scores(h_mlp, top_k=top_k)
+                else:
+                    r_logits = h_mlp.astype(np.float64) @ router_w.astype(np.float64).T
                 r_probs = np.exp(r_logits - np.max(r_logits, axis=-1, keepdims=True))
                 r_probs = r_probs / np.sum(r_probs, axis=-1, keepdims=True)
 
@@ -2380,6 +2713,7 @@ class StreamingTransformerEngine:
             "experts_fetched_fraction": round(total_experts_fetched / float(max(1, total_experts_possible)), 4),
             "experts_fetched_total": total_experts_fetched,
             "experts_possible_total": total_experts_possible,
+            "inline_lifting_stats": self.inline_lifting_stats(),
             "layer0_moe_f64_max_diff": layer0_f64_max_diff,
             "layers": layer_reports,
             "model_type": self.model_type,

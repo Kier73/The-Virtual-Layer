@@ -1554,6 +1554,157 @@ def audit_model_state_snapshot_v2(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
+    """Independently verify a `vl.procedural-model-genome.v1` certificate in exact Q arithmetic."""
+    req_keys = (
+        "architecture",
+        "compression_ratio_den",
+        "compression_ratio_num",
+        "dense_bytes_total",
+        "genome_digest",
+        "max_rel_frob_error_den",
+        "max_rel_frob_error_num",
+        "model_id",
+        "procedural_bytes_total",
+        "schema",
+        "seed_digest",
+        "synthesis_mode",
+        "tensors",
+    )
+    if not isinstance(bundle, dict) or set(bundle.keys()) != set(req_keys):
+        raise AuditError("Malformed vl.procedural-model-genome.v1 key set.")
+    if bundle["schema"] != "vl.procedural-model-genome.v1":
+        raise AuditError(f"Expected schema 'vl.procedural-model-genome.v1', got {bundle['schema']!r}.")
+    model_id = bundle["model_id"]
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise AuditError("model_id must be a non-empty string.")
+    mode = bundle["synthesis_mode"]
+    if mode not in ("compiled_from_teacher", "procedural_seed"):
+        raise AuditError(f"Unsupported synthesis_mode {mode!r}.")
+    seed_dg = bundle["seed_digest"]
+    if mode == "procedural_seed":
+        _require_sha256_hex(seed_dg, "seed_digest")
+    elif seed_dg is not None:
+        raise AuditError("compiled_from_teacher genome must have seed_digest=null.")
+    arch = bundle["architecture"]
+    if not isinstance(arch, dict):
+        raise AuditError("architecture must be a JSON object.")
+
+    def _req_int(v: Any, field: str, lo: int = 0) -> int:
+        if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+            raise AuditError(f"Field {field!r} must be an integer >= {lo}.")
+        return v
+
+    decl_dense = _req_int(bundle["dense_bytes_total"], "dense_bytes_total", 1)
+    decl_proc = _req_int(bundle["procedural_bytes_total"], "procedural_bytes_total", 1)
+    comp_num = _req_int(bundle["compression_ratio_num"], "compression_ratio_num", 1)
+    comp_den = _req_int(bundle["compression_ratio_den"], "compression_ratio_den", 1)
+    if comp_num != decl_dense or comp_den != decl_proc:
+        raise AuditError("compression_ratio_(num/den) must equal (dense_bytes_total, procedural_bytes_total).")
+    decl_max_num = _req_int(bundle["max_rel_frob_error_num"], "max_rel_frob_error_num", 0)
+    decl_max_den = _req_int(bundle["max_rel_frob_error_den"], "max_rel_frob_error_den", 1)
+    decl_dg = _require_sha256_hex(bundle["genome_digest"], "genome_digest")
+
+    tensors = bundle["tensors"]
+    if not isinstance(tensors, list) or not tensors:
+        raise AuditError("tensors must be a non-empty list.")
+    t_keys = {
+        "dense_bytes",
+        "factor_digest",
+        "frob_err_den",
+        "frob_err_num",
+        "has_diag",
+        "kind",
+        "name",
+        "orbit_len",
+        "procedural_bytes",
+        "rank",
+        "rel_frob_err_den",
+        "rel_frob_err_num",
+        "shape",
+        "sparse_nnz",
+    }
+    prev_name: str | None = None
+    sum_dense = 0
+    sum_proc = 0
+    max_rel_q = Fraction(0)
+
+    for idx, t in enumerate(tensors):
+        if not isinstance(t, dict) or set(t.keys()) != t_keys:
+            raise AuditError(f"Malformed tensor record at index {idx}.")
+        t_name = t["name"]
+        if not isinstance(t_name, str) or not t_name.strip():
+            raise AuditError(f"Invalid tensor name at index {idx}.")
+        if prev_name is not None and not (prev_name < t_name):
+            raise AuditError("tensors must be strictly sorted by unique name.")
+        prev_name = t_name
+        kind = t["kind"]
+        if kind not in ("structural_2d", "dense_vector"):
+            raise AuditError(f"Unsupported tensor kind {kind!r} for {t_name!r}.")
+        shape = t["shape"]
+        if not isinstance(shape, list) or not shape:
+            raise AuditError(f"shape must be non-empty list for {t_name!r}.")
+        prod = 1
+        for d in shape:
+            prod *= _req_int(d, f"tensors[{t_name}].shape[]", 1)
+        has_diag = t["has_diag"]
+        if not isinstance(has_diag, bool):
+            raise AuditError(f"has_diag must be boolean for {t_name!r}.")
+        orbit_len = _req_int(t["orbit_len"], f"tensors[{t_name}].orbit_len", 0)
+        rank = _req_int(t["rank"], f"tensors[{t_name}].rank", 0)
+        sparse_nnz = _req_int(t["sparse_nnz"], f"tensors[{t_name}].sparse_nnz", 0)
+        t_dense = _req_int(t["dense_bytes"], f"tensors[{t_name}].dense_bytes", 1)
+        t_proc = _req_int(t["procedural_bytes"], f"tensors[{t_name}].procedural_bytes", 0)
+        f_num = _req_int(t["frob_err_num"], f"tensors[{t_name}].frob_err_num", 0)
+        f_den = _req_int(t["frob_err_den"], f"tensors[{t_name}].frob_err_den", 1)
+        r_num = _req_int(t["rel_frob_err_num"], f"tensors[{t_name}].rel_frob_err_num", 0)
+        r_den = _req_int(t["rel_frob_err_den"], f"tensors[{t_name}].rel_frob_err_den", 1)
+        _require_sha256_hex(t["factor_digest"], f"tensors[{t_name}].factor_digest")
+
+        if t_dense != 4 * prod:
+            raise AuditError(f"dense_bytes mismatch for {t_name!r}: {t_dense} != {4 * prod}.")
+        if kind == "structural_2d":
+            if len(shape) != 2:
+                raise AuditError(f"structural_2d tensor {t_name!r} must have 2D shape.")
+            rows, cols = shape[0], shape[1]
+            if rank > min(rows, cols) or sparse_nnz > rows * cols:
+                raise AuditError(f"Invalid rank/sparse_nnz bounds for {t_name!r}.")
+            exp_proc = (4 * min(rows, cols) if has_diag else 0) + 4 * orbit_len + 4 * rank * (rows + cols) + 12 * sparse_nnz
+            if t_proc != exp_proc:
+                raise AuditError(f"procedural_bytes mismatch for {t_name!r}: {t_proc} != {exp_proc}.")
+        else:
+            if has_diag or orbit_len != 0 or rank != 0 or sparse_nnz != 0 or f_num != 0 or r_num != 0:
+                raise AuditError(f"dense_vector tensor {t_name!r} must have zero structural/error params.")
+            if t_proc != t_dense:
+                raise AuditError(f"dense_vector procedural_bytes must equal dense_bytes for {t_name!r}.")
+        if mode == "procedural_seed" and (f_num != 0 or r_num != 0):
+            raise AuditError(f"procedural_seed genome tensor {t_name!r} must have exact 0 error.")
+        _ = f_den  # validated positive int
+        q_rel = Fraction(r_num, r_den)
+        if q_rel > max_rel_q:
+            max_rel_q = q_rel
+        sum_dense += t_dense
+        sum_proc += t_proc
+
+    if sum_dense != decl_dense or sum_proc != decl_proc:
+        raise AuditError("Total dense/procedural byte sums do not match tensor records.")
+    if Fraction(decl_max_num, decl_max_den) != max_rel_q:
+        raise AuditError("max_rel_frob_error exact rational does not equal max across tensors.")
+
+    body = {k: v for k, v in bundle.items() if k != "genome_digest"}
+    exp_dg = domain_digest("vl.procedural-model-genome.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("ProceduralModelGenome genome_digest mismatch.")
+    return {
+        "compression_ratio": round(float(decl_dense) / float(decl_proc), 4),
+        "genome_digest": exp_dg,
+        "model_id": model_id,
+        "status": "PASS",
+        "synthesis_mode": mode,
+        "tensor_count": len(tensors),
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -1688,7 +1839,62 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.model-state-snapshot.v2 unexpectedly accepted!")
 
-    return {"checks": checks, "stage56_checks": stage56_checks, "status": "PASS", "verifier": "audit.py"}
+    # Stage 7 selftest: `vl.procedural-model-genome.v1` positive + negative forgery controls
+    stage7_checks = 0
+    pt0 = {
+        "dense_bytes": 1024,
+        "factor_digest": "a" * 64,
+        "frob_err_den": 1000,
+        "frob_err_num": 1,
+        "has_diag": True,
+        "kind": "structural_2d",
+        "name": "model.layers.0.q_proj",
+        "orbit_len": 4,
+        "procedural_bytes": 64 + 16 + 256 + 24,
+        "rank": 2,
+        "rel_frob_err_den": 1000,
+        "rel_frob_err_num": 2,
+        "shape": [16, 16],
+        "sparse_nnz": 2,
+    }
+    gen_body = {
+        "architecture": {"hidden_size": 16, "num_hidden_layers": 1},
+        "compression_ratio_den": 360,
+        "compression_ratio_num": 1024,
+        "dense_bytes_total": 1024,
+        "max_rel_frob_error_den": 500,
+        "max_rel_frob_error_num": 1,
+        "model_id": "selftest-proc",
+        "procedural_bytes_total": 360,
+        "schema": "vl.procedural-model-genome.v1",
+        "seed_digest": None,
+        "synthesis_mode": "compiled_from_teacher",
+        "tensors": [pt0],
+    }
+    gen_ok = {**gen_body, "genome_digest": domain_digest("vl.procedural-model-genome.v1", gen_body)}
+    assert audit_procedural_model_genome(gen_ok)["status"] == "PASS"
+    stage7_checks += 1
+    for bad_gen in (
+        {**gen_ok, "genome_digest": "0" * 64},
+        {**gen_ok, "procedural_bytes_total": 359, "compression_ratio_den": 359},
+        {**gen_ok, "max_rel_frob_error_num": 0},
+        {**gen_ok, "tensors": [{**pt0, "procedural_bytes": 356}]},
+        {**gen_ok, "synthesis_mode": "procedural_seed", "seed_digest": "b" * 64},
+    ):
+        try:
+            audit_procedural_model_genome(bad_gen)
+        except AuditError:
+            stage7_checks += 1
+        else:
+            raise AuditError("Forged vl.procedural-model-genome.v1 unexpectedly accepted!")
+
+    return {
+        "checks": checks,
+        "stage56_checks": stage56_checks,
+        "stage7_checks": stage7_checks,
+        "status": "PASS",
+        "verifier": "audit.py",
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1723,6 +1929,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_lift_receipt(bundle)
         elif schema == "vl.model-state-snapshot.v2":
             res = audit_model_state_snapshot_v2(bundle)
+        elif schema == "vl.procedural-model-genome.v1":
+            res = audit_procedural_model_genome(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
