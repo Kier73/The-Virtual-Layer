@@ -174,6 +174,49 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         },
         "name": "vl_audit_bundle",
     },
+    {
+        "description": "Synthesize a zero-download hybrid ProceduralModelGenome (vl.procedural-model-genome.v1), verify with standalone audit.py, and optionally execute generation purely on Virtual Layer Grounds.",
+        "inputSchema": {
+            "properties": {
+                "hidden_size": {"type": "integer"},
+                "layer_types": {"items": {"type": "string"}, "type": "array"},
+                "max_new_tokens": {"type": "integer"},
+                "model_id": {"type": "string"},
+                "n_heads": {"type": "integer"},
+                "n_kv_heads": {"type": "integer"},
+                "n_layers": {"type": "integer"},
+                "prompt": {"type": "string"},
+                "rank": {"type": "integer"},
+                "seed": {"type": "string"},
+                "use_mhc": {"type": "boolean"},
+                "vocab_size": {"type": "integer"},
+            },
+            "type": "object",
+        },
+        "name": "vl_synthesize_procedural",
+    },
+    {
+        "description": "Run the receiver-governed RawFormatVLNavigator + AutopoieticRawNavigator over raw HTTP/HTML/JSON/CSV/binary payloads or allowlisted URLs with EffectLedger WAL and inert-HTML security.",
+        "inputSchema": {
+            "properties": {
+                "approved_hosts": {"items": {"type": "string"}, "type": "array"},
+                "base_url": {"type": "string"},
+                "data_b64": {"type": "string"},
+                "epochs": {"type": "integer"},
+                "execute_network": {"type": "boolean"},
+                "intention_tag": {"type": "string"},
+                "max_steps": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "modality": {"type": "string"},
+                "text": {"type": "string"},
+                "train_traces": {"items": {"type": "object"}, "type": "array"},
+                "url": {"type": "string"},
+            },
+            "required": ["intention_tag"],
+            "type": "object",
+        },
+        "name": "vl_navigate_raw",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -225,6 +268,10 @@ class VLMcpServer:
             return self.backend.observe_raw(args)
         if name == "vl_inspect_model":
             return self.backend.inspect_model(args)
+        if name == "vl_synthesize_procedural":
+            return self.backend.synthesize_procedural(args)
+        if name == "vl_navigate_raw":
+            return self.backend.navigate_raw(args)
         if name == "vl_audit_bundle":
             bundle = args.get("bundle")
             if not isinstance(bundle, Mapping):

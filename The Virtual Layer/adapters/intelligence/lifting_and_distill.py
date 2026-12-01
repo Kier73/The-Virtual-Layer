@@ -1382,6 +1382,7 @@ class RawFormatVLNavigator:
         self._adam_t: int = 0
         self.training_steps: int = 0
         self.trained_modalities: set[str] = set()
+        self.trained_intent_tokens_by_modality: dict[str, set[str]] = {}
 
     @property
     def param_count(self) -> int:
@@ -1631,7 +1632,11 @@ class RawFormatVLNavigator:
             act_y = action_to_idx[tr.consensus_action]
             ptr_y = unit_ids.index(tr.target_unit_id) if (tr.target_unit_id in unit_ids) else None
             encoded.append((xg, act_y, ptr_y, mean_lat))
-            self.trained_modalities.add(tr.observation.modality)
+            mod = tr.observation.modality
+            self.trained_modalities.add(mod)
+            self.trained_intent_tokens_by_modality.setdefault(mod, set()).update(
+                tok for tok in tr.intention_tag.lower().split() if len(tok) >= 2
+            )
 
         samples: list[tuple[np.ndarray, int, int | None, np.ndarray | None]] = []
         for i, (xg, act_y, ptr_y, mean_lat) in enumerate(encoded):
@@ -1712,6 +1717,9 @@ class RawFormatVLNavigator:
             last_loss, grads, _ = self.compute_loss_and_grads(sample, target_gram_unit=None)
             self._adam_step(grads, lr=lr)
         self.trained_modalities.add(obs.modality)
+        self.trained_intent_tokens_by_modality.setdefault(obs.modality, set()).update(
+            tok for tok in intention_tag.lower().split() if len(tok) >= 2
+        )
         return {"adapted_steps": int(steps), "final_loss": round(last_loss, 6)}
 
     def predict_raw(
@@ -2051,11 +2059,15 @@ class AutopoieticRawNavigator:
                 "ZOOM_BYTE_RANGE",
             )
             unseen_modality = obs.modality not in self.navigator.trained_modalities
+            q_tokens = {tok for tok in intention_tag.lower().split() if len(tok) >= 2}
+            seen_tokens = self.navigator.trained_intent_tokens_by_modality.get(obs.modality, set())
+            unseen_intention = bool(q_tokens) and not bool(q_tokens & seen_tokens)
             incompatible = not _is_action_structurally_compatible(
                 str(proposal["action"]), obs, proposal.get("target_unit_id")
             )
             low_conf = (
                 unseen_modality
+                or unseen_intention
                 or incompatible
                 or float(proposal["confidence"]) < self.min_confidence
                 or (needs_pointer and float(proposal["pointer_confidence"]) < self.min_pointer_confidence)

@@ -15,8 +15,10 @@ Subcommands:
 - `route`       — Route any `VL-IR` JSON task (auto-analyzed or explicit) through persistent `VLRouter` & print verified receipt.
 - `infer`         — Run real end-to-end multi-layer inference (`SmolLM2-135M-Instruct` etc.) over `DiskPageSpace` + RTX CUDA + `ErrorEnclosureCertificate`.
 - `infer-moe`     — Run real sharded sparse Top-K MoE inference (`Qwen/Qwen3-30B-A3B`, `OLMoE`) streaming ONLY active experts over HTTP `Range:`.
-- `observe`       — Observe raw HTTP/HTML/JSON/table/text/bytes at face value via active Structural-Vision perception (`vl.perception`).
-- `inspect-model` — Classify any HuggingFace model along 5 orthogonal axes (`Container x WireQuant x TokenMixer x Residual x FFN`) & 8 GB RTX VRAM budget (`--fast` for config-only probe).
+- `observe`          — Observe raw HTTP/HTML/JSON/table/text/bytes at face value via active Structural-Vision perception (`vl.perception`).
+- `inspect-model`    — Classify any HuggingFace model along 5 orthogonal axes (`Container x WireQuant x TokenMixer x Residual x FFN`) & 8 GB RTX VRAM budget (`--fast` for config-only probe).
+- `synthesize-model` — Synthesize & audit a zero-download hybrid `ProceduralModelGenome` (`vl.procedural-model-genome.v1`) and run pure Virtual Layer generation.
+- `navigate-raw`     — Execute receiver-governed `AutopoieticRawNavigator` over raw payloads or allowlisted HTTP URLs with `EffectLedger` WAL.
 """
 
 from __future__ import annotations
@@ -160,6 +162,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_im.add_argument("--vram-gb", type=float, default=6.8)
     p_im.add_argument("--fast", action="store_true", help="Config-only probe (<30 KB cold, skips shard index download).")
     p_im.add_argument("--data-dir", type=str, default=default_data_dir)
+
+    p_syn = sub.add_parser("synthesize-model", help="Synthesize & audit a zero-download hybrid ProceduralModelGenome and run pure VL generation.")
+    p_syn.add_argument("--model-id", type=str, default="vl-procedural/hybrid")
+    p_syn.add_argument("--seed", type=str, default="vl-procedural-2026")
+    p_syn.add_argument("--layers", type=int, default=3)
+    p_syn.add_argument("--hidden-size", type=int, default=32)
+    p_syn.add_argument("--rank", type=int, default=4)
+    p_syn.add_argument("--mhc", action="store_true")
+    p_syn.add_argument("--prompt", type=str, default="The Virtual Layer")
+    p_syn.add_argument("--max-new-tokens", type=int, default=4)
+    p_syn.add_argument("--data-dir", type=str, default=default_data_dir)
+
+    p_nav = sub.add_parser("navigate-raw", help="Run receiver-governed AutopoieticRawNavigator on a raw payload or allowlisted URL.")
+    p_nav.add_argument("--intent", type=str, required=True)
+    p_nav.add_argument("--url", type=str, default=None)
+    p_nav.add_argument("--text", type=str, default=None)
+    p_nav.add_argument("--file", dest="nav_file", type=str, default=None)
+    p_nav.add_argument("--allow-host", action="append", default=None)
+    p_nav.add_argument("--max-steps", type=int, default=4)
+    p_nav.add_argument("--data-dir", type=str, default=default_data_dir)
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -467,6 +489,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = rt.inspect_model(
             {"fast": ns.fast, "repo_id": ns.repo, "revision": ns.revision, "vram_gb": ns.vram_gb}
         )
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "synthesize-model":
+        _ensure_workspace_root()
+        from vl.daemon import VLDaemonRuntime
+
+        rt = VLDaemonRuntime(ns.data_dir)
+        res = rt.synthesize_procedural(
+            {
+                "hidden_size": ns.hidden_size,
+                "max_new_tokens": ns.max_new_tokens,
+                "model_id": ns.model_id,
+                "n_layers": ns.layers,
+                "prompt": ns.prompt,
+                "rank": ns.rank,
+                "seed": ns.seed,
+                "use_mhc": ns.mhc,
+            }
+        )
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "navigate-raw":
+        _ensure_workspace_root()
+        import base64
+        from vl.daemon import VLDaemonRuntime
+
+        rt = VLDaemonRuntime(ns.data_dir)
+        req: dict[str, Any] = {
+            "approved_hosts": ns.allow_host if ns.allow_host else ["127.0.0.1", "localhost"],
+            "intention_tag": ns.intent,
+            "max_steps": ns.max_steps,
+        }
+        if ns.url:
+            req["url"] = ns.url
+        elif ns.nav_file:
+            req["data_b64"] = base64.b64encode(Path(ns.nav_file).read_bytes()).decode("ascii")
+        elif ns.text is not None:
+            req["text"] = ns.text
+        else:
+            raise SystemExit("vl navigate-raw requires --url, --file, or --text.")
+        res = rt.navigate_raw(req)
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 

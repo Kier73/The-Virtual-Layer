@@ -115,6 +115,8 @@ class VLDaemonRuntime:
             cas_register=self.cas_register,
             hypervisor=self.hypervisor,
         )
+        self._nav_lock = threading.RLock()
+        self._raw_navigator: Any | None = None
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -304,6 +306,181 @@ class VLDaemonRuntime:
             }
         finally:
             mem.close()
+
+    def synthesize_procedural(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Synthesize a zero-download `ProceduralModelGenome`, verify with `audit.py`, and optionally execute it."""
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import StreamingTransformerEngine
+        from adapters.intelligence.weight_store import synthesize_procedural_model_genome
+
+        def _req_int(key: str, default: int, lo: int, hi: int) -> int:
+            val = payload.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                raise VLRouterError(f"synthesize_procedural {key!r} must be an integer in [{lo}, {hi}].")
+            return val
+
+        model_id = str(payload.get("model_id", "vl-procedural/hybrid")).strip()
+        if not model_id:
+            raise VLRouterError("synthesize_procedural requires non-empty 'model_id'.")
+        n_layers = _req_int("n_layers", 3, 1, 16)
+        hidden_size = _req_int("hidden_size", 32, 4, 512)
+        n_heads = _req_int("n_heads", 4, 1, 32)
+        n_kv_heads = _req_int("n_kv_heads", 2, 1, n_heads)
+        intermediate_size = _req_int("intermediate_size", hidden_size * 2, 4, 2048)
+        vocab_size = _req_int("vocab_size", 64, 8, 4096)
+        rank = _req_int("rank", 4, 1, 64)
+        orbit_len = _req_int("orbit_len", 4, 0, 32)
+        sparse_nnz = _req_int("sparse_nnz", 8, 0, 256)
+        use_mhc = bool(payload.get("use_mhc", False))
+        layer_types = payload.get("layer_types")
+        if layer_types is not None:
+            if (
+                isinstance(layer_types, (str, bytes))
+                or not isinstance(layer_types, list)
+                or any(not isinstance(lt, str) for lt in layer_types)
+            ):
+                raise VLRouterError("synthesize_procedural 'layer_types' must be a list of strings.")
+
+        genome = synthesize_procedural_model_genome(
+            model_id,
+            seed=str(payload.get("seed", "vl-procedural-2026")),
+            n_layers=n_layers,
+            hidden_size=hidden_size,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
+            intermediate_size=intermediate_size,
+            vocab_size=vocab_size,
+            layer_types=layer_types,
+            use_mhc=use_mhc,
+            rank=rank,
+            orbit_len=orbit_len,
+            sparse_nnz=sparse_nnz,
+        )
+        cert = genome.to_certificate()
+        audit_res = self.audit_bundle(cert)
+
+        gen_out: dict[str, Any] | None = None
+        prompt = payload.get("prompt")
+        if prompt is not None:
+            max_new = _req_int("max_new_tokens", 4, 1, 16)
+            prov = genome.to_provider()
+            with StreamingTransformerEngine(prov, use_cuda=False) as eng:
+                gen_out = eng.generate_dense(str(prompt), max_new_tokens=max_new, adaptive_precision=False)
+                gen_out["structural_eval_calls"] = prov.structural_eval_calls
+
+        return {
+            "audit": audit_res,
+            "certificate": cert,
+            "compression_ratio": round(genome.compression_ratio, 4),
+            "generation": gen_out,
+            "genome_digest": genome.genome_digest,
+            "model_id": genome.model_id,
+            "status": "PASS",
+        }
+
+    def navigate_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run receiver-governed `AutopoieticRawNavigator` step or multi-step raw workflow via `EffectLedger` WAL."""
+        _ensure_workspace_root()
+        from adapters.intelligence.lifting_and_distill import (
+            AutopoieticRawNavigator,
+            MultiModelTraceHarvester,
+            RawFormatVLNavigator,
+        )
+
+        intention_tag = str(payload.get("intention_tag", "")).strip()
+        if not intention_tag:
+            raise VLRouterError("navigate_raw requires non-empty 'intention_tag'.")
+        raw_hosts = payload.get("approved_hosts", ["127.0.0.1", "localhost"])
+        if (
+            isinstance(raw_hosts, (str, bytes))
+            or not isinstance(raw_hosts, list)
+            or any(not isinstance(h, str) or not h.strip() for h in raw_hosts)
+        ):
+            raise VLRouterError("navigate_raw 'approved_hosts' must be a list of non-empty hostnames.")
+        approved_hosts = frozenset(h.strip().lower() for h in raw_hosts)
+
+        min_conf_raw = payload.get("min_confidence", 0.55)
+        if isinstance(min_conf_raw, bool) or not isinstance(min_conf_raw, (int, float)) or not math.isfinite(float(min_conf_raw)):
+            raise VLRouterError("navigate_raw 'min_confidence' must be a finite number.")
+        min_conf = float(min_conf_raw)
+
+        with self._nav_lock:
+            if self._raw_navigator is None:
+                self._raw_navigator = RawFormatVLNavigator(
+                    obs_dim=32, intent_dim=12, hidden_dim=48, pointer_dim=24, seed=73
+                )
+            nav = self._raw_navigator
+
+            # Optional supervised trace batch to train/adapt the persistent daemon navigator
+            train_traces = payload.get("train_traces")
+            train_summary: dict[str, Any] | None = None
+            if train_traces is not None:
+                if not isinstance(train_traces, list) or not train_traces:
+                    raise VLRouterError("navigate_raw 'train_traces' must be a non-empty list.")
+                harvester = MultiModelTraceHarvester()
+                for idx, item in enumerate(train_traces):
+                    if not isinstance(item, Mapping):
+                        raise VLRouterError(f"train_traces[{idx}] must be an object.")
+                    if "data_b64" in item and item["data_b64"] is not None:
+                        t_raw: bytes | str = base64.b64decode(str(item["data_b64"]).encode("ascii"), validate=True)
+                    elif "text" in item and item["text"] is not None:
+                        t_raw = str(item["text"])
+                    else:
+                        raise VLRouterError(f"train_traces[{idx}] requires 'text' or 'data_b64'.")
+                    t_act = str(item.get("action", ""))
+                    t_uid = item.get("target_unit_id")
+                    t_intent = str(item.get("intention_tag", intention_tag))
+                    harvester.harvest_round(
+                        trace_id=f"daemon-tr-{idx}",
+                        raw_payload=t_raw,
+                        intention_tag=t_intent,
+                        teacher_responses={"daemon_verified": {"action": t_act, "target_unit_id": t_uid}},
+                        source=str(item.get("source", "daemon-train")),
+                        modality=str(item.get("modality", "auto")),
+                    )
+                epochs_raw = payload.get("epochs", 40)
+                if isinstance(epochs_raw, bool) or not isinstance(epochs_raw, int) or not (1 <= epochs_raw <= 200):
+                    raise VLRouterError("navigate_raw 'epochs' must be an integer in [1, 200].")
+                train_summary = nav.train_on_harvested_traces(harvester, epochs=epochs_raw, lr=0.02, lambda_cka=0.0)
+
+            auto = AutopoieticRawNavigator(
+                nav,
+                hypervisor=self.hypervisor,
+                effect_ledger=self.effect_ledger,
+                approved_hosts=approved_hosts,
+                min_confidence=min_conf,
+            )
+
+            if payload.get("url"):
+                max_steps_raw = payload.get("max_steps", 4)
+                if isinstance(max_steps_raw, bool) or not isinstance(max_steps_raw, int) or not (1 <= max_steps_raw <= 12):
+                    raise VLRouterError("navigate_raw 'max_steps' must be an integer in [1, 12].")
+                wf = auto.navigate_workflow(
+                    str(payload["url"]),
+                    intention_tag=intention_tag,
+                    max_steps=max_steps_raw,
+                    online_adapt=bool(payload.get("online_adapt", False)),
+                )
+                return {**wf, "status": "PASS", "train_summary": train_summary}
+
+            if "data_b64" in payload and payload["data_b64"] is not None:
+                raw_in: bytes | str = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
+            elif "text" in payload and payload["text"] is not None:
+                raw_in = str(payload["text"])
+            else:
+                raise VLRouterError("navigate_raw requires 'url', 'text', or 'data_b64'.")
+
+            step_res = auto.step_raw(
+                raw_in,
+                intention_tag=intention_tag,
+                base_url=str(payload["base_url"]) if payload.get("base_url") else None,
+                source=str(payload.get("source", "daemon-raw")),
+                modality=str(payload.get("modality", "auto")),
+                execute_network=bool(payload.get("execute_network", False)),
+                online_adapt=bool(payload.get("online_adapt", False)),
+            )
+            step_res.pop("next_payload_bytes", None)
+            return {**step_res, "status": "PASS", "train_summary": train_summary}
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""
@@ -496,6 +673,10 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.observe_raw(body))
                     elif path == "/v1/inspect-model":
                         self._send_json(200, rt.inspect_model(body))
+                    elif path == "/v1/procedural/synthesize":
+                        self._send_json(200, rt.synthesize_procedural(body))
+                    elif path == "/v1/navigate/raw":
+                        self._send_json(200, rt.navigate_raw(body))
                     elif path == "/v1/audit":
                         self._send_json(200, rt.audit_bundle(body))
                     else:
@@ -635,6 +816,12 @@ class VLDaemonClient:
 
     def inspect_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/inspect-model", payload)
+
+    def synthesize_procedural(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/procedural/synthesize", payload)
+
+    def navigate_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/navigate/raw", payload)
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/audit", bundle)
