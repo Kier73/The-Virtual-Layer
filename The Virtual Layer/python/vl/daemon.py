@@ -18,6 +18,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -32,7 +33,7 @@ import urllib.request
 from typing import Any
 
 from vl.accel import BRIDGE
-from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
+from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
 from vl.canonical import CanonicalError, parse_strict_json
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
@@ -116,7 +117,10 @@ class VLDaemonRuntime:
             hypervisor=self.hypervisor,
         )
         self._nav_lock = threading.RLock()
+        self._nav_manifest_path = self.data_dir / "raw_navigator_head.json"
+        self._nav_lock_path = self.data_dir / ".raw_navigator_head.lock"
         self._raw_navigator: Any | None = None
+        self._raw_navigator_digest: str | None = None
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -409,16 +413,35 @@ class VLDaemonRuntime:
             raise VLRouterError("navigate_raw 'min_confidence' must be a finite number in [0.0, 1.0].")
         min_conf = float(min_conf_raw)
 
-        with self._nav_lock:
+        with self._nav_lock, advisory_file_lock(self._nav_lock_path):
             if self._raw_navigator is None:
-                self._raw_navigator = RawFormatVLNavigator(
-                    obs_dim=32, intent_dim=12, hidden_dim=48, pointer_dim=24, seed=73
-                )
+                if self._nav_manifest_path.is_file():
+                    raw_m = self._nav_manifest_path.read_bytes()
+                    manifest = parse_strict_json(raw_m)
+                    self._raw_navigator = RawFormatVLNavigator.load_from_page_space(self.page_space, manifest)
+                    self._raw_navigator_digest = str(manifest["state_digest"])
+                else:
+                    self._raw_navigator = RawFormatVLNavigator(
+                        obs_dim=32, intent_dim=12, hidden_dim=48, pointer_dim=24, seed=73
+                    )
             nav = self._raw_navigator
+
+            def _persist_nav() -> str:
+                manifest = nav.save_to_page_space(self.page_space)
+                raw_out = (json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                tmp_p = self._nav_manifest_path.with_suffix(".json.tmp")
+                with tmp_p.open("wb") as fh:
+                    fh.write(raw_out)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_p, self._nav_manifest_path)
+                self._raw_navigator_digest = str(manifest["state_digest"])
+                return self._raw_navigator_digest
 
             # Optional supervised trace batch to train/adapt the persistent daemon navigator
             train_traces = payload.get("train_traces")
             train_summary: dict[str, Any] | None = None
+            steps_before = int(nav.training_steps)
             if train_traces is not None:
                 if not isinstance(train_traces, list) or not train_traces:
                     raise VLRouterError("navigate_raw 'train_traces' must be a non-empty list.")
@@ -447,6 +470,7 @@ class VLDaemonRuntime:
                 if isinstance(epochs_raw, bool) or not isinstance(epochs_raw, int) or not (1 <= epochs_raw <= 200):
                     raise VLRouterError("navigate_raw 'epochs' must be an integer in [1, 200].")
                 train_summary = nav.train_on_harvested_traces(harvester, epochs=epochs_raw, lr=0.02, lambda_cka=0.0)
+                _persist_nav()
 
             auto = AutopoieticRawNavigator(
                 nav,
@@ -467,7 +491,14 @@ class VLDaemonRuntime:
                     max_steps=max_steps_raw,
                     online_adapt=bool(payload.get("online_adapt", False)),
                 )
-                return {**wf, "status": "PASS", "train_summary": train_summary}
+                if int(nav.training_steps) != steps_before:
+                    _persist_nav()
+                return {
+                    **wf,
+                    "navigator_state_digest": self._raw_navigator_digest,
+                    "status": "PASS",
+                    "train_summary": train_summary,
+                }
 
             if "data_b64" in payload and payload["data_b64"] is not None:
                 raw_in: bytes | str = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
@@ -486,7 +517,14 @@ class VLDaemonRuntime:
                 online_adapt=bool(payload.get("online_adapt", False)),
             )
             step_res.pop("next_payload_bytes", None)
-            return {**step_res, "status": "PASS", "train_summary": train_summary}
+            if int(nav.training_steps) != steps_before:
+                _persist_nav()
+            return {
+                **step_res,
+                "navigator_state_digest": self._raw_navigator_digest,
+                "status": "PASS",
+                "train_summary": train_summary,
+            }
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""

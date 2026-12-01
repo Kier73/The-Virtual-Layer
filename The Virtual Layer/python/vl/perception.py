@@ -605,6 +605,8 @@ def _observe_html(
         for key in ("href", "action", "formaction", "src", "method", "name", "id", "type", "role"):
             if key in attrs:
                 safe_meta[key] = attrs[key]
+        if "value" in attrs and attrs.get("type", "").strip().lower() != "password":
+            safe_meta["value"] = attrs["value"]
         units.append(
             ObservationUnit(
                 unit_id=str(node["id"]),

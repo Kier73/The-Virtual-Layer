@@ -1359,6 +1359,166 @@ def _format_raw_http_wire(status: int, headers: Mapping[str, str], body: bytes) 
     return b"\r\n".join(lines) + b"\r\n\r\n" + body
 
 
+_IDENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_LEX_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "get", "open", "read", "extract", "query",
+        "from", "with", "to", "of", "in", "on", "at", "is", "link",
+        "row", "value", "field", "status", "header", "follow", "handle",
+        "submit", "form", "page", "api", "json", "csv", "html", "http",
+    }
+)
+
+
+def _tokenize_ident(text: str) -> list[str]:
+    low = text.lower()
+    parts = [p for p in _IDENT_SPLIT_RE.split(low) if len(p) >= 2]
+    # Also preserve compound underscore/hyphen tokens (e.g. `enterprise_usd`) alongside sub-parts
+    raw_words = [w.strip(".,/:;?&=()[]{}<>'\"") for w in low.split()]
+    out = list(parts)
+    for w in raw_words:
+        if len(w) >= 2 and w not in out:
+            out.append(w)
+    return out
+
+
+def _unit_lexical_surfaces(obs: StructuralObservation) -> dict[str, tuple[str, set[str]]]:
+    """Build `(full_surface_text, exact_leaf_tokens)` per unit_id directly from raw structural metadata."""
+    row_cell_texts: dict[int, list[str]] = {}
+    if obs.modality == "table":
+        for u in obs.units:
+            if u.kind == "table_cell" and "row" in u.metadata:
+                r_i = int(u.metadata["row"])
+                row_cell_texts.setdefault(r_i, []).append(str(u.metadata.get("preview", "")))
+
+    out: dict[str, tuple[str, set[str]]] = {}
+    for u in obs.units:
+        meta = u.metadata
+        pieces: list[str] = []
+        leaf_tokens: set[str] = set()
+        if obs.modality == "json":
+            path = str(meta.get("path") or u.provenance.locator or "")
+            if path and path != "$":
+                leaf = path.rsplit(".", 1)[-1]
+                leaf = re.sub(r"\[\d+\]$", "", leaf)
+                if leaf:
+                    pieces.append(leaf)
+                    leaf_tokens.add(leaf.lower())
+                    leaf_tokens.update(_tokenize_ident(leaf))
+            if "preview" in meta:
+                pv = str(meta["preview"])
+                pieces.append(pv)
+                leaf_tokens.update(_tokenize_ident(pv))
+        elif obs.modality == "html":
+            for fld in ("href", "action", "name", "id", "text_preview"):
+                val = meta.get(fld)
+                if val:
+                    sval = str(val)
+                    pieces.append(sval)
+                    leaf_tokens.update(_tokenize_ident(sval))
+            # Also add exact last path segment of href/action
+            for ufld in ("href", "action"):
+                uval = str(meta.get(ufld, "")).strip().rstrip("/")
+                if uval:
+                    seg = uval.rsplit("/", 1)[-1].split("?", 1)[0]
+                    if seg:
+                        leaf_tokens.add(seg.lower())
+        elif obs.modality == "table":
+            if u.kind == "table_row" and "row_index" in meta:
+                cells = row_cell_texts.get(int(meta["row_index"]), [])
+                joined = " ".join(cells)
+                pieces.append(joined)
+                leaf_tokens.update(_tokenize_ident(joined))
+            elif u.kind == "table_cell":
+                pv = str(meta.get("preview", ""))
+                pieces.append(pv)
+                leaf_tokens.update(_tokenize_ident(pv))
+        else:
+            for fld in ("name", "value", "location", "preview", "text_preview"):
+                val = meta.get(fld)
+                if val:
+                    sval = str(val)
+                    pieces.append(sval)
+                    leaf_tokens.update(_tokenize_ident(sval))
+        surface = " ".join(pieces).lower()
+        out[u.unit_id] = (surface, leaf_tokens)
+    return out
+
+
+def _compute_lexical_alignment_vec(
+    surface_lower: str,
+    leaf_tokens: set[str],
+    q_focus: set[str],
+    q_all: set[str],
+) -> tuple[float, float, float, float]:
+    """Return scale-invariant 4D alignment `[focused_recall, jaccard, exact_leaf_hit, substr_overlap]`."""
+    if not q_all:
+        return (0.0, 0.0, 0.0, 0.0)
+    target_q = q_focus if q_focus else q_all
+    u_toks = set(_tokenize_ident(surface_lower)) | leaf_tokens
+    if not u_toks:
+        return (0.0, 0.0, 0.0, 0.0)
+    inter = target_q & u_toks
+    focused_recall = float(len(inter)) / float(len(target_q))
+    jaccard = float(len(inter)) / float(len(target_q | u_toks))
+    exact_leaf = 1.0 if bool(target_q & leaf_tokens) else 0.0
+    sub_hits = sum(1 for w in target_q if len(w) >= 3 and w in surface_lower)
+    substr_overlap = float(sub_hits) / float(len(target_q))
+    return (focused_recall, jaccard, exact_leaf, substr_overlap)
+
+
+def _collect_form_inputs(obs: StructuralObservation, form_unit_id: str) -> list[tuple[str, str]]:
+    """Collect URL-encodable `(name, value)` pairs from `<input>`/`<textarea>`/`<select>` descendants of a `<form>`."""
+    children_by_parent: dict[str, list[str]] = {}
+    for edge in obs.edges:
+        if edge.relation == "contains":
+            children_by_parent.setdefault(edge.source_unit_id, []).append(edge.target_unit_id)
+    unit_map = {u.unit_id: u for u in obs.units}
+    # Iterative preorder DFS over form subtree
+    stack = list(reversed(children_by_parent.get(form_unit_id, [])))
+    seen: set[str] = {form_unit_id}
+    pairs: list[tuple[str, str]] = []
+    while stack:
+        cid = stack.pop()
+        if cid in seen:
+            continue
+        seen.add(cid)
+        u = unit_map.get(cid)
+        if u is None:
+            continue
+        meta = u.metadata
+        tag = str(meta.get("tag", "")).lower()
+        attr_names = {str(a).lower() for a in meta.get("attr_names", ())}
+        if "disabled" not in attr_names:
+            if tag == "input":
+                itype = str(meta.get("type", "text")).strip().lower()
+                name = str(meta.get("name", "")).strip()
+                if name and itype not in ("submit", "button", "reset", "image", "file", "password"):
+                    if itype in ("checkbox", "radio") and "checked" not in attr_names:
+                        pass
+                    else:
+                        pairs.append((name, str(meta.get("value", "on" if itype in ("checkbox", "radio") else ""))))
+            elif tag == "textarea":
+                name = str(meta.get("name", "")).strip()
+                if name:
+                    pairs.append((name, str(meta.get("text_preview", ""))))
+            elif tag == "select":
+                name = str(meta.get("name", "")).strip()
+                if name:
+                    # Pick first child <option> value or text
+                    opt_val = ""
+                    for ocid in children_by_parent.get(cid, []):
+                        ou = unit_map.get(ocid)
+                        if ou is not None and str(ou.metadata.get("tag", "")).lower() == "option":
+                            opt_val = str(ou.metadata.get("value", ou.metadata.get("text_preview", "")))
+                            break
+                    pairs.append((name, opt_val))
+        for grand in reversed(children_by_parent.get(cid, [])):
+            if grand not in seen:
+                stack.append(grand)
+    return pairs
+
+
 class RawFormatVLNavigator:
     r"""Stage 7 Native Virtual Layer Relational Graph-Attention Dual-Head Perceiver-Navigator.
 
@@ -1395,8 +1555,8 @@ class RawFormatVLNavigator:
         self.hidden_dim = int(hidden_dim)
         self.pointer_dim = int(pointer_dim)
         self.max_units = max(4, int(max_units))
-        # [unit_z, neighbor_mean_z, residual, uncertainty, q_intent]
-        self.in_dim = 2 * self.obs_dim + 2 + self.intent_dim
+        # [unit_z, neighbor_mean_z, residual, uncertainty, lex_align(4), q_intent]
+        self.in_dim = 2 * self.obs_dim + 6 + self.intent_dim
         self.n_actions = len(RAW_VL_ACTIONS)
         self._hasher = DeterministicFeatureHasher()
 
@@ -1445,12 +1605,22 @@ class RawFormatVLNavigator:
             intent_feats[f"itok:{tok}"] = 1.0
         q_intent = np.asarray(self._hasher.project(intent_feats, self.intent_dim), dtype=np.float64)
 
+        q_all = set(_tokenize_ident(intention_tag))
+        q_focus = {tok for tok in q_all if tok not in _LEX_STOPWORDS}
+        lex_surfaces = _unit_lexical_surfaces(obs)
+        lex_by_uid: dict[str, tuple[float, float, float, float]] = {}
+        for uid, (surf, leaf_toks) in lex_surfaces.items():
+            lex_by_uid[uid] = _compute_lexical_alignment_vec(surf, leaf_toks, q_focus, q_all)
+
         all_nodes = list(field.nodes)
         if len(all_nodes) > self.max_units:
             def _priority(i: int) -> tuple[float, int]:
-                pr = pred_map[all_nodes[i].unit_id]
+                uid = all_nodes[i].unit_id
+                pr = pred_map[uid]
                 r_val = float(pr.residual) if pr.residual is not None else 0.0
-                return (-(r_val + 0.25 * float(pr.uncertainty)), i)
+                lex_v = lex_by_uid.get(uid, (0.0, 0.0, 0.0, 0.0))
+                lex_boost = 2.0 * lex_v[0] + 1.5 * lex_v[2] + 0.5 * lex_v[3]
+                return (-(r_val + 0.25 * float(pr.uncertainty) + lex_boost), i)
 
             ranked_idx = sorted(range(len(all_nodes)), key=_priority)[: self.max_units]
             selected = [all_nodes[i] for i in sorted(ranked_idx)]
@@ -1464,11 +1634,13 @@ class RawFormatVLNavigator:
         e_mat = np.zeros((m, self.obs_dim), dtype=np.float64)
         res_col = np.zeros((m, 1), dtype=np.float64)
         unc_col = np.zeros((m, 1), dtype=np.float64)
+        lex_mat = np.zeros((m, 4), dtype=np.float64)
         for i, node in enumerate(selected):
             e_mat[i] = np.asarray(node.vector, dtype=np.float64)
             pr = pred_map[node.unit_id]
             res_col[i, 0] = float(pr.residual) if pr.residual is not None else 0.0
             unc_col[i, 0] = float(pr.uncertainty)
+            lex_mat[i] = lex_by_uid.get(node.unit_id, (0.0, 0.0, 0.0, 0.0))
 
         # Degree-normalized bidirectional structural adjacency A_tilde over obs.edges
         adj = np.zeros((m, m), dtype=np.float64)
@@ -1482,7 +1654,7 @@ class RawFormatVLNavigator:
         nbr_mat = np.where(deg > 0.0, (adj @ e_mat) / np.maximum(deg, 1.0), 0.0)
 
         q_rep = np.broadcast_to(q_intent[None, :], (m, self.intent_dim))
-        x_graph = np.concatenate([e_mat, nbr_mat, res_col, unc_col, q_rep], axis=1)
+        x_graph = np.concatenate([e_mat, nbr_mat, res_col, unc_col, lex_mat, q_rep], axis=1)
         mean_latent = np.mean(e_mat, axis=0)
         return x_graph, mean_latent, unit_ids
 
@@ -1911,6 +2083,112 @@ class RawFormatVLNavigator:
             max_sparse_outliers=max_sparse_outliers,
         )
 
+    def save_to_page_space(self, page_space: PageSpace) -> dict[str, Any]:
+        """Persist exact FP64 parameters, Adam moments, and trained modality/intent metadata into `PageSpace` CAS."""
+        def _put_arr(arr: np.ndarray) -> dict[str, Any]:
+            a64 = np.ascontiguousarray(arr, dtype="<f8")
+            norm = np.where(a64 == 0.0, np.float64(0.0), a64)
+            raw = norm.tobytes()
+            digs = (
+                [page_space.put_page(raw[off : off + PAGE_SIZE_BYTES]) for off in range(0, len(raw), PAGE_SIZE_BYTES)]
+                if raw
+                else [page_space.put_page(b"")]
+            )
+            return {
+                "byte_length": len(raw),
+                "content_sha256": sha256_hex(raw),
+                "dtype": "F64",
+                "page_digests": digs,
+                "shape": [int(s) for s in norm.shape],
+            }
+
+        tensors: dict[str, dict[str, Any]] = {}
+        for k in sorted(self.params.keys()):
+            tensors[f"param.{k}"] = _put_arr(self.params[k])
+            tensors[f"adam_m.{k}"] = _put_arr(self._adam_m[k])
+            tensors[f"adam_v.{k}"] = _put_arr(self._adam_v[k])
+
+        body: dict[str, Any] = {
+            "adam_t": int(self._adam_t),
+            "hidden_dim": self.hidden_dim,
+            "in_dim": self.in_dim,
+            "intent_dim": self.intent_dim,
+            "max_units": self.max_units,
+            "obs_dim": self.obs_dim,
+            "pointer_dim": self.pointer_dim,
+            "schema": "vl.raw-navigator-state.v1",
+            "tensors": tensors,
+            "trained_intent_tokens_by_modality": {
+                m: sorted(toks) for m, toks in sorted(self.trained_intent_tokens_by_modality.items())
+            },
+            "trained_modalities": sorted(self.trained_modalities),
+            "training_steps": int(self.training_steps),
+        }
+        return {**body, "state_digest": domain_digest("vl.raw-navigator-state.v1", body)}
+
+    @classmethod
+    def load_from_page_space(
+        cls,
+        page_space: PageSpace,
+        manifest: Mapping[str, Any],
+    ) -> RawFormatVLNavigator:
+        """Restore a CAS-verified `RawFormatVLNavigator` from `PageSpace`, failing closed on any tamper."""
+        if not isinstance(manifest, Mapping) or manifest.get("schema") != "vl.raw-navigator-state.v1":
+            raise AuthorityRefusedError("Invalid RawFormatVLNavigator state manifest schema.")
+        decl_dg = manifest.get("state_digest")
+        body = {k: v for k, v in manifest.items() if k != "state_digest"}
+        exp_dg = domain_digest("vl.raw-navigator-state.v1", body)
+        if not isinstance(decl_dg, str) or decl_dg != exp_dg:
+            raise AuthorityRefusedError("RawFormatVLNavigator state_digest mismatch (tampered manifest).")
+
+        nav = cls(
+            obs_dim=int(manifest["obs_dim"]),
+            intent_dim=int(manifest["intent_dim"]),
+            hidden_dim=int(manifest["hidden_dim"]),
+            pointer_dim=int(manifest["pointer_dim"]),
+            max_units=int(manifest["max_units"]),
+            seed=0,
+        )
+        if int(manifest["in_dim"]) != nav.in_dim:
+            raise AuthorityRefusedError(
+                f"Incompatible RawFormatVLNavigator in_dim {manifest['in_dim']} != expected {nav.in_dim}."
+            )
+        tensors = manifest.get("tensors")
+        if not isinstance(tensors, Mapping):
+            raise AuthorityRefusedError("Missing tensors map in RawFormatVLNavigator manifest.")
+
+        def _get_arr(t_key: str, expected_shape: tuple[int, ...]) -> np.ndarray:
+            meta = tensors.get(t_key)
+            if not isinstance(meta, Mapping) or meta.get("dtype") != "F64":
+                raise AuthorityRefusedError(f"Missing or invalid F64 tensor record {t_key!r}.")
+            shape = tuple(int(s) for s in meta["shape"])
+            if shape != expected_shape:
+                raise AuthorityRefusedError(f"Tensor {t_key!r} shape {shape} != expected {expected_shape}.")
+            blen = int(meta["byte_length"])
+            if blen != 8 * int(math.prod(shape)):
+                raise AuthorityRefusedError(f"Tensor {t_key!r} byte_length mismatch.")
+            raw = b"".join(page_space.get_page(str(d)) for d in meta["page_digests"])[:blen]
+            if len(raw) != blen or sha256_hex(raw) != str(meta["content_sha256"]):
+                raise AuthorityRefusedError(f"CAS integrity mismatch restoring navigator tensor {t_key!r}.")
+            arr = np.frombuffer(raw, dtype="<f8").reshape(shape).astype(np.float64, copy=True)
+            if not np.isfinite(arr).all():
+                raise AuthorityRefusedError(f"Non-finite weights in restored navigator tensor {t_key!r}.")
+            return arr
+
+        for k in sorted(nav.params.keys()):
+            exp_sh = nav.params[k].shape
+            nav.params[k] = _get_arr(f"param.{k}", exp_sh)
+            nav._adam_m[k] = _get_arr(f"adam_m.{k}", exp_sh)
+            nav._adam_v[k] = _get_arr(f"adam_v.{k}", exp_sh)
+        nav._adam_t = int(manifest["adam_t"])
+        nav.training_steps = int(manifest["training_steps"])
+        nav.trained_modalities = {str(m) for m in manifest.get("trained_modalities", [])}
+        nav.trained_intent_tokens_by_modality = {
+            str(m): {str(tok) for tok in toks}
+            for m, toks in (manifest.get("trained_intent_tokens_by_modality") or {}).items()
+        }
+        return nav
+
 
 _JSON_PATH_TOKEN_RE = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]")
 
@@ -2261,10 +2539,25 @@ class AutopoieticRawNavigator:
                     "observation_digest": obs_dg,
                     "reason": str(exc),
                 }
-            next_url = resolved_url
             method = "POST" if (action == "DOM_SUBMIT_FORM" and str(meta.get("method", "GET")).upper() == "POST") else "GET"
+            req_body: bytes | None = None
+            req_headers: dict[str, str] | None = None
+            form_fields: list[tuple[str, str]] = []
+            if action == "DOM_SUBMIT_FORM" and t_uid is not None:
+                form_fields = _collect_form_inputs(obs, str(t_uid))
+                if form_fields:
+                    encoded_form = urllib.parse.urlencode(form_fields)
+                    if method == "POST":
+                        req_body = encoded_form.encode("utf-8")
+                        req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                    else:
+                        p_u = urllib.parse.urlparse(resolved_url)
+                        merged_q = f"{p_u.query}&{encoded_form}" if p_u.query else encoded_form
+                        resolved_url = urllib.parse.urlunparse(p_u._replace(query=merged_q))
+            next_url = resolved_url
             http_intent_payload = {
                 "action": action,
+                "body_sha256": sha256_hex(req_body) if req_body is not None else None,
                 "method": method,
                 "observation_digest": obs_dg,
                 "target_unit_id": t_uid,
@@ -2273,12 +2566,16 @@ class AutopoieticRawNavigator:
             http_intent_id = f"nav-http-{domain_digest('vl.nav-http-intent.v1', http_intent_payload)[:24]}"
             if execute_network:
                 def _do_http() -> dict[str, Any]:
-                    st, hdrs, body = self._http_fetcher(
-                        resolved_url,
-                        method=method,
-                        approved_hosts=self.approved_hosts,
-                        max_response_bytes=self.max_response_bytes,
-                    )
+                    fetch_kw: dict[str, Any] = {
+                        "approved_hosts": self.approved_hosts,
+                        "max_response_bytes": self.max_response_bytes,
+                        "method": method,
+                    }
+                    if req_body is not None:
+                        fetch_kw["body"] = req_body
+                    if req_headers is not None:
+                        fetch_kw["headers"] = req_headers
+                    st, hdrs, body = self._http_fetcher(resolved_url, **fetch_kw)
                     wire = _format_raw_http_wire(st, hdrs, body) if 300 <= st < 400 else body
                     p_sha = sha256_hex(wire)
                     self._http_payload_cache[p_sha] = wire
@@ -2293,6 +2590,7 @@ class AutopoieticRawNavigator:
                             page_digs = [self.page_space.put_page(b"")]
                     return {
                         "content_type": hdrs.get("content-type", ""),
+                        "form_fields_submitted": len(form_fields),
                         "http_status": st,
                         "payload_page_digests": page_digs,
                         "payload_sha256": p_sha,
