@@ -499,8 +499,17 @@ class ShardedSafetensorsRangeMemory:
             )
         return raw, "LIVE_HTTP_RANGE"
 
+    def _prefetch_tensor_bytes(self, name: str) -> None:
+        if name not in self.weight_map:
+            return
+        shard = self.weight_map[name]
+        data_base, tensors = self._ensure_shard_header(shard)
+        meta = tensors[name]
+        lo, hi = meta["offsets"]
+        self._fetch_shard_span(shard, data_base + lo, data_base + hi)
+
     def prefetch_tensors(self, names: Sequence[str], *, max_workers: int = 4) -> None:
-        """Concurrently prefetch multiple safetensors ranges over keep-alive HTTPS into `DiskPageSpace`."""
+        """Concurrently prefetch raw safetensors byte ranges (any wire dtype, incl. FP8/FP4) into `DiskPageSpace`."""
         valid = [n for n in names if n in self.weight_map]
         if len(valid) <= 1 or self._shard_range_fetcher is not None:
             return
@@ -508,7 +517,7 @@ class ShardedSafetensorsRangeMemory:
         for sh in sorted({self.weight_map[n] for n in valid}):
             self._ensure_shard_header(sh)
         with ThreadPoolExecutor(max_workers=min(max_workers, len(valid))) as pool:
-            futs = [pool.submit(self.fetch_tensor, n) for n in valid]
+            futs = [pool.submit(self._prefetch_tensor_bytes, n) for n in valid]
             for f in futs:
                 f.result()
 
@@ -1479,7 +1488,9 @@ class StreamingTransformerEngine:
                 return "mla"
             return "gqa"
         pfx = f"{self._model_prefix}layers.{layer_idx}"
-        if self._has_tensor(f"{pfx}.linear_attn.q_proj.weight"):
+        if self._has_tensor(f"{pfx}.linear_attn.q_proj.weight") or self._has_tensor(
+            f"{pfx}.linear_attn.in_proj_qkv.weight"
+        ):
             return "gdn"
         if self._has_tensor(f"{pfx}.conv.in_proj.weight") or self._has_tensor(f"{pfx}.shortconv.in_proj.weight"):
             return "shortconv"
@@ -1653,6 +1664,226 @@ class StreamingTransformerEngine:
             )
         return out_streams
 
+    def _load_gdn_weights(
+        self,
+        layer_idx: int,
+        pfx: str,
+        *,
+        slot_sink: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Load either unfused (`q_proj`/`k_proj`/`v_proj`) or 2026 Qwen3.5/Qwen3.8 fused
+        (`in_proj_qkv` + `in_proj_a`/`in_proj_b`/`in_proj_z` + `A_log`/`dt_bias` + `norm`) GDN weights!
+        """
+        def _slot(w_arr: np.ndarray, key_suffix: str) -> Any:
+            if slot_sink is not None:
+                if self.vram_pool is not None:
+                    s: Any = _PooledWeightSlot(
+                        self.vram_pool,
+                        f"{self.repo_id}:{pfx}.{key_suffix}",
+                        w_arr,
+                        quant_mode=self.weight_quant_mode,
+                    )
+                else:
+                    s = _LinearWeightSlot(w_arr, use_cuda=self.use_cuda)
+                slot_sink.append(s)
+                return s
+            return self._make_slot(w_arr, pool_key=f"{self.repo_id}:{pfx}.{key_suffix}")
+
+        o_name = (
+            f"{pfx}.linear_attn.o_proj.weight"
+            if self._has_tensor(f"{pfx}.linear_attn.o_proj.weight")
+            else f"{pfx}.linear_attn.out_proj.weight"
+        )
+        gd: dict[str, Any] = {}
+        if self._has_tensor(f"{pfx}.linear_attn.in_proj_qkv.weight"):
+            # 2026 Qwen3.5 / Qwen3.8 fused Gated DeltaNet layout!
+            w_qkv, _ = self._fetch_weight(f"{pfx}.linear_attn.in_proj_qkv.weight")
+            wa_w, _ = self._fetch_weight(f"{pfx}.linear_attn.in_proj_a.weight")
+            wb_w, _ = self._fetch_weight(f"{pfx}.linear_attn.in_proj_b.weight")
+            wo_w, _ = self._fetch_weight(o_name)
+            n_v_heads = int(self.cfg.get("linear_num_value_heads") or wa_w.shape[0])
+            n_k_heads = int(self.cfg.get("linear_num_key_heads") or n_v_heads)
+            if n_v_heads <= 0 or n_k_heads <= 0 or n_v_heads % n_k_heads != 0:
+                raise IntelligenceError(
+                    f"Fused GDN layer {layer_idx} invalid head counts n_k={n_k_heads}, n_v={n_v_heads}."
+                )
+            dk = int(self.cfg.get("linear_key_head_dim") or 0)
+            dv = int(self.cfg.get("linear_value_head_dim") or (int(wo_w.shape[1]) // n_v_heads))
+            if dk <= 0:
+                rem_qk = int(w_qkv.shape[0]) - n_v_heads * dv
+                if rem_qk <= 0 or rem_qk % (2 * n_k_heads) != 0:
+                    raise IntelligenceError(f"Fused GDN layer {layer_idx} cannot infer dk from qkv shape {w_qkv.shape}.")
+                dk = rem_qk // (2 * n_k_heads)
+            q_dim = n_k_heads * dk
+            k_dim = n_k_heads * dk
+            v_dim = n_v_heads * dv
+            if q_dim + k_dim + v_dim != int(w_qkv.shape[0]):
+                raise IntelligenceError(
+                    f"Fused GDN layer {layer_idx} qkv rows {w_qkv.shape[0]} != {q_dim}+{k_dim}+{v_dim}."
+                )
+            gd["gdn_fused"] = True
+            gd["gdn_heads"] = n_v_heads
+            gd["gdn_k_heads"] = n_k_heads
+            gd["gdn_dk"] = dk
+            gd["gdn_dv"] = dv
+            gd["gdn_qkv"] = _slot(w_qkv, "gdn.qkv")
+            gd["gdn_a"] = _slot(wa_w, "gdn.a")
+            gd["gdn_b"] = _slot(wb_w, "gdn.b")
+            gd["gdn_o"] = _slot(wo_w, "gdn.o")
+            if self._has_tensor(f"{pfx}.linear_attn.in_proj_z.weight"):
+                wz_w, _ = self._fetch_weight(f"{pfx}.linear_attn.in_proj_z.weight")
+                gd["gdn_z"] = _slot(wz_w, "gdn.z")
+            if self._has_tensor(f"{pfx}.linear_attn.A_log"):
+                a_log, _ = self._fetch_weight(f"{pfx}.linear_attn.A_log")
+                gd["gdn_a_log"] = np.ascontiguousarray(a_log, dtype=np.float32).ravel()
+            if self._has_tensor(f"{pfx}.linear_attn.dt_bias"):
+                dt_b, _ = self._fetch_weight(f"{pfx}.linear_attn.dt_bias")
+                gd["gdn_dt_bias"] = np.ascontiguousarray(dt_b, dtype=np.float32).ravel()
+            if self._has_tensor(f"{pfx}.linear_attn.norm.weight"):
+                nw, _ = self._fetch_weight(f"{pfx}.linear_attn.norm.weight")
+                gd["gdn_norm"] = np.ascontiguousarray(nw, dtype=np.float32).ravel()
+        else:
+            wq_w, _ = self._fetch_weight(f"{pfx}.linear_attn.q_proj.weight")
+            wk_w, _ = self._fetch_weight(f"{pfx}.linear_attn.k_proj.weight")
+            wv_w, _ = self._fetch_weight(f"{pfx}.linear_attn.v_proj.weight")
+            wa_w, _ = self._fetch_weight(f"{pfx}.linear_attn.a_proj.weight")
+            wb_w, _ = self._fetch_weight(f"{pfx}.linear_attn.b_proj.weight")
+            wo_w, _ = self._fetch_weight(o_name)
+            n_lin_heads = int(wa_w.shape[0])
+            if wq_w.shape[0] % n_lin_heads != 0 or wv_w.shape[0] % n_lin_heads != 0:
+                raise IntelligenceError(
+                    f"GDN layer {layer_idx} Q/V projections not divisible by n_lin_heads={n_lin_heads}."
+                )
+            gd["gdn_fused"] = False
+            gd["gdn_heads"] = n_lin_heads
+            gd["gdn_k_heads"] = n_lin_heads
+            gd["gdn_dk"] = int(wq_w.shape[0]) // n_lin_heads
+            gd["gdn_dv"] = int(wv_w.shape[0]) // n_lin_heads
+            gd["gdn_q"] = _slot(wq_w, "gdn.q")
+            gd["gdn_k"] = _slot(wk_w, "gdn.k")
+            gd["gdn_v"] = _slot(wv_w, "gdn.v")
+            gd["gdn_a"] = _slot(wa_w, "gdn.a")
+            gd["gdn_b"] = _slot(wb_w, "gdn.b")
+            gd["gdn_o"] = _slot(wo_w, "gdn.o")
+            if self._has_tensor(f"{pfx}.linear_attn.g_proj.weight"):
+                if slot_sink is not None:
+                    wg_w, _ = self._fetch_weight(f"{pfx}.linear_attn.g_proj.weight")
+                    gd["gdn_g"] = _slot(wg_w, "gdn.g")
+                else:
+                    gd["gdn_g"] = self._make_named_slot(
+                        f"{pfx}.linear_attn.g_proj.weight", pool_key=f"{self.repo_id}:{pfx}.gdn.g"
+                    )
+        if self._has_tensor(f"{pfx}.linear_attn.conv1d.weight"):
+            cw, _ = self._fetch_weight(f"{pfx}.linear_attn.conv1d.weight")
+            if cw.ndim == 3 and cw.shape[1] == 1:
+                cw = cw[:, 0, :]
+            gd["gdn_conv_w"] = np.ascontiguousarray(cw, dtype=np.float32)
+        return gd
+
+    def _exec_gdn_mixer(self, layer_idx: int, gd: Mapping[str, Any], h: np.ndarray) -> np.ndarray:
+        """Execute unfused or fused 2026 Qwen3.5/Qwen3.8 Gated DeltaNet with constant-size causal state."""
+        from adapters.intelligence.weight_store import realize_causal_conv1d_step, realize_gated_deltanet_step
+
+        seq_len = int(h.shape[0])
+        n_lh = int(gd["gdn_heads"])
+        n_kh = int(gd.get("gdn_k_heads", n_lh))
+        dk = int(gd["gdn_dk"])
+        dv = int(gd["gdn_dv"])
+        st = self._layer_states[layer_idx] if layer_idx < len(self._layer_states) else {}
+        gdn_state = st.get("gdn_state")
+        if gdn_state is None:
+            gdn_state = np.zeros((n_lh, dv, dk), dtype=np.float32)
+        conv_w = gd.get("gdn_conv_w")
+        conv_hist = st.get("gdn_conv_hist")
+        if conv_w is not None and conv_hist is None:
+            conv_hist = np.zeros((int(conv_w.shape[1]) - 1, int(conv_w.shape[0])), dtype=np.float32)
+
+        is_fused = bool(gd.get("gdn_fused", False))
+        a_all = gd["gdn_a"].linear_f32(h)
+        b_all = gd["gdn_b"].linear_f32(h)
+        if is_fused:
+            qkv_all = gd["gdn_qkv"].linear_f32(h)
+            z_all = gd["gdn_z"].linear_f32(h) if "gdn_z" in gd else None
+            g_all = None
+            q_dim = n_kh * dk
+            k_dim = n_kh * dk
+        else:
+            q_all = gd["gdn_q"].linear_f32(h)
+            k_all = gd["gdn_k"].linear_f32(h)
+            v_all = gd["gdn_v"].linear_f32(h)
+            g_all = gd["gdn_g"].linear_f32(h) if "gdn_g" in gd else None
+            z_all = None
+
+        a_log = gd.get("gdn_a_log")
+        dt_bias = gd.get("gdn_dt_bias")
+        gdn_norm = gd.get("gdn_norm")
+        k_rep_factor = n_lh // n_kh
+
+        outs = np.empty((seq_len, n_lh * dv), dtype=np.float32)
+        for t in range(seq_len):
+            if is_fused:
+                qkv_t = qkv_all[t]
+                if conv_w is not None and conv_hist is not None and int(conv_w.shape[0]) == qkv_t.size:
+                    qkv_t, conv_hist = realize_causal_conv1d_step(qkv_t, conv_w, conv_hist)
+                    q64 = qkv_t.astype(np.float64)
+                    qkv_t = (q64 / (1.0 + np.exp(-np.clip(q64, -60.0, 60.0)))).astype(np.float32)
+                qt = qkv_t[:q_dim]
+                kt = qkv_t[q_dim : q_dim + k_dim]
+                vt = qkv_t[q_dim + k_dim :]
+            else:
+                qt, kt, vt = q_all[t], k_all[t], v_all[t]
+                if conv_w is not None and conv_hist is not None:
+                    c_dim = int(conv_w.shape[0])
+                    if c_dim == qt.size + kt.size + vt.size:
+                        qkv_cat = np.concatenate([qt, kt, vt])
+                        qkv_conv, conv_hist = realize_causal_conv1d_step(qkv_cat, conv_w, conv_hist)
+                        qt = qkv_conv[: qt.size]
+                        kt = qkv_conv[qt.size : qt.size + kt.size]
+                        vt = qkv_conv[qt.size + kt.size :]
+                    elif c_dim == qt.size:
+                        qt, conv_hist = realize_causal_conv1d_step(qt, conv_w, conv_hist)
+
+            q_h = qt.reshape(n_kh, dk).astype(np.float64)
+            k_h = kt.reshape(n_kh, dk).astype(np.float64)
+            v_h = vt.reshape(n_lh, dv).astype(np.float64)
+            q_h = q_h / (np.linalg.norm(q_h, axis=-1, keepdims=True) + 1e-6)
+            k_h = k_h / (np.linalg.norm(k_h, axis=-1, keepdims=True) + 1e-6)
+            if k_rep_factor > 1:
+                q_h = np.repeat(q_h, k_rep_factor, axis=0)
+                k_h = np.repeat(k_h, k_rep_factor, axis=0)
+
+            a_t64 = a_all[t].astype(np.float64)
+            if a_log is not None:
+                a_in = a_t64 + (dt_bias.astype(np.float64) if dt_bias is not None else 0.0)
+                softplus_a = np.where(a_in > 30.0, a_in, np.log1p(np.exp(np.clip(a_in, -60.0, 30.0))))
+                g_dec = -np.exp(np.clip(a_log.astype(np.float64), -20.0, 20.0)) * softplus_a
+                alpha_t = np.exp(np.clip(g_dec, -60.0, 0.0)).astype(np.float32)
+            else:
+                alpha_t = (1.0 / (1.0 + np.exp(-np.clip(a_t64, -60.0, 60.0)))).astype(np.float32)
+            beta_t = (1.0 / (1.0 + np.exp(-np.clip(b_all[t].astype(np.float64), -60.0, 60.0)))).astype(np.float32)
+
+            y_h, gdn_state = realize_gated_deltanet_step(
+                q_h.astype(np.float32), k_h.astype(np.float32), v_h.astype(np.float32), alpha_t, beta_t, gdn_state
+            )
+            if gdn_norm is not None:
+                y_h = self._rms_norm(y_h, gdn_norm)
+            y_flat = y_h.reshape(-1)
+            if z_all is not None:
+                z64 = z_all[t].astype(np.float64)
+                y_flat = (y_flat.astype(np.float64) * (z64 / (1.0 + np.exp(-np.clip(z64, -60.0, 60.0))))).astype(
+                    np.float32
+                )
+            elif g_all is not None:
+                gate = (1.0 / (1.0 + np.exp(-np.clip(g_all[t].astype(np.float64), -60.0, 60.0)))).astype(np.float32)
+                y_flat = y_flat * gate
+            outs[t] = y_flat
+
+        if layer_idx < len(self._layer_states):
+            st["gdn_state"] = np.ascontiguousarray(gdn_state, dtype=np.float32)
+            if conv_hist is not None:
+                st["gdn_conv_hist"] = np.ascontiguousarray(conv_hist, dtype=np.float32)
+        return gd["gdn_o"].linear_f32(outs)
+
     def _load_dense_layer(self, layer_idx: int) -> dict[str, Any]:
         if layer_idx in self._dense_layers:
             return self._dense_layers[layer_idx]
@@ -1711,6 +1942,13 @@ class StreamingTransformerEngine:
                 f"{pfx}.linear_attn.v_proj.weight",
                 f"{pfx}.linear_attn.a_proj.weight",
                 f"{pfx}.linear_attn.b_proj.weight",
+                f"{pfx}.linear_attn.in_proj_qkv.weight",
+                f"{pfx}.linear_attn.in_proj_a.weight",
+                f"{pfx}.linear_attn.in_proj_b.weight",
+                f"{pfx}.linear_attn.in_proj_z.weight",
+                f"{pfx}.linear_attn.A_log",
+                f"{pfx}.linear_attn.dt_bias",
+                f"{pfx}.linear_attn.norm.weight",
                 f"{pfx}.linear_attn.o_proj.weight",
                 f"{pfx}.linear_attn.out_proj.weight",
                 f"{pfx}.linear_attn.g_proj.weight",
@@ -1775,38 +2013,7 @@ class StreamingTransformerEngine:
                 if self._has_tensor(b_full):
                     ld[b_short], _ = self._fetch_weight(b_full)
         elif mixer == "gdn":
-            o_name = (
-                f"{pfx}.linear_attn.o_proj.weight"
-                if self._has_tensor(f"{pfx}.linear_attn.o_proj.weight")
-                else f"{pfx}.linear_attn.out_proj.weight"
-            )
-            wq_w, _ = self._fetch_weight(f"{pfx}.linear_attn.q_proj.weight")
-            wk_w, _ = self._fetch_weight(f"{pfx}.linear_attn.k_proj.weight")
-            wv_w, _ = self._fetch_weight(f"{pfx}.linear_attn.v_proj.weight")
-            wa_w, _ = self._fetch_weight(f"{pfx}.linear_attn.a_proj.weight")
-            wb_w, _ = self._fetch_weight(f"{pfx}.linear_attn.b_proj.weight")
-            wo_w, _ = self._fetch_weight(o_name)
-            n_lin_heads = int(wa_w.shape[0])
-            if wq_w.shape[0] % n_lin_heads != 0 or wv_w.shape[0] % n_lin_heads != 0:
-                raise IntelligenceError(f"GDN layer {layer_idx} Q/V projections not divisible by n_lin_heads={n_lin_heads}.")
-            ld["gdn_heads"] = n_lin_heads
-            ld["gdn_dk"] = int(wq_w.shape[0]) // n_lin_heads
-            ld["gdn_dv"] = int(wv_w.shape[0]) // n_lin_heads
-            ld["gdn_q"] = self._make_slot(wq_w, pool_key=f"{self.repo_id}:{pfx}.gdn.q")
-            ld["gdn_k"] = self._make_slot(wk_w, pool_key=f"{self.repo_id}:{pfx}.gdn.k")
-            ld["gdn_v"] = self._make_slot(wv_w, pool_key=f"{self.repo_id}:{pfx}.gdn.v")
-            ld["gdn_a"] = self._make_slot(wa_w, pool_key=f"{self.repo_id}:{pfx}.gdn.a")
-            ld["gdn_b"] = self._make_slot(wb_w, pool_key=f"{self.repo_id}:{pfx}.gdn.b")
-            ld["gdn_o"] = self._make_slot(wo_w, pool_key=f"{self.repo_id}:{pfx}.gdn.o")
-            if self._has_tensor(f"{pfx}.linear_attn.g_proj.weight"):
-                ld["gdn_g"] = self._make_named_slot(
-                    f"{pfx}.linear_attn.g_proj.weight", pool_key=f"{self.repo_id}:{pfx}.gdn.g"
-                )
-            if self._has_tensor(f"{pfx}.linear_attn.conv1d.weight"):
-                cw, _ = self._fetch_weight(f"{pfx}.linear_attn.conv1d.weight")
-                if cw.ndim == 3 and cw.shape[1] == 1:
-                    cw = cw[:, 0, :]
-                ld["gdn_conv_w"] = np.ascontiguousarray(cw, dtype=np.float32)
+            ld.update(self._load_gdn_weights(layer_idx, pfx))
         elif mixer == "shortconv":
             sc_pfx = f"{pfx}.conv" if self._has_tensor(f"{pfx}.conv.in_proj.weight") else f"{pfx}.shortconv"
             w_in, _ = self._fetch_weight(f"{sc_pfx}.in_proj.weight")
@@ -1902,7 +2109,6 @@ class StreamingTransformerEngine:
     ) -> np.ndarray:
         from adapters.intelligence.weight_store import (
             realize_causal_conv1d_step,
-            realize_gated_deltanet_step,
             realize_shortconv_step,
         )
 
@@ -1974,55 +2180,7 @@ class StreamingTransformerEngine:
             return ld["wo"].linear_f32(np.concatenate(attn_heads, axis=-1))
 
         if mixer == "gdn":
-            n_lh = int(ld["gdn_heads"])
-            dk = int(ld["gdn_dk"])
-            dv = int(ld["gdn_dv"])
-            gdn_state = st.get("gdn_state")
-            if gdn_state is None:
-                gdn_state = np.zeros((n_lh, dv, dk), dtype=np.float32)
-            conv_w = ld.get("gdn_conv_w")
-            conv_hist = st.get("gdn_conv_hist")
-            if conv_w is not None and conv_hist is None:
-                conv_hist = np.zeros((int(conv_w.shape[1]) - 1, int(conv_w.shape[0])), dtype=np.float32)
-
-            q_all = ld["gdn_q"].linear_f32(h)
-            k_all = ld["gdn_k"].linear_f32(h)
-            v_all = ld["gdn_v"].linear_f32(h)
-            a_all = ld["gdn_a"].linear_f32(h)
-            b_all = ld["gdn_b"].linear_f32(h)
-            g_all = ld["gdn_g"].linear_f32(h) if "gdn_g" in ld else None
-
-            outs = np.empty((seq_len, n_lh * dv), dtype=np.float32)
-            for t in range(seq_len):
-                qt, kt, vt = q_all[t], k_all[t], v_all[t]
-                if conv_w is not None and conv_hist is not None:
-                    c_dim = int(conv_w.shape[0])
-                    if c_dim == qt.size + kt.size + vt.size:
-                        qkv_cat = np.concatenate([qt, kt, vt])
-                        qkv_conv, conv_hist = realize_causal_conv1d_step(qkv_cat, conv_w, conv_hist)
-                        qt = qkv_conv[: qt.size]
-                        kt = qkv_conv[qt.size : qt.size + kt.size]
-                        vt = qkv_conv[qt.size + kt.size :]
-                    elif c_dim == qt.size:
-                        qt, conv_hist = realize_causal_conv1d_step(qt, conv_w, conv_hist)
-                q_h = qt.reshape(n_lh, dk).astype(np.float64)
-                k_h = kt.reshape(n_lh, dk).astype(np.float64)
-                v_h = vt.reshape(n_lh, dv).astype(np.float64)
-                q_h = (q_h / (np.linalg.norm(q_h, axis=-1, keepdims=True) + 1e-6)).astype(np.float32)
-                k_h = (k_h / (np.linalg.norm(k_h, axis=-1, keepdims=True) + 1e-6)).astype(np.float32)
-                alpha_t = (1.0 / (1.0 + np.exp(-np.clip(a_all[t].astype(np.float64), -60.0, 60.0)))).astype(np.float32)
-                beta_t = (1.0 / (1.0 + np.exp(-np.clip(b_all[t].astype(np.float64), -60.0, 60.0)))).astype(np.float32)
-                y_h, gdn_state = realize_gated_deltanet_step(q_h, k_h, v_h.astype(np.float32), alpha_t, beta_t, gdn_state)
-                y_flat = y_h.reshape(-1)
-                if g_all is not None:
-                    gate = (1.0 / (1.0 + np.exp(-np.clip(g_all[t].astype(np.float64), -60.0, 60.0)))).astype(np.float32)
-                    y_flat = y_flat * gate
-                outs[t] = y_flat
-
-            st["gdn_state"] = np.ascontiguousarray(gdn_state, dtype=np.float32)
-            if conv_hist is not None:
-                st["gdn_conv_hist"] = np.ascontiguousarray(conv_hist, dtype=np.float32)
-            return ld["gdn_o"].linear_f32(outs)
+            return self._exec_gdn_mixer(layer_idx, ld, h)
 
         if mixer == "shortconv":
             conv_w = ld["sc_conv_w"]
@@ -2574,76 +2732,138 @@ class StreamingTransformerEngine:
 
         for l_idx in range(min(n_layers, self.n_layers_total)):
             pfx = f"{self._model_prefix}layers.{l_idx}"
-            base_names = [
-                f"{pfx}.input_layernorm.weight",
-                f"{pfx}.post_attention_layernorm.weight",
-                f"{pfx}.self_attn.q_proj.weight",
-                f"{pfx}.self_attn.k_proj.weight",
-                f"{pfx}.self_attn.v_proj.weight",
-                f"{pfx}.self_attn.o_proj.weight",
-                f"{pfx}.mlp.gate.weight",
-            ]
-            if self._has_tensor(f"{pfx}.self_attn.q_norm.weight"):
-                base_names.append(f"{pfx}.self_attn.q_norm.weight")
-            if self._has_tensor(f"{pfx}.self_attn.k_norm.weight"):
-                base_names.append(f"{pfx}.self_attn.k_norm.weight")
+            mixer = self.layer_types[l_idx] if l_idx < len(self.layer_types) else self._resolve_layer_type(l_idx)
+            attn_norm_name = f"{pfx}.input_layernorm.weight"
+            ffn_norm_name = f"{pfx}.post_attention_layernorm.weight"
+            base_names: list[str] = [f"{pfx}.mlp.gate.weight"]
+            for opt_n in (attn_norm_name, ffn_norm_name):
+                if self._has_tensor(opt_n):
+                    base_names.append(opt_n)
+            if mixer == "gdn":
+                for cand in (
+                    f"{pfx}.linear_attn.in_proj_qkv.weight",
+                    f"{pfx}.linear_attn.in_proj_a.weight",
+                    f"{pfx}.linear_attn.in_proj_b.weight",
+                    f"{pfx}.linear_attn.in_proj_z.weight",
+                    f"{pfx}.linear_attn.A_log",
+                    f"{pfx}.linear_attn.dt_bias",
+                    f"{pfx}.linear_attn.conv1d.weight",
+                    f"{pfx}.linear_attn.norm.weight",
+                    f"{pfx}.linear_attn.out_proj.weight",
+                    f"{pfx}.linear_attn.o_proj.weight",
+                    f"{pfx}.linear_attn.q_proj.weight",
+                    f"{pfx}.linear_attn.k_proj.weight",
+                    f"{pfx}.linear_attn.v_proj.weight",
+                    f"{pfx}.linear_attn.a_proj.weight",
+                    f"{pfx}.linear_attn.b_proj.weight",
+                ):
+                    if self._has_tensor(cand):
+                        base_names.append(cand)
+            else:
+                base_names.extend(
+                    [
+                        f"{pfx}.self_attn.q_proj.weight",
+                        f"{pfx}.self_attn.k_proj.weight",
+                        f"{pfx}.self_attn.v_proj.weight",
+                        f"{pfx}.self_attn.o_proj.weight",
+                    ]
+                )
+                if self._has_tensor(f"{pfx}.self_attn.q_norm.weight"):
+                    base_names.append(f"{pfx}.self_attn.q_norm.weight")
+                if self._has_tensor(f"{pfx}.self_attn.k_norm.weight"):
+                    base_names.append(f"{pfx}.self_attn.k_norm.weight")
+
+            has_shared_exp = (
+                self._has_tensor(f"{pfx}.mlp.shared_expert.gate_proj.weight")
+                and self._has_tensor(f"{pfx}.mlp.shared_expert.up_proj.weight")
+                and self._has_tensor(f"{pfx}.mlp.shared_expert.down_proj.weight")
+            )
+            if has_shared_exp:
+                base_names.extend(
+                    [
+                        f"{pfx}.mlp.shared_expert.gate_proj.weight",
+                        f"{pfx}.mlp.shared_expert.up_proj.weight",
+                        f"{pfx}.mlp.shared_expert.down_proj.weight",
+                    ]
+                )
+                if self._has_tensor(f"{pfx}.mlp.shared_expert_gate.weight"):
+                    base_names.append(f"{pfx}.mlp.shared_expert_gate.weight")
+
             self._prefetch_tensors(base_names, max_workers=4)
 
-            attn_norm, _ = self._fetch_weight(f"{pfx}.input_layernorm.weight")
-            ffn_norm, _ = self._fetch_weight(f"{pfx}.post_attention_layernorm.weight")
-            wq, _ = self._fetch_weight(f"{pfx}.self_attn.q_proj.weight")
-            wk, _ = self._fetch_weight(f"{pfx}.self_attn.k_proj.weight")
-            wv, _ = self._fetch_weight(f"{pfx}.self_attn.v_proj.weight")
-            wo, _ = self._fetch_weight(f"{pfx}.self_attn.o_proj.weight")
-            router_w, _ = self._fetch_weight(f"{pfx}.mlp.gate.weight")
+            if self._has_tensor(attn_norm_name):
+                attn_norm, _ = self._fetch_weight(attn_norm_name)
+            elif self._has_tensor(f"{pfx}.attn_hyper_connection.hc_norm.weight"):
+                hc_n, _ = self._fetch_weight(f"{pfx}.attn_hyper_connection.hc_norm.weight")
+                attn_norm = np.ascontiguousarray(hc_n[: self.hidden_size], dtype=np.float32)
+            else:
+                attn_norm = np.ones(self.hidden_size, dtype=np.float32)
 
-            q_norm = self._fetch_weight(f"{pfx}.self_attn.q_norm.weight")[0] if self._has_tensor(f"{pfx}.self_attn.q_norm.weight") else None
-            k_norm = self._fetch_weight(f"{pfx}.self_attn.k_norm.weight")[0] if self._has_tensor(f"{pfx}.self_attn.k_norm.weight") else None
+            if self._has_tensor(ffn_norm_name):
+                ffn_norm, _ = self._fetch_weight(ffn_norm_name)
+            elif self._has_tensor(f"{pfx}.mlp_hyper_connection.hc_norm.weight"):
+                hc_fn, _ = self._fetch_weight(f"{pfx}.mlp_hyper_connection.hc_norm.weight")
+                ffn_norm = np.ascontiguousarray(hc_fn[: self.hidden_size], dtype=np.float32)
+            else:
+                ffn_norm = np.ones(self.hidden_size, dtype=np.float32)
+
+            router_w, _ = self._fetch_weight(f"{pfx}.mlp.gate.weight")
 
             layer_slots: list[Any] = []
             try:
-                if self.vram_pool is not None:
-                    wq_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.q", wq, quant_mode=self.weight_quant_mode)
-                    wk_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.k", wk, quant_mode=self.weight_quant_mode)
-                    wv_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.v", wv, quant_mode=self.weight_quant_mode)
-                    wo_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.o", wo, quant_mode=self.weight_quant_mode)
-                else:
-                    wq_s = _LinearWeightSlot(wq, use_cuda=self.use_cuda)
-                    wk_s = _LinearWeightSlot(wk, use_cuda=self.use_cuda)
-                    wv_s = _LinearWeightSlot(wv, use_cuda=self.use_cuda)
-                    wo_s = _LinearWeightSlot(wo, use_cuda=self.use_cuda)
-                layer_slots.extend([wq_s, wk_s, wv_s, wo_s])
-                cuda_used = cuda_used or wq_s.on_gpu
-
                 h = self._rms_norm(x, attn_norm)
-                q = wq_s.linear_f32(h).reshape(seq_len, self.n_heads, self.head_dim)
-                k = wk_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
-                v = wv_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
-
-                if q_norm is not None and k_norm is not None:
-                    if q_norm.shape[0] == self.head_dim:
-                        q = self._rms_norm(q.reshape(-1, self.head_dim), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
-                        k = self._rms_norm(k.reshape(-1, self.head_dim), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                if mixer == "gdn":
+                    gd = self._load_gdn_weights(l_idx, pfx, slot_sink=layer_slots)
+                    cuda_used = cuda_used or any(getattr(s, "on_gpu", False) for s in layer_slots)
+                    x = x + self._exec_gdn_mixer(l_idx, gd, h)
+                else:
+                    wq, _ = self._fetch_weight(f"{pfx}.self_attn.q_proj.weight")
+                    wk, _ = self._fetch_weight(f"{pfx}.self_attn.k_proj.weight")
+                    wv, _ = self._fetch_weight(f"{pfx}.self_attn.v_proj.weight")
+                    wo, _ = self._fetch_weight(f"{pfx}.self_attn.o_proj.weight")
+                    q_norm = self._fetch_weight(f"{pfx}.self_attn.q_norm.weight")[0] if self._has_tensor(f"{pfx}.self_attn.q_norm.weight") else None
+                    k_norm = self._fetch_weight(f"{pfx}.self_attn.k_norm.weight")[0] if self._has_tensor(f"{pfx}.self_attn.k_norm.weight") else None
+                    if self.vram_pool is not None:
+                        wq_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.q", wq, quant_mode=self.weight_quant_mode)
+                        wk_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.k", wk, quant_mode=self.weight_quant_mode)
+                        wv_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.v", wv, quant_mode=self.weight_quant_mode)
+                        wo_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.o", wo, quant_mode=self.weight_quant_mode)
                     else:
-                        # OLMoE applies full-width QK norm before reshape
-                        q = self._rms_norm(q.reshape(seq_len, -1), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
-                        k = self._rms_norm(k.reshape(seq_len, -1), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                        wq_s = _LinearWeightSlot(wq, use_cuda=self.use_cuda)
+                        wk_s = _LinearWeightSlot(wk, use_cuda=self.use_cuda)
+                        wv_s = _LinearWeightSlot(wv, use_cuda=self.use_cuda)
+                        wo_s = _LinearWeightSlot(wo, use_cuda=self.use_cuda)
+                    layer_slots.extend([wq_s, wk_s, wv_s, wo_s])
+                    cuda_used = cuda_used or wq_s.on_gpu
 
-                q = apply_rotary_emb(q, positions, theta=self.rope_theta)
-                k = apply_rotary_emb(k, positions, theta=self.rope_theta)
+                    q = wq_s.linear_f32(h).reshape(seq_len, self.n_heads, self.head_dim)
+                    k = wk_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                    v = wv_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
-                kv_groups = self.n_heads // self.n_kv_heads
-                k_rep = np.repeat(k, kv_groups, axis=1) if kv_groups > 1 else k
-                v_rep = np.repeat(v, kv_groups, axis=1) if kv_groups > 1 else v
+                    if q_norm is not None and k_norm is not None:
+                        if q_norm.shape[0] == self.head_dim:
+                            q = self._rms_norm(q.reshape(-1, self.head_dim), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
+                            k = self._rms_norm(k.reshape(-1, self.head_dim), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                        else:
+                            # OLMoE applies full-width QK norm before reshape
+                            q = self._rms_norm(q.reshape(seq_len, -1), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
+                            k = self._rms_norm(k.reshape(seq_len, -1), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
-                scale = 1.0 / math.sqrt(self.head_dim)
-                causal = np.triu(np.full((seq_len, seq_len), -1e30, dtype=np.float64), k=1)
-                attn_heads: list[np.ndarray] = []
-                for hd in range(self.n_heads):
-                    scores = (q[:, hd, :].astype(np.float64) @ k_rep[:, hd, :].astype(np.float64).T) * scale + causal
-                    st = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
-                    attn_heads.append(st.normalize().astype(np.float32))
-                x = x + wo_s.linear_f32(np.concatenate(attn_heads, axis=-1))
+                    q = apply_rotary_emb(q, positions, theta=self.rope_theta)
+                    k = apply_rotary_emb(k, positions, theta=self.rope_theta)
+
+                    kv_groups = self.n_heads // self.n_kv_heads
+                    k_rep = np.repeat(k, kv_groups, axis=1) if kv_groups > 1 else k
+                    v_rep = np.repeat(v, kv_groups, axis=1) if kv_groups > 1 else v
+
+                    scale = 1.0 / math.sqrt(self.head_dim)
+                    causal = np.triu(np.full((seq_len, seq_len), -1e30, dtype=np.float64), k=1)
+                    attn_heads: list[np.ndarray] = []
+                    for hd in range(self.n_heads):
+                        scores = (q[:, hd, :].astype(np.float64) @ k_rep[:, hd, :].astype(np.float64).T) * scale + causal
+                        st = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
+                        attn_heads.append(st.normalize().astype(np.float32))
+                    x = x + wo_s.linear_f32(np.concatenate(attn_heads, axis=-1))
 
                 # Router gate -> select ONLY Top-K active experts per token!
                 h_mlp = self._rms_norm(x, ffn_norm)
@@ -2751,6 +2971,41 @@ class StreamingTransformerEngine:
                             )
                             moe_ref64[t] += we * ref_e[0]
 
+                if has_shared_exp:
+                    sg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.gate_proj.weight")
+                    su, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.up_proj.weight")
+                    sd, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.down_proj.weight")
+                    if self.vram_pool is not None:
+                        sg_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.gate", sg, quant_mode=self.weight_quant_mode)
+                        su_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.up", su, quant_mode=self.weight_quant_mode)
+                        sd_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.down", sd, quant_mode=self.weight_quant_mode)
+                    else:
+                        sg_s = _LinearWeightSlot(sg, use_cuda=self.use_cuda)
+                        su_s = _LinearWeightSlot(su, use_cuda=self.use_cuda)
+                        sd_s = _LinearWeightSlot(sd, use_cuda=self.use_cuda)
+                    layer_slots.extend([sg_s, su_s, sd_s])
+                    g_sh = sg_s.linear_f32(h_mlp).astype(np.float64)
+                    silu_sh = (g_sh / (1.0 + np.exp(-np.clip(g_sh, -60.0, 60.0)))).astype(np.float32)
+                    y_sh = sd_s.linear_f32(silu_sh * su_s.linear_f32(h_mlp)).astype(np.float64)
+                    if self._has_tensor(f"{pfx}.mlp.shared_expert_gate.weight"):
+                        w_shg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert_gate.weight")
+                        gate_sh = h_mlp.astype(np.float64) @ w_shg.astype(np.float64).T
+                        gate_sig = 1.0 / (1.0 + np.exp(-np.clip(gate_sh, -60.0, 60.0)))
+                        y_sh = y_sh * gate_sig
+                    else:
+                        gate_sig = None
+                    moe_out = moe_out + y_sh
+                    if moe_ref64 is not None:
+                        ref_sh = swiglu_mlp(
+                            h_mlp.astype(np.float64),
+                            sg.astype(np.float64),
+                            su.astype(np.float64),
+                            sd.astype(np.float64),
+                        )
+                        if gate_sig is not None:
+                            ref_sh = ref_sh * gate_sig
+                        moe_ref64 = moe_ref64 + ref_sh
+
                 if moe_ref64 is not None:
                     layer0_f64_max_diff = float(np.max(np.abs(moe_out - moe_ref64)))
 
@@ -2770,7 +3025,9 @@ class StreamingTransformerEngine:
                     "experts_fetched": len(active_experts),
                     "experts_total": num_experts,
                     "fused_3d": is_fused_3d,
+                    "has_shared_expert": has_shared_exp,
                     "layer": l_idx,
+                    "mixer": mixer,
                     "output_l2_norm": round(float(np.linalg.norm(x)), 6),
                 }
             )

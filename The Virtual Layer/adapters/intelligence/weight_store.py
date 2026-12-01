@@ -708,7 +708,17 @@ class UniversalHttpWeightProvider:
         return self.mem.has_tensor(name)
 
     def prefetch_tensors(self, names: Sequence[str], *, max_workers: int = 4) -> None:
-        self.mem.prefetch_tensors(names, max_workers=max_workers)
+        expanded: list[str] = []
+        seen: set[str] = set()
+        for n in names:
+            if n not in seen:
+                expanded.append(n)
+                seen.add(n)
+            sc = self._find_scale_tensor_name(n)
+            if sc is not None and sc not in seen:
+                expanded.append(sc)
+                seen.add(sc)
+        self.mem.prefetch_tensors(expanded, max_workers=max_workers)
 
     def _find_scale_tensor_name(self, name: str) -> str | None:
         candidates = [f"{name}_scale_inv", f"{name}_scale"]
@@ -1208,18 +1218,48 @@ def _rational_upper_bound(val: float, *, scale: int = 1_000_000_000) -> tuple[in
     return num // g, scale // g
 
 
+def compute_activation_weighted_error(
+    matrix: np.ndarray,
+    op: StructuralLinearOperator,
+    activation_cov: np.ndarray,
+) -> float:
+    r"""Compute exact relative output error over an activation second-moment matrix $\Sigma_X = \mathbb{E}[x x^\top]$:
+    $$\varepsilon_{\text{act}} = \frac{\|(W - \hat{W})\Sigma_X^{1/2}\|_F}{\max(\|W \Sigma_X^{1/2}\|_F, 10^{-12})}
+      = \sqrt{\frac{\operatorname{tr}\bigl((W - \hat{W})\Sigma_X (W - \hat{W})^\top\bigr)}{\max(\operatorname{tr}(W \Sigma_X W^\top), 10^{-24})}}.$$
+    """
+    w64 = np.asarray(matrix, dtype=np.float64)
+    cov64 = np.asarray(activation_cov, dtype=np.float64)
+    if w64.ndim != 2 or cov64.shape != (w64.shape[1], w64.shape[1]):
+        raise IntelligenceError("activation_cov must have shape [cols, cols] matching matrix.")
+    if not (np.isfinite(w64).all() and np.isfinite(cov64).all()):
+        raise IntelligenceError("Non-finite input to compute_activation_weighted_error.")
+    cov_sym = 0.5 * (cov64 + cov64.T)
+    eigvals, eigvecs = np.linalg.eigh(cov_sym)
+    rt = np.sqrt(np.maximum(eigvals, 0.0))
+    l0 = (eigvecs * rt[None, :]) @ eigvecs.T
+    w_hat = op.materialize_dense().astype(np.float64)
+    num = float(np.linalg.norm((w64 - w_hat) @ l0, ord="fro"))
+    den = float(np.linalg.norm(w64 @ l0, ord="fro"))
+    return num / max(den, 1e-12)
+
+
 def compile_structural_operator_from_matrix(
     matrix: np.ndarray,
     *,
     max_rank: int = 16,
     max_sparse_outliers: int = 64,
     include_diag: bool = True,
+    activation_cov: np.ndarray | None = None,
+    ridge: float = 1e-4,
 ) -> tuple[StructuralLinearOperator, float, float]:
     r"""Compile a dense 2D matrix $W \in \mathbb{R}^{M \times N}$ into a certified `StructuralLinearOperator`:
     $$\hat{W} = \operatorname{diag}(d) + U V^\top + \Delta, \qquad
       \varepsilon_{\text{Frob}} = \|W - \hat{W}\|_F, \quad
       \varepsilon_{\text{rel}} = \frac{\varepsilon_{\text{Frob}}}{\max(\|W\|_F, 10^{-12})}.$$
-    Returns `(operator, frob_err, rel_frob_err)` where `frob_err` includes FP32 factor rounding!
+    When `activation_cov` ($\Sigma_X = \frac{1}{T}\sum_t x_t x_t^\top \succeq 0$) is provided, performs
+    **activation-weighted optimal SVD** ($R L \approx U_k S_k V_k^\top$ with $L = (\Sigma_X + \delta I)^{1/2}$),
+    minimizing $\mathbb{E}[\|(W - \hat{W}) x\|_2^2]$ directly on the model's activation manifold while STILL
+    certifying the exact worst-case Frobenius bound `(frob_err, rel_frob_err)`!
     """
     w64 = np.asarray(matrix, dtype=np.float64)
     if w64.ndim != 2 or w64.shape[0] < 1 or w64.shape[1] < 1:
@@ -1230,8 +1270,25 @@ def compile_structural_operator_from_matrix(
         raise IntelligenceError("max_rank must be an integer >= 0.")
     if isinstance(max_sparse_outliers, bool) or not isinstance(max_sparse_outliers, int) or max_sparse_outliers < 0:
         raise IntelligenceError("max_sparse_outliers must be an integer >= 0.")
+    if not math.isfinite(float(ridge)) or float(ridge) < 0.0:
+        raise IntelligenceError("ridge must be finite and >= 0.")
 
     rows, cols = int(w64.shape[0]), int(w64.shape[1])
+    l_mat: np.ndarray | None = None
+    l_inv: np.ndarray | None = None
+    if activation_cov is not None:
+        cov64 = np.asarray(activation_cov, dtype=np.float64)
+        if cov64.shape != (cols, cols) or not np.isfinite(cov64).all():
+            raise IntelligenceError(f"activation_cov must be finite shape ({cols}, {cols}), got {cov64.shape}.")
+        cov_sym = 0.5 * (cov64 + cov64.T)
+        eigvals, eigvecs = np.linalg.eigh(cov_sym)
+        pos_eigs = np.maximum(eigvals, 0.0)
+        mean_var = float(np.mean(pos_eigs))
+        delta = max(float(ridge) * max(mean_var, 1e-12), 1e-12)
+        rt = np.sqrt(pos_eigs + delta)
+        l_mat = (eigvecs * rt[None, :]) @ eigvecs.T
+        l_inv = (eigvecs * (1.0 / rt)[None, :]) @ eigvecs.T
+
     rem = w64.copy()
     diag_f32: np.ndarray | None = None
     if include_diag:
@@ -1244,29 +1301,67 @@ def compile_structural_operator_from_matrix(
     v_mat: np.ndarray | None = None
     eff_max_rank = min(max_rank, rows, cols)
     if eff_max_rank > 0:
-        u_svd, s_svd, vt_svd = np.linalg.svd(rem, full_matrices=False)
-        keep = int(np.sum(s_svd[:eff_max_rank] > 1e-12))
-        if keep > 0:
-            rt_s = np.sqrt(s_svd[:keep])
-            u_mat = np.ascontiguousarray((u_svd[:, :keep] * rt_s[None, :]).astype(np.float32))
-            v_mat = np.ascontiguousarray((vt_svd[:keep, :].T * rt_s[None, :]).astype(np.float32))
-            rem = rem - (u_mat.astype(np.float64) @ v_mat.astype(np.float64).T)
+        if l_mat is not None and l_inv is not None:
+            u_svd, s_svd, vt_svd = np.linalg.svd(rem @ l_mat, full_matrices=False)
+            keep = int(np.sum(s_svd[:eff_max_rank] > 1e-12))
+            if keep > 0:
+                rt_s = np.sqrt(s_svd[:keep])
+                u_mat = np.ascontiguousarray((u_svd[:, :keep] * rt_s[None, :]).astype(np.float32))
+                v_weighted = l_inv @ (vt_svd[:keep, :].T * rt_s[None, :])
+                v_mat = np.ascontiguousarray(v_weighted.astype(np.float32))
+                rem = rem - (u_mat.astype(np.float64) @ v_mat.astype(np.float64).T)
+        else:
+            u_svd, s_svd, vt_svd = np.linalg.svd(rem, full_matrices=False)
+            keep = int(np.sum(s_svd[:eff_max_rank] > 1e-12))
+            if keep > 0:
+                rt_s = np.sqrt(s_svd[:keep])
+                u_mat = np.ascontiguousarray((u_svd[:, :keep] * rt_s[None, :]).astype(np.float32))
+                v_mat = np.ascontiguousarray((vt_svd[:keep, :].T * rt_s[None, :]).astype(np.float32))
+                rem = rem - (u_mat.astype(np.float64) @ v_mat.astype(np.float64).T)
 
     sparse_delta: list[tuple[int, int, float]] = []
     eff_sparse = min(max_sparse_outliers, rows * cols)
     if eff_sparse > 0:
-        flat_abs = np.abs(rem).ravel()
-        if float(np.max(flat_abs)) > 1e-9:
-            if eff_sparse < flat_abs.size:
-                top_idx = np.argpartition(-flat_abs, eff_sparse - 1)[:eff_sparse]
-                top_idx = top_idx[np.argsort(-flat_abs[top_idx])]
-            else:
-                top_idx = np.argsort(-flat_abs)
-            for idx_flat in top_idx:
-                r_i, c_j = divmod(int(idx_flat), cols)
-                val = float(np.float32(rem[r_i, c_j]))
-                if abs(val) > 1e-9:
-                    sparse_delta.append((r_i, c_j, val))
+        if activation_cov is not None and l_mat is not None:
+            # Exact greedy coordinate descent in the Sigma_X metric:
+            # Delta_ij* = (E @ Sigma_X)_ij / Sigma_X_jj strictly minimizes ||(E - Delta) L||_F^2
+            # and NEVER destroys orthogonality when E @ Sigma_X ~ 0!
+            cov_reg = l_mat @ l_mat.T
+            diag_cov = np.maximum(np.diag(cov_reg), 1e-12)
+            e_cov = rem @ cov_reg  # [rows, cols]
+            chosen: dict[tuple[int, int], float] = {}
+            base_energy = float(np.sum(e_cov * rem))
+            tol_gain = 1e-12 * max(base_energy, 1.0)
+            for _ in range(eff_sparse):
+                gains = (e_cov * e_cov) / diag_cov[None, :]
+                best_flat = int(np.argmax(gains))
+                best_gain = float(gains.ravel()[best_flat])
+                if best_gain <= tol_gain:
+                    break
+                r_i, c_j = divmod(best_flat, cols)
+                step_val = float(np.float32(e_cov[r_i, c_j] / diag_cov[c_j]))
+                if abs(step_val) <= 1e-9:
+                    break
+                rem[r_i, c_j] -= step_val
+                e_cov[r_i, :] -= step_val * cov_reg[c_j, :]
+                chosen[(r_i, c_j)] = chosen.get((r_i, c_j), 0.0) + step_val
+            for (r_i, c_j), val in sorted(chosen.items()):
+                v32 = float(np.float32(val))
+                if abs(v32) > 1e-9:
+                    sparse_delta.append((r_i, c_j, v32))
+        else:
+            flat_abs = np.abs(rem).ravel()
+            if float(np.max(flat_abs)) > 1e-9:
+                if eff_sparse < flat_abs.size:
+                    top_idx = np.argpartition(-flat_abs, eff_sparse - 1)[:eff_sparse]
+                    top_idx = top_idx[np.argsort(-flat_abs[top_idx])]
+                else:
+                    top_idx = np.argsort(-flat_abs)
+                for idx_flat in top_idx:
+                    r_i, c_j = divmod(int(idx_flat), cols)
+                    val = float(np.float32(rem[r_i, c_j]))
+                    if abs(val) > 1e-9:
+                        sparse_delta.append((r_i, c_j, val))
 
     op = StructuralLinearOperator(
         rows=rows,
@@ -1463,9 +1558,15 @@ def compile_procedural_genome_from_weights(
     include_diag: bool = True,
     max_rel_frob_error: float | None = None,
     keep_dense_names: Sequence[str] = (),
+    activation_covs: Mapping[str, np.ndarray] | None = None,
+    ridge: float = 1e-4,
 ) -> ProceduralModelGenome:
     """Compile any model weight dictionary (including live streamed teacher weights!) into a certified
     `ProceduralModelGenome` (`vl.procedural-model-genome.v1`).
+
+    When `activation_covs` maps tensor names to observed activation second-moment matrices $\\Sigma_X$,
+    compiles optimal activation-weighted low-rank factors while STILL certifying the exact worst-case
+    Frobenius error enclosure for cross-language `audit.py` & `audit.mjs` verification!
 
     Refuses honestly (`IntelligenceError`) if `max_rel_frob_error` is specified and cannot be met
     within the declared `(max_rank, max_sparse_outliers)` budget!
@@ -1473,6 +1574,7 @@ def compile_procedural_genome_from_weights(
     if not weights_map:
         raise IntelligenceError("compile_procedural_genome_from_weights requires non-empty weights_map.")
     keep_set = set(keep_dense_names)
+    cov_map = activation_covs or {}
     operators: dict[str, StructuralLinearOperator] = {}
     vectors: dict[str, np.ndarray] = {}
     records: list[ProceduralTensorRecord] = []
@@ -1488,6 +1590,8 @@ def compile_procedural_genome_from_weights(
                 max_rank=max_rank,
                 max_sparse_outliers=max_sparse_outliers,
                 include_diag=include_diag,
+                activation_cov=cov_map.get(name),
+                ridge=ridge,
             )
             if max_rel_frob_error is not None and rel_err > float(max_rel_frob_error):
                 raise IntelligenceError(
