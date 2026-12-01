@@ -712,10 +712,286 @@ __global__ void kernel_linear_tiled_i8(
     }
 }
 
+// Register-packed 3-instruction branch-free OCP FP4 E2M1 decode (0 memory/constant-cache stalls!):
+// Positive magnitudes * 2 = {0, 1, 2, 3, 4, 6, 8, 12} packed in nibbles 0..7 of 0xC8643210u.
+__device__ __forceinline__ float decode_fp4_e2m1_reg(uint32_t nib) {
+    uint32_t mag = nib & 7u;
+    float v = 0.5f * (float)((0xC8643210u >> (mag << 2)) & 0xFu);
+    return (nib & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ size_t fast_group_idx(size_t k, size_t group_size, uint32_t group_shift) {
+    return (group_shift > 0u) ? (k >> group_shift) : (k / group_size);
+}
+
+__global__ void kernel_gemv_resident_i4(
+    size_t M,
+    size_t K,
+    size_t N,
+    size_t K_packed,
+    size_t num_groups,
+    size_t group_size,
+    uint32_t group_shift,
+    const float* __restrict__ X,        // [M, K]
+    const uint8_t* __restrict__ W_i4,   // [N, K_packed]
+    const float* __restrict__ W_scales, // [N, num_groups]
+    float* __restrict__ Y               // [M, N]
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_blk = threadIdx.x >> 5;
+    size_t warps_per_blk = blockDim.x >> 5;
+    size_t n_start = (size_t)blockIdx.x * warps_per_blk + warp_in_blk;
+    size_t n_stride = (size_t)gridDim.x * warps_per_blk;
+
+    for (size_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const float* x_row = X + m * K;
+        for (size_t n = n_start; n < N; n += n_stride) {
+            const uint8_t* w_row = W_i4 + n * K_packed;
+            const float* s_row = W_scales + n * num_groups;
+            float acc = 0.0f;
+            if (group_shift >= 3u && (K & 7u) == 0u && (((uintptr_t)w_row & 3u) == 0u) && (((uintptr_t)x_row & 15u) == 0u)) {
+                size_t k_words = K >> 3;
+                const uint32_t* w32 = (const uint32_t*)w_row;
+                const float4* x4 = (const float4*)x_row;
+                for (size_t kw = lane; kw < k_words; kw += 32u) {
+                    uint32_t word = w32[kw];
+                    float sc = s_row[(kw << 3) >> group_shift];
+                    float4 xv0 = x4[kw << 1];
+                    float4 xv1 = x4[(kw << 1) + 1u];
+                    float sub = 0.0f;
+                    sub = fmaf(xv0.x, (float)((int)( word        & 0xFu) - 8), sub);
+                    sub = fmaf(xv0.y, (float)((int)((word >>  4) & 0xFu) - 8), sub);
+                    sub = fmaf(xv0.z, (float)((int)((word >>  8) & 0xFu) - 8), sub);
+                    sub = fmaf(xv0.w, (float)((int)((word >> 12) & 0xFu) - 8), sub);
+                    sub = fmaf(xv1.x, (float)((int)((word >> 16) & 0xFu) - 8), sub);
+                    sub = fmaf(xv1.y, (float)((int)((word >> 20) & 0xFu) - 8), sub);
+                    sub = fmaf(xv1.z, (float)((int)((word >> 24) & 0xFu) - 8), sub);
+                    sub = fmaf(xv1.w, (float)((int)((word >> 28) & 0xFu) - 8), sub);
+                    acc = fmaf(sub, sc, acc);
+                }
+            } else {
+                for (size_t kp = lane; kp < K_packed; kp += 32u) {
+                    uint8_t packed = w_row[kp];
+                    size_t k0 = kp << 1;
+                    size_t k1 = k0 + 1u;
+                    float sc0 = s_row[fast_group_idx(k0, group_size, group_shift)];
+                    float w0 = (float)((int)(packed & 0x0Fu) - 8) * sc0;
+                    acc = fmaf(x_row[k0], w0, acc);
+                    if (k1 < K) {
+                        float sc1 = (group_shift > 0u) ? sc0 : s_row[k1 / group_size];
+                        float w1 = (float)((int)((packed >> 4) & 0x0Fu) - 8) * sc1;
+                        acc = fmaf(x_row[k1], w1, acc);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0u) {
+                Y[m * N + n] = acc;
+            }
+        }
+    }
+}
+
+__global__ void kernel_linear_tiled_i4(
+    size_t M,
+    size_t K,
+    size_t N,
+    size_t K_packed,
+    size_t num_groups,
+    size_t group_size,
+    uint32_t group_shift,
+    const float* __restrict__ X,        // [M, K]
+    const uint8_t* __restrict__ W_i4,   // [N, K_packed]
+    const float* __restrict__ W_scales, // [N, num_groups]
+    float* __restrict__ Y               // [M, N]
+) {
+    __shared__ float sX[TILE_DIM][TILE_DIM];
+    __shared__ float sW[TILE_DIM][TILE_DIM];
+
+    size_t tiles_M = (M + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_N = (N + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_K = (K + TILE_DIM - 1) / TILE_DIM;
+
+    for (size_t tm = blockIdx.y; tm < tiles_M; tm += gridDim.y) {
+        size_t row = tm * TILE_DIM + threadIdx.y;
+        for (size_t tn = blockIdx.x; tn < tiles_N; tn += gridDim.x) {
+            size_t col = tn * TILE_DIM + threadIdx.x;
+            size_t w_row_load = tn * TILE_DIM + threadIdx.y;
+            float acc = 0.0f;
+
+            for (size_t tk = 0; tk < tiles_K; ++tk) {
+                size_t k_load = tk * TILE_DIM + threadIdx.x;
+                sX[threadIdx.y][threadIdx.x] = (row < M && k_load < K) ? X[row * K + k_load] : 0.0f;
+                if (w_row_load < N && k_load < K) {
+                    uint8_t packed = W_i4[w_row_load * K_packed + (k_load >> 1)];
+                    int nib = (k_load & 1u) ? (int)((packed >> 4) & 0x0Fu) : (int)(packed & 0x0Fu);
+                    float sc = W_scales[w_row_load * num_groups + fast_group_idx(k_load, group_size, group_shift)];
+                    sW[threadIdx.y][threadIdx.x] = (float)(nib - 8) * sc;
+                } else {
+                    sW[threadIdx.y][threadIdx.x] = 0.0f;
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < TILE_DIM; ++k) {
+                    acc = fmaf(sX[threadIdx.y][k], sW[threadIdx.x][k], acc);
+                }
+                __syncthreads();
+            }
+
+            if (row < M && col < N) {
+                Y[row * N + col] = acc;
+            }
+        }
+    }
+}
+
+__global__ void kernel_gemv_resident_fp4(
+    size_t M,
+    size_t K,
+    size_t N,
+    size_t K_packed,
+    size_t num_groups,
+    size_t group_size,
+    uint32_t group_shift,
+    const float* __restrict__ X,        // [M, K]
+    const uint8_t* __restrict__ W_fp4,  // [N, K_packed]
+    const float* __restrict__ W_scales, // [N, num_groups]
+    float* __restrict__ Y               // [M, N]
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_blk = threadIdx.x >> 5;
+    size_t warps_per_blk = blockDim.x >> 5;
+    size_t n_start = (size_t)blockIdx.x * warps_per_blk + warp_in_blk;
+    size_t n_stride = (size_t)gridDim.x * warps_per_blk;
+
+    for (size_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const float* x_row = X + m * K;
+        for (size_t n = n_start; n < N; n += n_stride) {
+            const uint8_t* w_row = W_fp4 + n * K_packed;
+            const float* s_row = W_scales + n * num_groups;
+            float acc = 0.0f;
+            if (group_shift >= 3u && (K & 7u) == 0u && (((uintptr_t)w_row & 3u) == 0u) && (((uintptr_t)x_row & 15u) == 0u)) {
+                size_t k_words = K >> 3;
+                const uint32_t* w32 = (const uint32_t*)w_row;
+                const float4* x4 = (const float4*)x_row;
+                for (size_t kw = lane; kw < k_words; kw += 32u) {
+                    uint32_t word = w32[kw];
+                    float sc = s_row[(kw << 3) >> group_shift];
+                    float4 xv0 = x4[kw << 1];
+                    float4 xv1 = x4[(kw << 1) + 1u];
+                    float sub = 0.0f;
+                    sub = fmaf(xv0.x, decode_fp4_e2m1_reg( word        & 0xFu), sub);
+                    sub = fmaf(xv0.y, decode_fp4_e2m1_reg((word >>  4) & 0xFu), sub);
+                    sub = fmaf(xv0.z, decode_fp4_e2m1_reg((word >>  8) & 0xFu), sub);
+                    sub = fmaf(xv0.w, decode_fp4_e2m1_reg((word >> 12) & 0xFu), sub);
+                    sub = fmaf(xv1.x, decode_fp4_e2m1_reg((word >> 16) & 0xFu), sub);
+                    sub = fmaf(xv1.y, decode_fp4_e2m1_reg((word >> 20) & 0xFu), sub);
+                    sub = fmaf(xv1.z, decode_fp4_e2m1_reg((word >> 24) & 0xFu), sub);
+                    sub = fmaf(xv1.w, decode_fp4_e2m1_reg((word >> 28) & 0xFu), sub);
+                    acc = fmaf(sub, sc, acc);
+                }
+            } else {
+                for (size_t kp = lane; kp < K_packed; kp += 32u) {
+                    uint8_t packed = w_row[kp];
+                    size_t k0 = kp << 1;
+                    size_t k1 = k0 + 1u;
+                    float sc0 = s_row[fast_group_idx(k0, group_size, group_shift)];
+                    float w0 = decode_fp4_e2m1_reg((uint32_t)(packed & 0x0Fu)) * sc0;
+                    acc = fmaf(x_row[k0], w0, acc);
+                    if (k1 < K) {
+                        float sc1 = (group_shift > 0u) ? sc0 : s_row[k1 / group_size];
+                        float w1 = decode_fp4_e2m1_reg((uint32_t)((packed >> 4) & 0x0Fu)) * sc1;
+                        acc = fmaf(x_row[k1], w1, acc);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0u) {
+                Y[m * N + n] = acc;
+            }
+        }
+    }
+}
+
+__global__ void kernel_linear_tiled_fp4(
+    size_t M,
+    size_t K,
+    size_t N,
+    size_t K_packed,
+    size_t num_groups,
+    size_t group_size,
+    uint32_t group_shift,
+    const float* __restrict__ X,        // [M, K]
+    const uint8_t* __restrict__ W_fp4,  // [N, K_packed]
+    const float* __restrict__ W_scales, // [N, num_groups]
+    float* __restrict__ Y               // [M, N]
+) {
+    __shared__ float sX[TILE_DIM][TILE_DIM];
+    __shared__ float sW[TILE_DIM][TILE_DIM];
+
+    size_t tiles_M = (M + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_N = (N + TILE_DIM - 1) / TILE_DIM;
+    size_t tiles_K = (K + TILE_DIM - 1) / TILE_DIM;
+
+    for (size_t tm = blockIdx.y; tm < tiles_M; tm += gridDim.y) {
+        size_t row = tm * TILE_DIM + threadIdx.y;
+        for (size_t tn = blockIdx.x; tn < tiles_N; tn += gridDim.x) {
+            size_t col = tn * TILE_DIM + threadIdx.x;
+            size_t w_row_load = tn * TILE_DIM + threadIdx.y;
+            float acc = 0.0f;
+
+            for (size_t tk = 0; tk < tiles_K; ++tk) {
+                size_t k_load = tk * TILE_DIM + threadIdx.x;
+                sX[threadIdx.y][threadIdx.x] = (row < M && k_load < K) ? X[row * K + k_load] : 0.0f;
+                if (w_row_load < N && k_load < K) {
+                    uint8_t packed = W_fp4[w_row_load * K_packed + (k_load >> 1)];
+                    uint32_t nib = (k_load & 1u) ? ((uint32_t)(packed >> 4) & 0x0Fu) : ((uint32_t)packed & 0x0Fu);
+                    float sc = W_scales[w_row_load * num_groups + fast_group_idx(k_load, group_size, group_shift)];
+                    sW[threadIdx.y][threadIdx.x] = decode_fp4_e2m1_reg(nib) * sc;
+                } else {
+                    sW[threadIdx.y][threadIdx.x] = 0.0f;
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < TILE_DIM; ++k) {
+                    acc = fmaf(sX[threadIdx.y][k], sW[threadIdx.x][k], acc);
+                }
+                __syncthreads();
+            }
+
+            if (row < M && col < N) {
+                Y[row * N + col] = acc;
+            }
+        }
+    }
+}
+
+enum WeightKind : uint8_t {
+    W_F32 = 0,
+    W_I8 = 1,
+    W_I4_GROUPED = 2,
+    W_FP4_E2M1 = 3,
+};
+
+static std::atomic<size_t> g_resident_vram_bytes{0};
+
 struct ResidentWeight {
     size_t N = 0;
     size_t K = 0;
-    bool is_i8 = false;
+    size_t K_packed = 0;
+    size_t group_size = 0;
+    size_t num_groups = 0;
+    size_t vram_bytes = 0;
+    uint32_t group_shift = 0;
+    WeightKind kind = W_F32;
     void* d_weight = nullptr;
     float* d_scales = nullptr;
 
@@ -732,12 +1008,20 @@ struct ResidentWeight {
             }
             (void)cudaGetLastError();
         }
+        if (vram_bytes > 0) {
+            g_resident_vram_bytes.fetch_sub(vram_bytes, std::memory_order_relaxed);
+            vram_bytes = 0;
+        }
     }
 };
 
 static std::mutex g_weights_mtx;
 static std::unordered_map<uint64_t, std::shared_ptr<ResidentWeight>> g_weights;
 static std::atomic<uint64_t> g_next_weight_handle{1};
+
+VL_CUDA_EXPORT size_t vl_cuda_vram_usage_bytes(void) {
+    return g_resident_vram_bytes.load(std::memory_order_relaxed);
+}
 
 VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_f32(
     size_t N,
@@ -758,11 +1042,13 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_f32(
     auto rw = std::make_shared<ResidentWeight>();
     rw->N = N;
     rw->K = K;
-    rw->is_i8 = false;
+    rw->kind = W_F32;
     if (cudaMalloc(&rw->d_weight, nbytes) != cudaSuccess) {
         (void)cudaGetLastError();
         return -3;
     }
+    rw->vram_bytes = nbytes;
+    g_resident_vram_bytes.fetch_add(nbytes, std::memory_order_relaxed);
     {
         SlotLease lease;
         CudaStreamSlot& slot = *lease.slot;
@@ -805,12 +1091,19 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_i8(
     auto rw = std::make_shared<ResidentWeight>();
     rw->N = N;
     rw->K = K;
-    rw->is_i8 = true;
-    if (cudaMalloc(&rw->d_weight, elems) != cudaSuccess ||
-        cudaMalloc((void**)&rw->d_scales, sbytes) != cudaSuccess) {
+    rw->kind = W_I8;
+    if (cudaMalloc(&rw->d_weight, elems) != cudaSuccess) {
         (void)cudaGetLastError();
         return -3;
     }
+    rw->vram_bytes = elems;
+    g_resident_vram_bytes.fetch_add(elems, std::memory_order_relaxed);
+    if (cudaMalloc((void**)&rw->d_scales, sbytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    rw->vram_bytes += sbytes;
+    g_resident_vram_bytes.fetch_add(sbytes, std::memory_order_relaxed);
     {
         SlotLease lease;
         CudaStreamSlot& slot = *lease.slot;
@@ -832,6 +1125,104 @@ VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_i8(
     }
     *handle_out = hid;
     return 0;
+}
+
+static int32_t upload_grouped_4bit_common(
+    size_t N,
+    size_t K,
+    size_t group_size,
+    WeightKind kind,
+    const uint8_t* h_W_packed,
+    const float* h_scales,
+    uint64_t* handle_out
+) {
+    if (N == 0 || K == 0 || group_size == 0 || !h_W_packed || !h_scales || !handle_out) return -1;
+    if (K > (SIZE_MAX - group_size)) return -1;
+    size_t K_packed = (K + 1u) >> 1;
+    size_t num_groups = (K + group_size - 1u) / group_size;
+    size_t wbytes = 0, s_elems = 0, sbytes = 0;
+    if (!checked_mul_size(N, K_packed, &wbytes) ||
+        !checked_mul_size(N, num_groups, &s_elems) ||
+        !checked_mul_size(s_elems, sizeof(float), &sbytes)) {
+        return -1;
+    }
+    if (has_nonfinite_f32(h_scales, s_elems)) return -2;
+
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    (void)cudaGetLastError();
+    auto rw = std::make_shared<ResidentWeight>();
+    rw->N = N;
+    rw->K = K;
+    rw->K_packed = K_packed;
+    rw->group_size = group_size;
+    rw->num_groups = num_groups;
+    uint32_t gshift = 0u;
+    if (group_size >= 2u && (group_size & (group_size - 1u)) == 0u) {
+        size_t tmp_g = group_size;
+        while ((tmp_g >>= 1u) != 0u) {
+            ++gshift;
+        }
+    }
+    rw->group_shift = gshift;
+    rw->kind = kind;
+    if (cudaMalloc(&rw->d_weight, wbytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    rw->vram_bytes = wbytes;
+    g_resident_vram_bytes.fetch_add(wbytes, std::memory_order_relaxed);
+    if (cudaMalloc((void**)&rw->d_scales, sbytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    rw->vram_bytes += sbytes;
+    g_resident_vram_bytes.fetch_add(sbytes, std::memory_order_relaxed);
+    {
+        SlotLease lease;
+        CudaStreamSlot& slot = *lease.slot;
+        if (!ensure_slot_stream_locked(slot)) {
+            return -3;
+        }
+        if (cudaMemcpyAsync(rw->d_weight, h_W_packed, wbytes, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaMemcpyAsync(rw->d_scales, h_scales, sbytes, cudaMemcpyHostToDevice, slot.stream) != cudaSuccess ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(slot.stream);
+            (void)cudaGetLastError();
+            return -4;
+        }
+    }
+    uint64_t hid = g_next_weight_handle.fetch_add(1u, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_weights_mtx);
+        g_weights[hid] = std::move(rw);
+    }
+    *handle_out = hid;
+    return 0;
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_i4_g128(
+    size_t N,
+    size_t K,
+    size_t group_size,
+    const uint8_t* h_W_packed,
+    const float* h_scales,
+    uint64_t* handle_out
+) {
+    return upload_grouped_4bit_common(N, K, group_size, W_I4_GROUPED, h_W_packed, h_scales, handle_out);
+}
+
+VL_CUDA_EXPORT int32_t vl_cuda_weight_upload_fp4(
+    size_t N,
+    size_t K,
+    size_t group_size,
+    const uint8_t* h_W_packed,
+    const float* h_scales,
+    uint64_t* handle_out
+) {
+    return upload_grouped_4bit_common(N, K, group_size, W_FP4_E2M1, h_W_packed, h_scales, handle_out);
 }
 
 VL_CUDA_EXPORT int32_t vl_cuda_weight_free(uint64_t handle) {
@@ -905,9 +1296,19 @@ VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
             // 8 warps = 256 threads per block -> 8 output rows per block
             size_t blocks_x = (N + 7u) / 8u;
             dim3 grid(clamp_grid_dim(blocks_x), clamp_grid_dim(M));
-            if (rw->is_i8) {
+            if (rw->kind == W_I8) {
                 kernel_gemv_resident_i8<<<grid, 256, 0, slot.stream>>>(
                     M, K, N, d_X, (const int8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else if (rw->kind == W_I4_GROUPED) {
+                kernel_gemv_resident_i4<<<grid, 256, 0, slot.stream>>>(
+                    M, K, N, rw->K_packed, rw->num_groups, rw->group_size, rw->group_shift,
+                    d_X, (const uint8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else if (rw->kind == W_FP4_E2M1) {
+                kernel_gemv_resident_fp4<<<grid, 256, 0, slot.stream>>>(
+                    M, K, N, rw->K_packed, rw->num_groups, rw->group_size, rw->group_shift,
+                    d_X, (const uint8_t*)rw->d_weight, rw->d_scales, d_Y
                 );
             } else {
                 kernel_gemv_resident_f32<<<grid, 256, 0, slot.stream>>>(
@@ -918,9 +1319,19 @@ VL_CUDA_EXPORT int32_t vl_cuda_linear_resident(
             dim3 block(TILE_DIM, TILE_DIM);
             dim3 grid(clamp_grid_dim((N + TILE_DIM - 1) / TILE_DIM),
                       clamp_grid_dim((M + TILE_DIM - 1) / TILE_DIM));
-            if (rw->is_i8) {
+            if (rw->kind == W_I8) {
                 kernel_linear_tiled_i8<<<grid, block, 0, slot.stream>>>(
                     M, K, N, d_X, (const int8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else if (rw->kind == W_I4_GROUPED) {
+                kernel_linear_tiled_i4<<<grid, block, 0, slot.stream>>>(
+                    M, K, N, rw->K_packed, rw->num_groups, rw->group_size, rw->group_shift,
+                    d_X, (const uint8_t*)rw->d_weight, rw->d_scales, d_Y
+                );
+            } else if (rw->kind == W_FP4_E2M1) {
+                kernel_linear_tiled_fp4<<<grid, block, 0, slot.stream>>>(
+                    M, K, N, rw->K_packed, rw->num_groups, rw->group_size, rw->group_shift,
+                    d_X, (const uint8_t*)rw->d_weight, rw->d_scales, d_Y
                 );
             } else {
                 kernel_linear_tiled_f32<<<grid, block, 0, slot.stream>>>(
