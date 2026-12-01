@@ -156,6 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_im.add_argument("--repo", type=str, required=True)
     p_im.add_argument("--revision", type=str, default="main")
     p_im.add_argument("--vram-gb", type=float, default=6.8)
+    p_im.add_argument("--fast", action="store_true", help="Config-only probe (<30 KB cold, skips shard index download).")
     p_im.add_argument("--data-dir", type=str, default=default_data_dir)
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
@@ -461,7 +462,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         from vl.daemon import VLDaemonRuntime
 
         rt = VLDaemonRuntime(ns.data_dir)
-        res = rt.inspect_model({"repo_id": ns.repo, "revision": ns.revision, "vram_gb": ns.vram_gb})
+        res = rt.inspect_model(
+            {"fast": ns.fast, "repo_id": ns.repo, "revision": ns.revision, "vram_gb": ns.vram_gb}
+        )
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 

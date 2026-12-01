@@ -142,6 +142,8 @@ class VirtualLayerModelLifter:
         # Tier 3 Monotone Orthonormal Subspace (`Q_k` [d_in, k], `Y_k` [d_out, k])
         self._q_basis: list[np.ndarray] = []
         self._y_basis: list[np.ndarray] = []
+        self._basis_inputs: list[np.ndarray] = []
+        self._verified_dims: set[int] = set()
         self._linear_witnesses_verified: int = 0
         self._subspace_linearity_refused: bool = False
         self._active_observer = ActiveStreamObserver(
@@ -355,7 +357,19 @@ class VirtualLayerModelLifter:
         x64 = np.asarray(x_vec, dtype=np.float64).ravel()
         if x64.size == 0 or not np.isfinite(x64).all():
             raise LiftingError("Input vector must be non-empty and finite.")
-        in_dg = sha256_hex(np.ascontiguousarray(x64.astype(np.float32)).tobytes())
+        if self._q_basis and x64.shape != self._q_basis[0].shape:
+            raise LiftingError(
+                f"Input vector length {x64.shape[0]} does not match subspace dimension {self._q_basis[0].shape[0]}."
+            )
+        x_norm_f32 = np.ascontiguousarray(np.where(x64 == 0.0, 0.0, x64).astype(np.float32))
+        in_dg = domain_digest(
+            "vl.lift-vector-in.v1",
+            {
+                "intention": self.intention_id,
+                "model": self.model_id,
+                "vec_sha256": sha256_hex(x_norm_f32.tobytes()),
+            },
+        )
 
         # Tier 0 exact vector pin
         if allow_tier0_pin:
@@ -392,7 +406,12 @@ class VirtualLayerModelLifter:
             y_pred = np.zeros_like(self._y_basis[0], dtype=np.float64)
             for c, y_q in zip(coeffs, self._y_basis):
                 y_pred += c * y_q
-            if self._linear_witnesses_verified >= 1 and stream_step.route != StreamRoute.NOVEL:
+            active_tol = max(1e-9, self.subspace_tol * max(1.0, x_norm))
+            active_dims = {j for j, c in enumerate(coeffs) if abs(c) > active_tol}
+            all_active_verified = (
+                self._linear_witnesses_verified >= 1 and active_dims.issubset(self._verified_dims)
+            )
+            if all_active_verified and stream_step.route != StreamRoute.NOVEL:
                 y_f32 = y_pred.astype(np.float32)
                 out_dg = sha256_hex(y_f32.tobytes())
                 return y_f32, self._emit_receipt(
@@ -403,19 +422,34 @@ class VirtualLayerModelLifter:
                     input_digest=in_dg,
                     output_digest=out_dg,
                 )
-            # First in-span witness (or NOVEL alarm): verify against real teacher before trusting linearity!
+            # Verify linearity witness (or NOVEL alarm / newly expanded unverified basis dim) against real teacher!
             y_true = np.asarray(teacher_fn(x64.astype(np.float32)), dtype=np.float64).ravel()
+            if not np.isfinite(y_true).all():
+                raise LiftingError("Non-finite teacher output in eval_vector.")
             lin_err = float(np.linalg.norm(y_true - y_pred)) / max(1.0, float(np.linalg.norm(y_true)))
             if lin_err <= self.linearity_tol:
-                self._linear_witnesses_verified += 1
-                refusal_reason = (
-                    "LINEARITY_WITNESS_CALIBRATION"
-                    if stream_step.route != StreamRoute.NOVEL
-                    else "LIFT_REFUSED_NOVEL_VERIFIED"
+                # A trivial exact duplicate of a basis-defining input NEVER proves linearity (holds for any f)!
+                is_trivial_dup = x_norm <= 1e-12 or any(
+                    float(np.linalg.norm(x64 - b_in)) / max(1.0, x_norm) <= 1e-3
+                    for b_in in self._basis_inputs
                 )
+                if is_trivial_dup:
+                    refusal_reason = "TRIVIAL_BASIS_DUPLICATE_NOT_WITNESS"
+                else:
+                    witness_support = {
+                        j for j, c in enumerate(coeffs) if abs(c) > 1e-3 * x_norm
+                    }
+                    self._verified_dims.update(witness_support)
+                    self._linear_witnesses_verified += 1
+                    refusal_reason = (
+                        "LINEARITY_WITNESS_CALIBRATION"
+                        if stream_step.route != StreamRoute.NOVEL
+                        else "LIFT_REFUSED_NOVEL_VERIFIED"
+                    )
             else:
                 # Teacher is genuinely nonlinear on this span -> permanently refuse linear subspace lift!
                 self._subspace_linearity_refused = True
+                self._verified_dims.clear()
                 refusal_reason = "LIFT_REFUSED_NONLINEAR_SUBSPACE"
             y_f32 = y_true.astype(np.float32)
             out_dg = (
@@ -439,14 +473,18 @@ class VirtualLayerModelLifter:
         else:
             refusal_reason = "LIFT_REFUSED_OFF_SUBSPACE"
         y_true = np.asarray(teacher_fn(x64.astype(np.float32)), dtype=np.float64).ravel()
+        if not np.isfinite(y_true).all():
+            raise LiftingError("Non-finite teacher output in eval_vector.")
         if not self._subspace_linearity_refused and len(self._q_basis) < self.max_subspace_rank and res_norm > 1e-12:
             # Orthonormal basis expansion: q_new = residual_vec / res_norm,
-            # y_q_new = (y_true - sum_i c_i y_i) / res_norm (exact linear operator column on q_new!)
+            # y_q_new = (y_true - sum_i c_i y_i) / res_norm (exact linear operator column on q_new!).
+            # Note: new basis dimension index is NOT added to `_verified_dims` until independently witnessed!
             y_rem = y_true.copy()
             for c, y_q in zip(coeffs, self._y_basis):
                 y_rem = y_rem - c * y_q
             self._q_basis.append(residual_vec / res_norm)
             self._y_basis.append(y_rem / res_norm)
+            self._basis_inputs.append(x64.copy())
 
         y_f32 = y_true.astype(np.float32)
         out_dg = (
@@ -476,6 +514,7 @@ class VirtualLayerModelLifter:
             "teacher_calls": self.teacher_calls,
             "tier_counts": dict(self.tier_counts),
             "total_calls": self.total_calls,
+            "verified_basis_dims": sorted(self._verified_dims),
         }
 
 
@@ -553,7 +592,7 @@ class MultiModelTraceHarvester:
         sheaf_bundle: dict[str, Any] | None = None
         if not has_strict_majority:
             consensus_action = "ESCALATE_TEACHER"
-            honest = tuple(active_ids)
+            honest: tuple[str, ...] = ()
             quarantined: tuple[str, ...] = ()
             sheaf_ok = False
         else:
@@ -586,17 +625,22 @@ class MultiModelTraceHarvester:
                     self.quarantined_counts[q_tid] = self.quarantined_counts.get(q_tid, 0) + 1
 
         # Majority target_unit_id among honest teachers
-        unit_votes: dict[str | None, int] = {}
-        for tid in honest:
-            uid = teacher_responses[tid].get("target_unit_id")
-            unit_votes[uid] = unit_votes.get(uid, 0) + 1
-        target_uid = max(unit_votes.items(), key=lambda kv: (kv[1], str(kv[0])))[0]
+        target_uid: str | None = None
+        if honest:
+            unit_votes: dict[str | None, int] = {}
+            for tid in honest:
+                uid = teacher_responses[tid].get("target_unit_id")
+                unit_votes[uid] = unit_votes.get(uid, 0) + 1
+            target_uid = max(unit_votes.items(), key=lambda kv: (kv[1], str(kv[0])))[0]
 
         hidden_by_id: dict[str, np.ndarray] = {}
         for tid in honest:
             hv = teacher_responses[tid].get("hidden_vec")
             if hv is not None:
-                hidden_by_id[tid] = np.ascontiguousarray(hv, dtype=np.float64).ravel()
+                arr = np.ascontiguousarray(hv, dtype=np.float64).ravel()
+                if arr.size == 0 or not np.isfinite(arr).all():
+                    raise LiftingError(f"Non-finite or empty hidden_vec from honest teacher {tid!r}.")
+                hidden_by_id[tid] = arr
 
         dg = domain_digest(
             "vl.trace-harvest.v1",
@@ -644,7 +688,10 @@ class MultiModelTraceHarvester:
         accum = np.zeros((n, n), dtype=np.float64)
         used = 0
         for tid in sorted(common_teachers):
-            mat = np.stack([tr.teacher_hidden_by_id[tid] for tr in traces], axis=0)
+            vecs = [tr.teacher_hidden_by_id[tid] for tr in traces]
+            if len({v.shape for v in vecs}) != 1:
+                raise LiftingError(f"Inconsistent hidden_vec shapes across traces for teacher {tid!r}.")
+            mat = np.stack(vecs, axis=0)
             sketch = CenteredGramRelationalSketch.from_hidden_states(tid, mat.tolist())
             g_centered = np.asarray(sketch.centered_gram, dtype=np.float64)
             frob = float(sketch.frobenius_norm)
@@ -674,15 +721,27 @@ def _double_center_gram(x_bd: np.ndarray) -> tuple[np.ndarray, float]:
 
 def _linear_cka_and_grad(x_bd: np.ndarray, target_unit_l: np.ndarray) -> tuple[float, np.ndarray]:
     """Compute exact `1 - LinearCKA(X, L_target)` and analytical gradient w.r.t. `X [B, D]`."""
+    l_raw = np.asarray(target_unit_l, dtype=np.float64)
+    n = int(x_bd.shape[0])
+    if l_raw.shape != (n, n) or not np.isfinite(l_raw).all():
+        raise LiftingError(f"target_unit_l must be finite shape ({n}, {n}), got {l_raw.shape}.")
+    # Defensively enforce symmetry, double-centering, and unit Frobenius norm so gradient identity holds exactly
+    l_sym = 0.5 * (l_raw + l_raw.T)
+    l_ctr = l_sym - l_sym.mean(axis=1, keepdims=True) - l_sym.mean(axis=0, keepdims=True) + l_sym.mean()
+    l_norm = float(np.linalg.norm(l_ctr, ord="fro"))
+    if l_norm <= 1e-12:
+        raise LiftingError("target_unit_l has degenerate zero centered Frobenius norm.")
+    l_unit = l_ctr / l_norm
+
     k_mat, k_norm = _double_center_gram(x_bd)
     eps = 1e-9
     denom = k_norm + eps
-    s = float(np.sum(k_mat * target_unit_l))
+    s = float(np.sum(k_mat * l_unit))
     cka = s / denom
     loss = 1.0 - cka
-    # d(CKA)/dK = (1/denom)*L - (s/denom^3)*K; since H L H = L and H K H = K:
-    # d(loss)/dX = -2 * (d(CKA)/dK) @ X
-    d_cka_dk = (target_unit_l / denom) - (s / (denom**3)) * k_mat
+    # Exact derivative of s / (||K||_F + eps):
+    # d(CKA)/dK = (1/denom)*L - (s / (denom^2 * max(||K||_F, eps))) * K
+    d_cka_dk = (l_unit / denom) - (s / (denom * denom * max(k_norm, eps))) * k_mat
     grad_x = -2.0 * (d_cka_dk @ x_bd)
     return float(loss), grad_x
 
@@ -742,6 +801,8 @@ class RawFormatVLStudent:
             self._hasher.project({f"intent:{intention_tag}": 1.0, f"mod:{observation.modality}": 1.0}, self.intent_dim),
             dtype=np.float64,
         )
+        if not field.nodes:
+            raise LiftingError("Cannot encode StructuralObservation with 0 units.")
         rows: list[np.ndarray] = []
         latents: list[np.ndarray] = []
         unit_ids: list[str] = []
@@ -802,10 +863,18 @@ class RawFormatVLStudent:
         """Train `RawFormatVLStudent` end-to-end on sheaf-audited traces with exact analytical gradients."""
         if not traces:
             raise LiftingError("Cannot train RawFormatVLStudent on empty trace set.")
+        if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1:
+            raise LiftingError("epochs must be a positive integer.")
+        if not (math.isfinite(lr) and lr > 0.0 and math.isfinite(lambda_cka) and lambda_cka >= 0.0 and math.isfinite(lambda_pred) and lambda_pred >= 0.0):
+            raise LiftingError("Invalid training hyperparameters.")
         act_to_idx = {a: i for i, a in enumerate(RAW_VL_ACTIONS)}
         encoded = [self.encode_raw_observation(tr.observation, tr.intention_tag) for tr in traces]
         labels = [act_to_idx[tr.consensus_action] for tr in traces]
         n = len(traces)
+        if target_teacher_gram is not None and n >= 2 and lambda_cka > 0.0:
+            t_arr = np.asarray(target_teacher_gram, dtype=np.float64)
+            if t_arr.shape != (n, n) or not np.isfinite(t_arr).all():
+                raise LiftingError(f"target_teacher_gram must be finite shape ({n}, {n}), got {t_arr.shape}.")
 
         # Adam state
         m_adam = {k: np.zeros_like(v) for k, v in self.params.items()}
@@ -938,15 +1007,96 @@ class RawFormatVLStudent:
         }
 
     def mount_into_vram_pool(
-        self, pool: VramResidentPool, *, prefix: str = "vl_student", quant_mode: str = "int4"
+        self,
+        pool: VramResidentPool,
+        *,
+        prefix: str = "vl_student",
+        quant_mode: str = "int4",
+        group_size: int | None = None,
     ) -> list[str]:
         """Upload trained student linear projections into `VramResidentPool` (`fp32`/`int8`/`int4`/`fp4`)."""
         keys: list[str] = []
         for name in ("W1", "W2", "W_act", "W_pred"):
             k = f"{prefix}.{name}"
-            pool.put_or_get(k, self.params[name].astype(np.float32), quant_mode=quant_mode, pinned=True)
+            pool.put_or_get(
+                k,
+                self.params[name].astype(np.float32),
+                quant_mode=quant_mode,
+                group_size=group_size,
+                pinned=True,
+            )
             keys.append(k)
         return keys
+
+    def predict_raw_from_pool(
+        self,
+        pool: VramResidentPool,
+        raw_payload: bytes | str,
+        *,
+        intention_tag: str,
+        prefix: str = "vl_student",
+        source: str = "raw-input",
+        modality: str = "auto",
+    ) -> dict[str, Any]:
+        """Execute mounted `RawFormatVLStudent` forward pass through GPU/CPU `VramResidentPool`!"""
+        obs = observe_raw_artifact(raw_payload, source=source, modality=modality)
+        u_mat, _, unit_ids = self.encode_raw_observation(obs, intention_tag)
+        u_f32 = np.ascontiguousarray(u_mat, dtype=np.float32)
+        a1 = pool.linear(f"{prefix}.W1", u_f32) + self.params["b1"].astype(np.float32)[None, :]
+        h1 = np.maximum(np.float32(0.0), a1)
+        attn_logits = (h1.astype(np.float64) @ self.params["v_attn"]).ravel()
+        attn_exp = np.exp(attn_logits - float(np.max(attn_logits)))
+        alpha = attn_exp / float(np.sum(attn_exp))
+        r = (alpha @ h1.astype(np.float64)).astype(np.float32)[None, :]
+        a2 = pool.linear(f"{prefix}.W2", r) + self.params["b2"].astype(np.float32)[None, :]
+        g = r + np.maximum(np.float32(0.0), a2)
+        logits = (pool.linear(f"{prefix}.W_act", g)[0] + self.params["b_act"].astype(np.float32)).astype(np.float64)
+        probs = np.exp(logits - float(np.max(logits)))
+        probs = probs / float(np.sum(probs))
+        top_idx = int(np.argmax(probs))
+        attn_idx = int(np.argmax(alpha))
+        top_unit = obs.unit_by_id(unit_ids[attn_idx])
+        return {
+            "action": RAW_VL_ACTIONS[top_idx],
+            "confidence": round(float(probs[top_idx]), 6),
+            "executed_on_gpu": pool.on_gpu,
+            "internal_state": [float(v) for v in g[0]],
+            "modality": obs.modality,
+            "observation_digest": obs.observation_digest,
+            "target_locator": top_unit.provenance.locator,
+            "target_metadata": dict(top_unit.metadata),
+            "target_unit_id": top_unit.unit_id,
+        }
+
+
+_DANGEROUS_HTML_TAGS: frozenset[str] = frozenset(
+    {"script", "iframe", "object", "embed", "applet", "svg", "math"}
+)
+_UNSAFE_URI_SCHEMES: tuple[str, ...] = ("javascript:", "data:", "vbscript:", "file:", "blob:", "about:")
+
+
+def _check_safe_url(raw_url: str, approved_hosts_lower: frozenset[str]) -> str | None:
+    """Return refusal reason if `raw_url` violates scheme, control-char, backslash, or host allowlist policy."""
+    if not raw_url:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        return f"Refused URL containing control characters: {raw_url!r}."
+    if "\\" in raw_url:
+        return f"Refused URL containing backslash host/path confusion: {raw_url!r}."
+    trimmed = raw_url.strip()
+    if not trimmed:
+        return None
+    low = trimmed.lower()
+    if low.startswith(_UNSAFE_URI_SCHEMES):
+        return f"Refused unsafe URI scheme in {trimmed!r}."
+    parsed = urllib.parse.urlparse(trimmed)
+    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+        return f"Refused scheme {parsed.scheme!r}."
+    if trimmed.startswith("//") and not parsed.hostname:
+        return f"Refused malformed protocol-relative URL {trimmed!r}."
+    if parsed.hostname and parsed.hostname.lower() not in approved_hosts_lower:
+        return f"Host {parsed.hostname!r} not in receiver approved_hosts."
+    return None
 
 
 def verify_student_action_admissibility(
@@ -961,13 +1111,16 @@ def verify_student_action_admissibility(
     r"""Enforce `PGT-001` & `ReceiverHypervisor` authority over every raw internet/app student action!
 
     - Low confidence $\to$ `ESCALATE_TEACHER` (never guesses side effects).
-    - `javascript:` / `data:` / `<script>` targets or unapproved remote hosts $\to$ `REFUSE`.
-    - Exceeding `ReceiverHypervisor` ceilings $\to$ `REFUSE`.
+    - `javascript:` / `data:` / backslash / control-char URLs, `<script>`/`<iframe>`/`<object>`/`<embed>`
+      nodes, inline `on*` event handlers, or unapproved remote hosts across ALL URL attributes
+      (`href`, `action`, `formaction`, `src`, `location`) $\to$ `REFUSE`.
+    - Exceeding `ReceiverHypervisor` ceilings or explicit uncertified epistemic status $\to$ `REFUSE`.
     """
     action = str(proposal.get("action", "REFUSE"))
     conf = float(proposal.get("confidence", 0.0))
     meta = proposal.get("target_metadata") or {}
     obs_dg = str(proposal.get("observation_digest", ""))
+    approved_lower = frozenset(h.strip().lower() for h in approved_hosts if isinstance(h, str) and h.strip())
 
     if action not in allowed_actions:
         return {"admitted": False, "decision": "REFUSE", "reason": f"Action {action!r} not in receiver allowlist."}
@@ -980,24 +1133,41 @@ def verify_student_action_admissibility(
             "reason": f"Confidence {conf:.3f} below threshold {min_confidence:.3f}; escalate to Tier 4 teacher.",
         }
 
-    # Inert-HTML & Host Allowlist Security Gate for web/HTTP actions
-    if action in ("DOM_FOLLOW_LINK", "DOM_SUBMIT_FORM"):
-        if str(meta.get("tag", "")).lower() == "script":
-            return {"admitted": False, "decision": "REFUSE", "reason": "Inert HTML contract forbids executing script nodes."}
-        target_url = str(meta.get("href") or meta.get("action") or "").strip()
-        if target_url:
-            low = target_url.lower()
-            if low.startswith(("javascript:", "data:", "vbscript:", "file:")):
-                return {"admitted": False, "decision": "REFUSE", "reason": f"Refused unsafe URI scheme in {target_url!r}."}
-            parsed = urllib.parse.urlparse(target_url)
-            if parsed.scheme and parsed.scheme not in ("http", "https"):
-                return {"admitted": False, "decision": "REFUSE", "reason": f"Refused scheme {parsed.scheme!r}."}
-            if parsed.hostname and parsed.hostname.lower() not in approved_hosts:
+    # Inert-HTML & Host Allowlist Security Gate for web/HTTP actions (inspect EVERY URL attribute!)
+    if action in ("DOM_FOLLOW_LINK", "DOM_SUBMIT_FORM", "HTTP_HANDLE_STATUS"):
+        tag = str(meta.get("tag", "")).strip().lower()
+        if tag in _DANGEROUS_HTML_TAGS:
+            return {
+                "admitted": False,
+                "decision": "REFUSE",
+                "reason": f"Inert HTML contract forbids executing <{tag}> nodes.",
+            }
+        attr_names = meta.get("attr_names")
+        if isinstance(attr_names, Sequence) and not isinstance(attr_names, (str, bytes)):
+            if any(str(a).strip().lower().startswith("on") for a in attr_names):
                 return {
                     "admitted": False,
                     "decision": "REFUSE",
-                    "reason": f"Host {parsed.hostname!r} not in receiver approved_hosts.",
+                    "reason": "Inert HTML contract refuses inline on* event-handler targets.",
                 }
+        for url_field in ("action", "formaction", "href", "src", "location"):
+            raw_val = meta.get(url_field)
+            if raw_val is not None:
+                refusal = _check_safe_url(str(raw_val), approved_lower)
+                if refusal is not None:
+                    return {"admitted": False, "decision": "REFUSE", "reason": refusal}
+
+    # Respect caller-declared epistemic status; default to CERTIFIED_GROUND only after passing all receiver guards
+    raw_ep = proposal.get("epistemic_status")
+    if isinstance(raw_ep, EpistemicStatus):
+        ep_status = raw_ep
+    elif isinstance(raw_ep, str) and raw_ep.strip():
+        try:
+            ep_status = EpistemicStatus(raw_ep.strip().lower())
+        except ValueError:
+            return {"admitted": False, "decision": "REFUSE", "reason": f"Invalid epistemic_status {raw_ep!r}."}
+    else:
+        ep_status = EpistemicStatus.CERTIFIED_GROUND
 
     # ReceiverHypervisor resource & authority gate
     est_cost = NavigationCostVector(
@@ -1020,7 +1190,7 @@ def verify_student_action_admissibility(
     verdict = hypervisor.evaluate(
         proposal_id=f"vl-act-{receipt_dg[:16]}",
         ground_fingerprint=obs_dg or receipt_dg,
-        epistemic_status=EpistemicStatus.CERTIFIED_GROUND,
+        epistemic_status=ep_status,
         cost=est_cost,
         ambiguous_margin=False,
     )

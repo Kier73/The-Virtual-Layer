@@ -27,11 +27,14 @@ import hashlib
 from html.parser import HTMLParser
 import io
 import math
+import os
+from pathlib import Path
+import threading
 from time import perf_counter_ns
 from typing import Any
 
-from vl.authority import PAGE_SIZE_BYTES, AuthorityRefusedError, PageSpace
-from vl.canonical import CanonicalError, domain_digest, parse_strict_json, sha256_hex
+from vl.authority import PAGE_SIZE_BYTES, AuthorityRefusedError, PageSpace, advisory_file_lock
+from vl.canonical import CanonicalError, canonical_bytes, domain_digest, parse_strict_json, sha256_hex
 from vl.data_ground import MAX_WINDOW
 
 
@@ -234,8 +237,14 @@ class StructuralObservation:
             "vl.structural-observation.v1",
             {
                 "edge_count": len(self.edges),
+                "edges": [
+                    [e.source_unit_id, e.target_unit_id, e.relation] for e in self.edges
+                ],
                 "modality": self.modality,
                 "source_ref": self.source_ref.to_dict(),
+                "unit_digests": [
+                    [u.unit_id, u.kind, u.provenance.digest] for u in self.units
+                ],
                 "unit_ids": [u.unit_id for u in self.units],
             },
         )
@@ -400,11 +409,18 @@ def _observe_bytes(
 
 
 def _observe_text(
-    data: bytes, *, source: str, revision: str, max_lines: int = 4096
+    data: bytes,
+    *,
+    source: str,
+    revision: str,
+    max_lines: int = 4096,
+    bytes_truncated: bool = False,
 ) -> StructuralObservation:
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
+        raise PerceptionError("max_lines must be a positive integer.")
     text = data.decode("utf-8", errors="replace")
     lines = text.splitlines()
-    truncated = len(lines) > max_lines
+    truncated = bytes_truncated or (len(lines) > max_lines)
     kept = lines[:max_lines] or [""]
     src_ref = SourceEvidenceRef(
         source_id=source,
@@ -460,7 +476,8 @@ class _InertHtmlTreeBuilder(HTMLParser):
 
     def __init__(self, max_nodes: int) -> None:
         super().__init__(convert_charrefs=True)
-        self.max_nodes = max_nodes
+        # Reserve 1 unit slot for html:root so total units <= max_nodes
+        self.max_elements = max(0, max_nodes - 1)
         self.elements: list[dict[str, Any]] = []
         self.edges: list[ObservationEdge] = []
         self.stack: list[str] = []
@@ -478,7 +495,7 @@ class _InertHtmlTreeBuilder(HTMLParser):
         self.by_id[root["id"]] = root
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if len(self.elements) >= self.max_nodes:
+        if self.truncated or len(self.elements) >= self.max_elements:
             self.truncated = True
             return
         t = tag.lower()
@@ -501,11 +518,17 @@ class _InertHtmlTreeBuilder(HTMLParser):
             self.stack.append(uid)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.truncated or len(self.elements) >= self.max_elements:
+            self.truncated = True
+            return
+        depth_before = len(self.stack)
         self.handle_starttag(tag, attrs)
-        if tag.lower() not in _VOID_HTML_TAGS:
-            self.handle_endtag(tag)
+        if not self.truncated and len(self.stack) > depth_before:
+            self.stack.pop()
 
     def handle_endtag(self, tag: str) -> None:
+        if self.truncated:
+            return
         t = tag.lower()
         for i in range(len(self.stack) - 1, -1, -1):
             if self.by_id[self.stack[i]]["tag"] == t:
@@ -513,23 +536,34 @@ class _InertHtmlTreeBuilder(HTMLParser):
                 return
 
     def handle_data(self, data: str) -> None:
+        if self.truncated:
+            return
         target = self.by_id[self.stack[-1]] if self.stack else self.root
-        target["text"].append(data)
+        if len(target["text"]) < 64:
+            target["text"].append(data[:1024])
 
 
 def _observe_html(
-    data: bytes, *, source: str, revision: str, max_nodes: int = 4096
+    data: bytes,
+    *,
+    source: str,
+    revision: str,
+    max_nodes: int = 4096,
+    bytes_truncated: bool = False,
 ) -> StructuralObservation:
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise PerceptionError("max_nodes must be a positive integer.")
     text = data.decode("utf-8", errors="replace")
     parser = _InertHtmlTreeBuilder(max_nodes=max_nodes)
     parser.feed(text)
     parser.close()
 
+    truncated = bytes_truncated or parser.truncated
     src_ref = SourceEvidenceRef(
         source_id=source,
         revision=revision,
         digest=sha256_hex(data),
-        scope="PARTIAL_CAPTURE" if parser.truncated else "COMPLETE",
+        scope="PARTIAL_CAPTURE" if truncated else "COMPLETE",
         locator="html:document",
         adapter="vl.adapter.html.v1",
         byte_start=0,
@@ -559,7 +593,7 @@ def _observe_html(
             "tag": tag,
             "text_preview": el_text[:120],
         }
-        for key in ("href", "action", "method", "name", "id", "type", "role"):
+        for key in ("href", "action", "formaction", "src", "method", "name", "id", "type", "role"):
             if key in attrs:
                 safe_meta[key] = attrs[key]
         units.append(
@@ -589,38 +623,51 @@ def _observe_html(
             "element_count": len(parser.elements),
             "resources_fetched": False,
             "scripts_executed": False,
-            "truncated": parser.truncated,
+            "truncated": truncated,
         },
     )
 
 
+def _safe_log1p_number(val: int | float) -> float:
+    if isinstance(val, int):
+        a = abs(val)
+        if a > 10**300:
+            return float(a.bit_length()) * math.log(2.0)
+        return math.log1p(float(a))
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise PerceptionError("Non-finite JSON number rejected.")
+    return math.log1p(abs(fv))
+
+
 def _observe_json(
-    data: bytes, *, source: str, revision: str, max_nodes: int = 4096
+    data: bytes,
+    *,
+    source: str,
+    revision: str,
+    max_nodes: int = 4096,
+    bytes_truncated: bool = False,
 ) -> StructuralObservation:
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise PerceptionError("max_nodes must be a positive integer.")
+    if bytes_truncated:
+        raise PerceptionError("JSON payload exceeds max_bytes limit; partial JSON is refused.")
     try:
         parsed = parse_strict_json(data)
     except CanonicalError as exc:
         raise PerceptionError(f"Strict JSON observation refused: {exc}") from exc
 
-    src_ref = SourceEvidenceRef(
-        source_id=source,
-        revision=revision,
-        digest=sha256_hex(data),
-        scope="COMPLETE",
-        locator="json:$",
-        adapter="vl.adapter.json.v1",
-        byte_start=0,
-        byte_end=len(data),
-    )
     units: list[ObservationUnit] = []
     edges: list[ObservationEdge] = []
     truncated = False
 
-    def visit(val: Any, path: str, depth: int, parent_id: str | None) -> None:
-        nonlocal truncated
+    # Iterative preorder DFS stack prevents any Python recursion limit hazard
+    stack: list[tuple[Any, str, int, str | None]] = [(parsed, "$", 0, None)]
+    while stack:
+        val, path, depth, parent_id = stack.pop()
         if len(units) >= max_nodes:
             truncated = True
-            return
+            break
         idx = len(units)
         uid = f"json:{idx}"
         if isinstance(val, dict):
@@ -645,14 +692,13 @@ def _observe_json(
             meta = {"path": path, "value": val}
         elif isinstance(val, (int, float)):
             kind = "json_number"
-            fv = float(val)
             feats = {
                 "json.depth": float(depth),
                 "json.is_number": 1.0,
                 "json.is_scalar": 1.0,
-                "json.log_mag": math.log1p(abs(fv)),
+                "json.log_mag": _safe_log1p_number(val),
             }
-            meta = {"path": path, "value": val}
+            meta = {"path": path, "value": val if (isinstance(val, float) or abs(val) <= 10**30) else str(val)[:64]}
         elif isinstance(val, str):
             kind = "json_string"
             feats = {
@@ -688,13 +734,23 @@ def _observe_json(
         if parent_id is not None:
             edges.append(ObservationEdge(parent_id, uid, "contains"))
         if isinstance(val, dict):
-            for k in sorted(val.keys()):
-                visit(val[k], f"{path}.{k}", depth + 1, uid)
+            keys_sorted = sorted(val.keys())
+            for k in reversed(keys_sorted):
+                stack.append((val[k], f"{path}.{k}", depth + 1, uid))
         elif isinstance(val, list):
-            for i, item in enumerate(val):
-                visit(item, f"{path}[{i}]", depth + 1, uid)
+            for i in range(len(val) - 1, -1, -1):
+                stack.append((val[i], f"{path}[{i}]", depth + 1, uid))
 
-    visit(parsed, "$", 0, None)
+    src_ref = SourceEvidenceRef(
+        source_id=source,
+        revision=revision,
+        digest=sha256_hex(data),
+        scope="PARTIAL_CAPTURE" if truncated else "COMPLETE",
+        locator="json:$",
+        adapter="vl.adapter.json.v1",
+        byte_start=0,
+        byte_end=len(data),
+    )
     return StructuralObservation(
         source_ref=src_ref,
         modality="json",
@@ -705,42 +761,37 @@ def _observe_json(
 
 
 def _observe_table(
-    data: bytes, *, source: str, revision: str, delimiter: str | None = None, max_rows: int = 512
+    data: bytes,
+    *,
+    source: str,
+    revision: str,
+    delimiter: str | None = None,
+    max_rows: int = 512,
+    max_nodes: int = 4096,
+    bytes_truncated: bool = False,
 ) -> StructuralObservation:
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise PerceptionError("max_nodes must be a positive integer.")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise PerceptionError("max_rows must be a positive integer.")
     text = data.decode("utf-8", errors="replace")
     if delimiter is None:
         first_line = text.splitlines()[0] if text.splitlines() else ""
         delimiter = "\t" if first_line.count("\t") > first_line.count(",") else ","
-    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
-    truncated = len(rows) > max_rows
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    except csv.Error as exc:
+        raise PerceptionError(f"Table CSV observation refused: {exc}") from exc
+    truncated = bytes_truncated or (len(rows) > max_rows)
     kept = rows[:max_rows]
-    src_ref = SourceEvidenceRef(
-        source_id=source,
-        revision=revision,
-        digest=sha256_hex(data),
-        scope="PARTIAL_CAPTURE" if truncated else "COMPLETE",
-        locator="table:root",
-        adapter="vl.adapter.table.v1",
-        byte_start=0,
-        byte_end=len(data),
-    )
-    units: list[ObservationUnit] = [
-        ObservationUnit(
-            unit_id="table:root",
-            modality="table",
-            kind="table_root",
-            features={
-                "table.col_count": float(max((len(r) for r in kept), default=0)),
-                "table.row_count": float(len(kept)),
-            },
-            position={"col": 0.0, "order": 0.0, "row": 0.0},
-            provenance=src_ref,
-            metadata={"delimiter": delimiter, "headers": kept[0][:32] if kept else []},
-        )
-    ]
+    units: list[ObservationUnit] = []
     edges: list[ObservationEdge] = []
     order = 1
+    rows_emitted = 0
     for r_idx, row in enumerate(kept):
+        if len(units) + 1 >= max_nodes:
+            truncated = True
+            break
         rid = f"row:{r_idx}"
         units.append(
             ObservationUnit(
@@ -762,7 +813,11 @@ def _observe_table(
         )
         edges.append(ObservationEdge("table:root", rid, "contains"))
         order += 1
+        rows_emitted += 1
         for c_idx, cell in enumerate(row):
+            if len(units) + 1 >= max_nodes:
+                truncated = True
+                break
             cid = f"cell:{r_idx}:{c_idx}"
             is_num = 0.0
             num_mag = 0.0
@@ -799,19 +854,52 @@ def _observe_table(
             )
             edges.append(ObservationEdge(rid, cid, "contains"))
             order += 1
+        if len(units) + 1 >= max_nodes and r_idx + 1 < len(kept):
+            truncated = True
+            break
+
+    src_ref = SourceEvidenceRef(
+        source_id=source,
+        revision=revision,
+        digest=sha256_hex(data),
+        scope="PARTIAL_CAPTURE" if truncated else "COMPLETE",
+        locator="table:root",
+        adapter="vl.adapter.table.v1",
+        byte_start=0,
+        byte_end=len(data),
+    )
+    root_unit = ObservationUnit(
+        unit_id="table:root",
+        modality="table",
+        kind="table_root",
+        features={
+            "table.col_count": float(max((len(r) for r in kept), default=0)),
+            "table.row_count": float(rows_emitted),
+        },
+        position={"col": 0.0, "order": 0.0, "row": 0.0},
+        provenance=src_ref,
+        metadata={"delimiter": delimiter, "headers": kept[0][:32] if kept else []},
+    )
     return StructuralObservation(
         source_ref=src_ref,
         modality="table",
-        units=tuple(units),
+        units=(root_unit, *units),
         edges=tuple(edges),
-        metadata={"delimiter": delimiter, "row_count": len(kept), "truncated": truncated},
+        metadata={"delimiter": delimiter, "row_count": rows_emitted, "truncated": truncated},
     )
 
 
 def _observe_http(
-    data: bytes, *, source: str, revision: str, max_nodes: int = 4096
+    data: bytes,
+    *,
+    source: str,
+    revision: str,
+    max_nodes: int = 4096,
+    bytes_truncated: bool = False,
 ) -> StructuralObservation:
     """Observe a raw HTTP/1.x wire request or response at face value, recursively observing its body."""
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise PerceptionError("max_nodes must be a positive integer.")
     sep = b"\r\n\r\n" if b"\r\n\r\n" in data else b"\n\n"
     if sep in data:
         head_raw, body_raw = data.split(sep, 1)
@@ -827,17 +915,8 @@ def _observe_http(
     if is_response and len(parts) >= 2 and parts[1].isdigit():
         status_code = int(parts[1])
 
-    src_ref = SourceEvidenceRef(
-        source_id=source,
-        revision=revision,
-        digest=sha256_hex(data),
-        scope="COMPLETE",
-        locator=f"http[0:{len(data)}]",
-        adapter="vl.adapter.http.v1",
-        byte_start=0,
-        byte_end=len(data),
-    )
     headers: dict[str, str] = {}
+    truncated = bytes_truncated
     units: list[ObservationUnit] = [
         ObservationUnit(
             unit_id="http:head",
@@ -871,6 +950,9 @@ def _observe_http(
         k, v = line.split(":", 1)
         kl, vs = k.strip().lower(), v.strip()
         headers[kl] = vs[:256]
+        if len(units) >= max_nodes:
+            truncated = True
+            continue
         uid = f"http:header:{idx}"
         units.append(
             ObservationUnit(
@@ -896,63 +978,92 @@ def _observe_http(
         )
         edges.append(ObservationEdge("http:head", uid, "has_header"))
 
+    # Attach location header to http:head metadata when present (for redirect host security checks)
+    if "location" in headers:
+        units[0] = ObservationUnit(
+            unit_id=units[0].unit_id,
+            modality=units[0].modality,
+            kind=units[0].kind,
+            features=units[0].features,
+            position=units[0].position,
+            provenance=units[0].provenance,
+            metadata={**dict(units[0].metadata), "location": headers["location"]},
+        )
+
     body_modality = "none"
     if body_raw:
-        ctype = headers.get("content-type", "").lower()
-        if "json" in ctype:
-            body_mod = "json"
-        elif "html" in ctype:
-            body_mod = "html"
-        elif "csv" in ctype or "tab-separated" in ctype:
-            body_mod = "table"
-        elif "text/" in ctype:
-            body_mod = "text"
+        remaining_nodes = max_nodes - len(units)
+        if remaining_nodes <= 0:
+            truncated = True
         else:
-            body_mod = "auto"
-        try:
-            body_obs = observe_raw_artifact(
-                body_raw,
-                source=f"{source}#body",
-                revision=revision,
-                modality=body_mod,
-                max_nodes=max(16, max_nodes - len(units)),
-            )
-        except PerceptionError:
-            body_obs = _observe_bytes(body_raw, source=f"{source}#body", revision=revision)
-        body_modality = body_obs.modality
-        id_map: dict[str, str] = {}
-        for b_unit in body_obs.units:
-            if len(units) >= max_nodes:
-                break
-            prefixed = f"body/{b_unit.unit_id}"
-            id_map[b_unit.unit_id] = prefixed
-            units.append(
-                ObservationUnit(
-                    unit_id=prefixed,
-                    modality=b_unit.modality,
-                    kind=b_unit.kind,
-                    features=b_unit.features,
-                    position={
-                        **b_unit.position,
-                        "depth": b_unit.position.get("depth", 0.0) + 1.0,
-                        "order": float(len(units)),
-                    },
-                    provenance=b_unit.provenance,
-                    metadata=b_unit.metadata,
+            ctype = headers.get("content-type", "").lower()
+            if "json" in ctype:
+                body_mod = "json"
+            elif "html" in ctype:
+                body_mod = "html"
+            elif "csv" in ctype or "tab-separated" in ctype:
+                body_mod = "table"
+            elif "text/" in ctype:
+                body_mod = "text"
+            else:
+                body_mod = "auto"
+            try:
+                body_obs = observe_raw_artifact(
+                    body_raw,
+                    source=f"{source}#body",
+                    revision=revision,
+                    modality=body_mod,
+                    max_nodes=remaining_nodes,
                 )
-            )
-        if body_obs.units and body_obs.units[0].unit_id in id_map:
-            edges.append(ObservationEdge("http:head", id_map[body_obs.units[0].unit_id], "has_body"))
-        for b_edge in body_obs.edges:
-            if b_edge.source_unit_id in id_map and b_edge.target_unit_id in id_map:
-                edges.append(
-                    ObservationEdge(
-                        id_map[b_edge.source_unit_id],
-                        id_map[b_edge.target_unit_id],
-                        b_edge.relation,
+            except PerceptionError:
+                body_obs = _observe_bytes(body_raw, source=f"{source}#body", revision=revision)
+            if bool(body_obs.metadata.get("truncated")):
+                truncated = True
+            body_modality = body_obs.modality
+            id_map: dict[str, str] = {}
+            for b_unit in body_obs.units:
+                if len(units) >= max_nodes:
+                    truncated = True
+                    break
+                prefixed = f"body/{b_unit.unit_id}"
+                id_map[b_unit.unit_id] = prefixed
+                units.append(
+                    ObservationUnit(
+                        unit_id=prefixed,
+                        modality=b_unit.modality,
+                        kind=b_unit.kind,
+                        features=b_unit.features,
+                        position={
+                            **b_unit.position,
+                            "depth": b_unit.position.get("depth", 0.0) + 1.0,
+                            "order": float(len(units)),
+                        },
+                        provenance=b_unit.provenance,
+                        metadata=b_unit.metadata,
                     )
                 )
+            if body_obs.units and body_obs.units[0].unit_id in id_map:
+                edges.append(ObservationEdge("http:head", id_map[body_obs.units[0].unit_id], "has_body"))
+            for b_edge in body_obs.edges:
+                if b_edge.source_unit_id in id_map and b_edge.target_unit_id in id_map:
+                    edges.append(
+                        ObservationEdge(
+                            id_map[b_edge.source_unit_id],
+                            id_map[b_edge.target_unit_id],
+                            b_edge.relation,
+                        )
+                    )
 
+    src_ref = SourceEvidenceRef(
+        source_id=source,
+        revision=revision,
+        digest=sha256_hex(data),
+        scope="PARTIAL_CAPTURE" if truncated else "COMPLETE",
+        locator=f"http[0:{len(data)}]",
+        adapter="vl.adapter.http.v1",
+        byte_start=0,
+        byte_end=len(data),
+    )
     return StructuralObservation(
         source_ref=src_ref,
         modality="http",
@@ -966,6 +1077,7 @@ def _observe_http(
             "is_response": is_response,
             "start_line": start_line[:256],
             "status_code": status_code,
+            "truncated": truncated,
         },
     )
 
@@ -975,8 +1087,20 @@ def detect_raw_modality(data: bytes) -> str:
     if not data:
         return "bytes"
     head = data[:512]
-    # Check raw HTTP/1.x wire prefix
-    for prefix in (b"HTTP/1.", b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"PATCH "):
+    # Check raw HTTP wire prefix
+    for prefix in (
+        b"HTTP/1.",
+        b"HTTP/2 ",
+        b"HTTP/3 ",
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"PATCH ",
+        b"OPTIONS ",
+        b"CONNECT ",
+    ):
         if head.startswith(prefix) and (b"\r\n" in head or b"\n" in head):
             return "http"
     stripped = data.lstrip()
@@ -1022,22 +1146,53 @@ def observe_raw_artifact(
     max_nodes: int = 4096,
 ) -> StructuralObservation:
     """Observe ANY raw internet or application artifact at face value into a source-linked graph."""
+    if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1:
+        raise PerceptionError("window_size must be a positive integer.")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise PerceptionError("max_bytes must be a positive integer.")
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        raise PerceptionError("max_nodes must be a positive integer.")
     data = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-    chosen = detect_raw_modality(data) if modality == "auto" else modality.strip().lower()
+    bytes_truncated = len(data) > max_bytes
+    sliced = data[:max_bytes]
+    is_auto = modality == "auto"
+    chosen = detect_raw_modality(sliced) if is_auto else modality.strip().lower()
     if chosen == "bytes":
         return _observe_bytes(
             data, source=source, revision=revision, window_size=window_size, max_bytes=max_bytes
         )
     if chosen == "text":
-        return _observe_text(data[:max_bytes], source=source, revision=revision, max_lines=max_nodes)
+        return _observe_text(
+            sliced, source=source, revision=revision, max_lines=max_nodes, bytes_truncated=bytes_truncated
+        )
     if chosen == "html":
-        return _observe_html(data[:max_bytes], source=source, revision=revision, max_nodes=max_nodes)
+        return _observe_html(
+            sliced, source=source, revision=revision, max_nodes=max_nodes, bytes_truncated=bytes_truncated
+        )
     if chosen == "json":
-        return _observe_json(data[:max_bytes], source=source, revision=revision, max_nodes=max_nodes)
+        return _observe_json(
+            sliced, source=source, revision=revision, max_nodes=max_nodes, bytes_truncated=bytes_truncated
+        )
     if chosen == "table":
-        return _observe_table(data[:max_bytes], source=source, revision=revision, max_rows=max_nodes)
+        try:
+            return _observe_table(
+                sliced,
+                source=source,
+                revision=revision,
+                max_rows=max_nodes,
+                max_nodes=max_nodes,
+                bytes_truncated=bytes_truncated,
+            )
+        except PerceptionError:
+            if is_auto:
+                return _observe_text(
+                    sliced, source=source, revision=revision, max_lines=max_nodes, bytes_truncated=bytes_truncated
+                )
+            raise
     if chosen == "http":
-        return _observe_http(data[:max_bytes], source=source, revision=revision, max_nodes=max_nodes)
+        return _observe_http(
+            sliced, source=source, revision=revision, max_nodes=max_nodes, bytes_truncated=bytes_truncated
+        )
     raise PerceptionError(f"Unsupported observation modality {modality!r}.")
 
 
@@ -1383,8 +1538,15 @@ class ActiveStreamObserver:
             and 0.0 < settle_ratio < inspect_ratio < novelty_ratio
         ):
             raise PerceptionError("Ratios must satisfy 0 < settle_ratio < inspect_ratio < novelty_ratio.")
-        if settle_after < 1 or min_observations < 1:
-            raise PerceptionError("settle_after and min_observations must be >= 1.")
+        if (
+            isinstance(settle_after, bool)
+            or not isinstance(settle_after, int)
+            or settle_after < 1
+            or isinstance(min_observations, bool)
+            or not isinstance(min_observations, int)
+            or min_observations < 1
+        ):
+            raise PerceptionError("settle_after and min_observations must be positive integers.")
 
         self.dimension = dimension
         self.stream_id = stream_id
@@ -1563,7 +1725,16 @@ class ActiveStreamObserver:
             raise PerceptionError("State encoder_id mismatch.")
         if state.get("stream_id") != self.stream_id or state.get("dimension") != self.dimension:
             raise PerceptionError("State stream_id or dimension mismatch.")
-        if state.get("configuration") != self.state_dict()["configuration"]:
+        cfg = state.get("configuration")
+        expected_cfg = self.state_dict()["configuration"]
+        if (
+            not isinstance(cfg, Mapping)
+            or set(cfg.keys()) != set(expected_cfg.keys())
+            or any(
+                isinstance(cfg[k], bool) or cfg[k] != expected_cfg[k]
+                for k in expected_cfg
+            )
+        ):
             raise PerceptionError("State configuration mismatch.")
         seq = state.get("sequence")
         stable = state.get("stable_steps")
@@ -1574,7 +1745,7 @@ class ActiveStreamObserver:
             or isinstance(stable, bool)
             or not isinstance(stable, int)
             or stable < 0
-            or stable > seq
+            or stable > max(0, seq - 1)
         ):
             raise PerceptionError("Invalid observer sequence counters.")
 
@@ -1659,9 +1830,19 @@ class ModelStateTensorRef:
     page_digests: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if type(self.name) is not str or not self.name.strip():
+            raise ModelStateRefusedError("State tensor name must be a non-empty string.")
         if self.dtype not in _DTYPE_BITS:
             raise ModelStateRefusedError(f"Unsupported state tensor dtype {self.dtype!r}.")
-        total_bits = math.prod(self.shape) * _DTYPE_BITS[self.dtype]
+        dims = tuple(self.shape)
+        if any(type(d) is not int or d < 0 for d in dims):
+            raise ModelStateRefusedError(
+                f"State tensor {self.name!r} shape must contain non-negative integers, got {dims!r}."
+            )
+        object.__setattr__(self, "shape", dims)
+        if type(self.byte_length) is not int or self.byte_length < 0:
+            raise ModelStateRefusedError("State tensor byte_length must be a non-negative integer.")
+        total_bits = math.prod(dims) * _DTYPE_BITS[self.dtype]
         if total_bits % 8 != 0 or (total_bits // 8) != self.byte_length:
             raise ModelStateRefusedError(
                 f"State tensor {self.name!r} dtype/shape byte length mismatch: expected {total_bits // 8}, got {self.byte_length}."
@@ -1671,16 +1852,23 @@ class ModelStateTensorRef:
     def from_bytes(
         cls, name: str, dtype: str, shape: tuple[int, ...], raw: bytes, page_space: PageSpace
     ) -> ModelStateTensorRef:
+        if type(raw) is not bytes:
+            raise ModelStateRefusedError("State tensor payload must be immutable bytes.")
         if dtype not in _DTYPE_BITS:
             raise ModelStateRefusedError(f"Unsupported state tensor dtype {dtype!r}.")
-        expected_bits = math.prod(shape) * _DTYPE_BITS[dtype]
+        dims = tuple(shape)
+        if any(type(d) is not int or d < 0 for d in dims):
+            raise ModelStateRefusedError(
+                f"State tensor {name!r} shape must contain non-negative integers, got {dims!r}."
+            )
+        expected_bits = math.prod(dims) * _DTYPE_BITS[dtype]
         if expected_bits % 8 != 0 or len(raw) != (expected_bits // 8):
             raise ModelStateRefusedError(f"Byte length mismatch for state tensor {name!r}.")
         page_digests = _pagespace_put_blob(page_space, raw)
         return cls(
             name=name,
             dtype=dtype,
-            shape=tuple(int(d) for d in shape),
+            shape=dims,
             byte_length=len(raw),
             content_sha256=sha256_hex(raw),
             page_digests=page_digests,
@@ -1695,6 +1883,22 @@ class ModelStateTensorRef:
             "page_digests": list(self.page_digests),
             "shape": list(self.shape),
         }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> ModelStateTensorRef:
+        expected = {"byte_length", "content_sha256", "dtype", "name", "page_digests", "shape"}
+        if not isinstance(payload, Mapping) or set(payload.keys()) != expected:
+            raise ModelStateRefusedError("Invalid ModelStateTensorRef record fields.")
+        if not isinstance(payload["shape"], list) or not isinstance(payload["page_digests"], list):
+            raise ModelStateRefusedError("Invalid shape or page_digests in ModelStateTensorRef record.")
+        return cls(
+            name=payload["name"],
+            dtype=payload["dtype"],
+            shape=tuple(payload["shape"]),
+            byte_length=payload["byte_length"],
+            content_sha256=str(payload["content_sha256"]),
+            page_digests=tuple(str(d) for d in payload["page_digests"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -1749,6 +1953,53 @@ class ModelStateSnapshotV2:
             },
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input_prefix_digest": self.input_prefix_digest,
+            "model_ground_digest": self.model_ground_digest,
+            "parent_snapshot_digest": self.parent_snapshot_digest,
+            "position": self.position,
+            "realizer_id": self.realizer_id,
+            "runtime_cursor": dict(self.runtime_cursor),
+            "sequence_id": self.sequence_id,
+            "snapshot_digest": self.snapshot_digest,
+            "state_kind": self.state_kind,
+            "tensors": [t.to_dict() for t in self.tensors],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> ModelStateSnapshotV2:
+        expected = {
+            "input_prefix_digest",
+            "model_ground_digest",
+            "parent_snapshot_digest",
+            "position",
+            "realizer_id",
+            "runtime_cursor",
+            "sequence_id",
+            "snapshot_digest",
+            "state_kind",
+            "tensors",
+        }
+        if not isinstance(payload, Mapping) or set(payload.keys()) != expected:
+            raise ModelStateRefusedError("Invalid ModelStateSnapshotV2 journal record.")
+        if not isinstance(payload["tensors"], list) or not isinstance(payload["runtime_cursor"], Mapping):
+            raise ModelStateRefusedError("Malformed tensors or runtime_cursor in snapshot record.")
+        snap = cls(
+            model_ground_digest=str(payload["model_ground_digest"]),
+            sequence_id=str(payload["sequence_id"]),
+            state_kind=str(payload["state_kind"]),
+            position=payload["position"],
+            input_prefix_digest=str(payload["input_prefix_digest"]),
+            realizer_id=str(payload["realizer_id"]),
+            tensors=tuple(ModelStateTensorRef.from_dict(t) for t in payload["tensors"]),
+            parent_snapshot_digest=payload["parent_snapshot_digest"],
+            runtime_cursor=payload["runtime_cursor"],
+        )
+        if snap.snapshot_digest != payload["snapshot_digest"]:
+            raise ModelStateRefusedError("ModelStateSnapshotV2 digest mismatch in journal record.")
+        return snap
+
 
 class RestoredModelState:
     """Bounded, CAS-verified handle over a restored `ModelStateSnapshotV2`."""
@@ -1769,7 +2020,15 @@ class RestoredModelState:
         return {name: self.verify_tensor(name) for name in sorted(self.tensors)}
 
     def read_tensor_range(self, name: str, offset: int, length: int) -> bytes:
-        if length < 0 or length > MAX_WINDOW or offset < 0:
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or isinstance(length, bool)
+            or not isinstance(length, int)
+            or length < 0
+            or length > MAX_WINDOW
+            or offset < 0
+        ):
             raise ModelStateRefusedError(
                 f"Bounded state read must satisfy 0 <= length <= {MAX_WINDOW} and offset >= 0."
             )
@@ -1782,7 +2041,7 @@ class RestoredModelState:
         return raw[offset : offset + length]
 
     def iter_tensor_chunks(self, name: str, *, chunk_size: int = MAX_WINDOW) -> Iterator[bytes]:
-        if chunk_size < 1 or chunk_size > MAX_WINDOW:
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1 or chunk_size > MAX_WINDOW:
             raise ModelStateRefusedError(f"chunk_size must lie in [1, {MAX_WINDOW}].")
         ref = self.tensors[name]
         raw = _pagespace_get_blob(self._page_space, ref.page_digests, ref.byte_length)
@@ -1793,19 +2052,84 @@ class RestoredModelState:
 
 
 class CausalModelStateJournal:
-    """Compare-and-swap lineage journal for `ModelStateSnapshotV2` backed by `PageSpace`."""
+    """Compare-and-swap lineage journal for `ModelStateSnapshotV2` backed by `PageSpace`.
 
-    def __init__(self, page_space: PageSpace) -> None:
+    When `journal_path` is provided, every committed snapshot is durably appended to a
+    hash-chained JSONL journal (`advisory_file_lock` + `fsync`), surviving process restarts
+    and failing closed on any journal tampering or page corruption!
+    """
+
+    def __init__(self, page_space: PageSpace, *, journal_path: Path | str | None = None) -> None:
         self.page_space = page_space
+        self.journal_path: Path | None = Path(journal_path) if journal_path is not None else None
+        self._lock = threading.RLock()
+        self._lock_path: Path | None = (
+            self.journal_path.with_name(f".{self.journal_path.name}.lock")
+            if self.journal_path is not None
+            else None
+        )
         self._streams: dict[tuple[str, str, str], list[ModelStateSnapshotV2]] = {}
         self._by_digest: dict[str, ModelStateSnapshotV2] = {}
+        self._chain_head_digest: str = sha256_hex(b"vl.model-state-journal.genesis.v2")
+        self._synced_offset: int = 0
+        if self.journal_path is not None:
+            self.journal_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.journal_path.is_file():
+                self._replay_from_disk()
 
-    def put_snapshot(
-        self,
-        snapshot: ModelStateSnapshotV2,
-        *,
-        expected_head_digest: str | None,
-    ) -> str:
+    def _replay_from_disk(self) -> None:
+        assert self.journal_path is not None and self._lock_path is not None
+        with self._lock, advisory_file_lock(self._lock_path):
+            self._sync_from_disk_locked()
+
+    def _sync_from_disk_locked(self) -> None:
+        if self.journal_path is None or not self.journal_path.is_file():
+            return
+        size = self.journal_path.stat().st_size
+        if size == self._synced_offset:
+            return
+        if size < self._synced_offset:
+            raise ModelStateRefusedError("CausalModelStateJournal file shrank unexpectedly (possible truncation/tamper).")
+        with self.journal_path.open("rb") as fh:
+            fh.seek(self._synced_offset)
+            raw_chunk = fh.read()
+            new_offset = fh.tell()
+        if raw_chunk and not raw_chunk.endswith(b"\n"):
+            raise ModelStateRefusedError("Incomplete trailing line in CausalModelStateJournal.")
+        for raw_line in raw_chunk.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                rec = parse_strict_json(raw_line)
+            except CanonicalError as exc:
+                raise ModelStateRefusedError(f"Corrupted CausalModelStateJournal JSON record: {exc}") from exc
+            if not isinstance(rec, Mapping) or rec.get("schema") != "vl.model-state-journal-entry.v2":
+                raise ModelStateRefusedError("Unsupported CausalModelStateJournal entry schema.")
+            if rec.get("prev_entry_digest") != self._chain_head_digest:
+                raise ModelStateRefusedError("CausalModelStateJournal hash chain broken.")
+            snap = ModelStateSnapshotV2.from_dict(rec["snapshot"])
+            expected_entry_dg = domain_digest(
+                "vl.model-state-journal-entry.v2",
+                {"prev_entry_digest": self._chain_head_digest, "snapshot_digest": snap.snapshot_digest},
+            )
+            if rec.get("entry_digest") != expected_entry_dg:
+                raise ModelStateRefusedError("CausalModelStateJournal entry digest mismatch.")
+            key = (snap.model_ground_digest, snap.sequence_id, snap.state_kind)
+            chain = self._streams.setdefault(key, [])
+            if not chain:
+                if snap.position != 0 or snap.parent_snapshot_digest is not None:
+                    raise ModelStateRefusedError("Corrupted genesis entry in CausalModelStateJournal.")
+            else:
+                prev = chain[-1]
+                if snap.position != prev.position + 1 or snap.parent_snapshot_digest != prev.snapshot_digest:
+                    raise ModelStateRefusedError("Corrupted lineage in CausalModelStateJournal.")
+            chain.append(snap)
+            self._by_digest[snap.snapshot_digest] = snap
+            self._chain_head_digest = expected_entry_dg
+        self._synced_offset = new_offset
+
+    def _put_snapshot_locked(self, snapshot: ModelStateSnapshotV2, *, expected_head_digest: str | None) -> str:
+        self._sync_from_disk_locked()
         key = (snapshot.model_ground_digest, snapshot.sequence_id, snapshot.state_kind)
         chain = self._streams.setdefault(key, [])
         cur_head = chain[-1].snapshot_digest if chain else None
@@ -1826,18 +2150,57 @@ class CausalModelStateJournal:
         restored = RestoredModelState(snapshot, self.page_space)
         restored.verify_all()
         dg = snapshot.snapshot_digest
+        if self.journal_path is not None:
+            entry_dg = domain_digest(
+                "vl.model-state-journal-entry.v2",
+                {"prev_entry_digest": self._chain_head_digest, "snapshot_digest": dg},
+            )
+            line = canonical_bytes(
+                {
+                    "entry_digest": entry_dg,
+                    "prev_entry_digest": self._chain_head_digest,
+                    "schema": "vl.model-state-journal-entry.v2",
+                    "snapshot": snapshot.to_dict(),
+                }
+            ) + b"\n"
+            with self.journal_path.open("ab") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+                self._synced_offset = fh.tell()
+            self._chain_head_digest = entry_dg
         chain.append(snapshot)
         self._by_digest[dg] = snapshot
         return dg
 
+    def put_snapshot(
+        self,
+        snapshot: ModelStateSnapshotV2,
+        *,
+        expected_head_digest: str | None,
+    ) -> str:
+        with self._lock:
+            if self._lock_path is not None:
+                with advisory_file_lock(self._lock_path):
+                    return self._put_snapshot_locked(snapshot, expected_head_digest=expected_head_digest)
+            return self._put_snapshot_locked(snapshot, expected_head_digest=expected_head_digest)
+
     def head_digest(self, model_ground_digest: str, sequence_id: str, state_kind: str) -> str | None:
-        chain = self._streams.get((model_ground_digest, sequence_id, state_kind))
-        return chain[-1].snapshot_digest if chain else None
+        with self._lock:
+            if self._lock_path is not None:
+                with advisory_file_lock(self._lock_path):
+                    self._sync_from_disk_locked()
+            chain = self._streams.get((model_ground_digest, sequence_id, state_kind))
+            return chain[-1].snapshot_digest if chain else None
 
     def restore(self, snapshot_digest: str) -> RestoredModelState:
-        snap = self._by_digest.get(snapshot_digest)
-        if snap is None:
-            raise ModelStateRefusedError(f"Unknown snapshot_digest {snapshot_digest!r}.")
+        with self._lock:
+            if self._lock_path is not None:
+                with advisory_file_lock(self._lock_path):
+                    self._sync_from_disk_locked()
+            snap = self._by_digest.get(snapshot_digest)
+            if snap is None:
+                raise ModelStateRefusedError(f"Unknown snapshot_digest {snapshot_digest!r}.")
         restored = RestoredModelState(snap, self.page_space)
         restored.verify_all()
         return restored

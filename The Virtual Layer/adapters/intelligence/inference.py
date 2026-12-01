@@ -235,6 +235,7 @@ class ShardedSafetensorsRangeMemory:
         revision: str = "main",
         file_fetcher: Callable[[str], bytes] | None = None,
         shard_range_fetcher: Callable[[str, int, int], tuple[bytes, int | None]] | None = None,
+        load_index: bool = True,
     ) -> None:
         self.repo_id = repo_id
         self.revision = revision
@@ -259,7 +260,8 @@ class ShardedSafetensorsRangeMemory:
         self.is_sharded: bool = False
 
         self.config: dict[str, Any] = json.loads(self.fetch_repo_file("config.json").decode("utf-8"))
-        self._init_index()
+        if load_index:
+            self._init_index()
 
     def close(self) -> None:
         self._http_pool.close()
@@ -867,7 +869,8 @@ class _LinearWeightSlot:
         if also_quantize_i8:
             # Always compute exact per-row INT8 quantization error even on CPU-only hosts!
             max_abs = np.max(np.abs(self.w_cpu), axis=1).astype(np.float32)
-            scales = np.where(max_abs > 0.0, max_abs / np.float32(127.0), np.float32(1.0)).astype(np.float32)
+            raw_scales = (max_abs / np.float32(127.0)).astype(np.float32)
+            scales = np.where(raw_scales > 0.0, raw_scales, np.float32(1.0)).astype(np.float32)
             q_i8 = np.clip(np.rint(self.w_cpu / scales[:, None]), -127, 127).astype(np.int8)
             w_deq = (q_i8.astype(np.float32) * scales[:, None]).astype(np.float32)
             self._w_i8_cpu_deq = w_deq
@@ -925,6 +928,45 @@ class _LinearWeightSlot:
                 self._handle_i8 = None
 
 
+class _PooledWeightSlot:
+    """Thin adapter binding one tensor key into a shared LRU `VramResidentPool` (`fp32`/`int8`/`int4`/`fp4`)."""
+
+    def __init__(
+        self,
+        pool: Any,
+        pool_key: str,
+        w_nk: np.ndarray,
+        *,
+        quant_mode: str = "int4",
+        pinned: bool = False,
+        keep_cpu_ref: bool = False,
+    ) -> None:
+        self._pool = pool
+        self._key = pool_key
+        self._quant_mode = quant_mode
+        self._pinned = pinned
+        self._w_loader_arr = np.ascontiguousarray(w_nk, dtype=np.float32)
+        self.w_cpu = self._w_loader_arr if keep_cpu_ref else None
+        self._pool.put_or_get(pool_key, self._w_loader_arr, quant_mode=quant_mode, pinned=pinned)
+
+    @property
+    def on_gpu(self) -> bool:
+        return bool(self._pool.on_gpu)
+
+    def linear_f32(self, x_mk: np.ndarray) -> np.ndarray:
+        return self._pool.linear(
+            self._key,
+            x_mk,
+            self._w_loader_arr,
+            quant_mode=self._quant_mode,
+            pinned=self._pinned,
+        )
+
+    def close(self) -> None:
+        # Caller owns `VramResidentPool` lifecycle so hot experts stay resident across calls/steps!
+        return None
+
+
 class StreamingTransformerEngine:
     r"""Real multi-layer dense & sharded Top-K MoE inference engine backed by `DiskPageSpace` + RTX CUDA.
 
@@ -942,10 +984,17 @@ class StreamingTransformerEngine:
         *,
         use_cuda: bool = True,
         max_layers: int | None = None,
+        vram_pool: Any | None = None,
+        weight_quant_mode: str = "fp32",
+        active_observer: Any | None = None,
     ) -> None:
         self.mem = range_memory
         self.cfg = range_memory.config
         self.use_cuda = bool(use_cuda)
+        self.vram_pool = vram_pool
+        self.weight_quant_mode = str(weight_quant_mode).strip().lower()
+        self.active_observer = active_observer
+        self.active_routes: dict[str, int] = {"WARMUP": 0, "ROUTINE": 0, "INSPECT": 0, "NOVEL": 0}
         self.tokenizer = SimpleBpeTokenizer.from_range_memory(range_memory)
 
         self.model_type = str(self.cfg.get("model_type", "llama"))
@@ -989,10 +1038,36 @@ class StreamingTransformerEngine:
     def __exit__(self, *args: Any) -> None:
         self.close()
 
-    def _make_slot(self, w: np.ndarray, *, also_i8: bool = False) -> _LinearWeightSlot:
+    def _make_slot(
+        self,
+        w: np.ndarray,
+        *,
+        also_i8: bool = False,
+        pool_key: str | None = None,
+        pinned: bool = False,
+    ) -> Any:
+        if self.vram_pool is not None and pool_key is not None and not also_i8:
+            sl: Any = _PooledWeightSlot(
+                self.vram_pool,
+                pool_key,
+                w,
+                quant_mode=self.weight_quant_mode,
+                pinned=pinned,
+            )
+            self._slots.append(sl)
+            return sl
         sl = _LinearWeightSlot(w, use_cuda=self.use_cuda, also_quantize_i8=also_i8)
         self._slots.append(sl)
         return sl
+
+    def _observe_hidden_state(self, x: np.ndarray, *, unit_id: str) -> str | None:
+        if self.active_observer is None:
+            return None
+        vec = np.asarray(x[-1], dtype=np.float64).ravel()
+        step = self.active_observer.observe_vector(vec.tolist(), unit_id=unit_id)
+        r = step.route.value
+        self.active_routes[r] = self.active_routes.get(r, 0) + 1
+        return r
 
     def _rms_norm(self, x: np.ndarray, w: np.ndarray) -> np.ndarray:
         return BRIDGE.rms_norm_f32(x, w, self.eps)
@@ -1036,13 +1111,13 @@ class StreamingTransformerEngine:
         ld: dict[str, Any] = {
             "attn_norm": attn_norm,
             "ffn_norm": ffn_norm,
-            "wq": self._make_slot(wq),
-            "wk": self._make_slot(wk),
-            "wv": self._make_slot(wv),
-            "wo": self._make_slot(wo),
-            "w_gate": self._make_slot(w_gate),
-            "w_up": self._make_slot(w_up),
-            "w_down": self._make_slot(w_down),
+            "wq": self._make_slot(wq, pool_key=f"{self.mem.repo_id}:{pfx}.q"),
+            "wk": self._make_slot(wk, pool_key=f"{self.mem.repo_id}:{pfx}.k"),
+            "wv": self._make_slot(wv, pool_key=f"{self.mem.repo_id}:{pfx}.v"),
+            "wo": self._make_slot(wo, pool_key=f"{self.mem.repo_id}:{pfx}.o"),
+            "w_gate": self._make_slot(w_gate, pool_key=f"{self.mem.repo_id}:{pfx}.gate"),
+            "w_up": self._make_slot(w_up, pool_key=f"{self.mem.repo_id}:{pfx}.up"),
+            "w_down": self._make_slot(w_down, pool_key=f"{self.mem.repo_id}:{pfx}.down"),
         }
         for b_short, b_full in (
             ("bq", f"{pfx}.self_attn.q_proj.bias"),
@@ -1207,6 +1282,7 @@ class StreamingTransformerEngine:
 
                 x = self._forward_dense_layer_kv(l_idx, x, pos, k_cache, v_cache)
                 layers_executed_total += 1
+                self._observe_hidden_state(x, unit_id=f"step{step}:L{l_idx}")
 
                 if early_exit and l_idx == probe_layer and l_idx < self.n_layers - 1:
                     if active_ee_eps is None and step == 0:
@@ -1308,9 +1384,12 @@ class StreamingTransformerEngine:
             sketch_dict = sketch.to_dict()
 
         return {
+            "active_routes": dict(self.active_routes) if self.active_observer is not None else None,
             "adaptive_precision": adaptive_precision,
             "completion_text": completion_text,
-            "cuda_resident_active": bool(self._lm_head_slot.on_gpu),
+            "cuda_resident_active": bool(
+                self._lm_head_slot.on_gpu or (self.vram_pool is not None and self.vram_pool.on_gpu)
+            ),
             "decode_tokens_per_sec": round(max(1, len(generated_ids) - 1) / decode_s, 2) if len(generated_ids) > 1 else None,
             "early_exit_bound_mode": ee_bound_mode,
             "early_exits_certified": early_exits_certified,
@@ -1328,6 +1407,8 @@ class StreamingTransformerEngine:
             "status": "PASS",
             "token_receipts": token_receipts,
             "total_seconds": round(total_s, 3),
+            "vram_pool_stats": self.vram_pool.stats() if self.vram_pool is not None else None,
+            "weight_quant_mode": self.weight_quant_mode,
         }
 
     # ------------------------------------------------------------------
@@ -1454,31 +1535,75 @@ class StreamingTransformerEngine:
                     token_top_idx.append(idx)
                     active_experts.update(idx)
 
-                # Concurrently prefetch ONLY active experts' weights over keep-alive HTTPS into DiskPageSpace CAS!
-                exp_names: list[str] = []
-                for e in sorted(active_experts):
-                    exp_names.extend(
-                        [
-                            f"{pfx}.mlp.experts.{e}.gate_proj.weight",
-                            f"{pfx}.mlp.experts.{e}.up_proj.weight",
-                            f"{pfx}.mlp.experts.{e}.down_proj.weight",
-                        ]
-                    )
-                self.mem.prefetch_tensors(exp_names, max_workers=4)
+                # Concurrently prefetch ONLY active experts' weights (supports both per-expert and fused-3D MoE layouts!)
+                fused_gate_up_name = f"{pfx}.mlp.experts.gate_up_proj"
+                fused_down_name = f"{pfx}.mlp.experts.down_proj"
+                is_fused_3d = self.mem.has_tensor(fused_gate_up_name) and self.mem.has_tensor(fused_down_name)
+                provider_3d = None
+                if is_fused_3d:
+                    from adapters.intelligence.weight_store import UniversalHttpWeightProvider
 
-                exp_weights: dict[int, tuple[_LinearWeightSlot, _LinearWeightSlot, _LinearWeightSlot]] = {}
+                    provider_3d = UniversalHttpWeightProvider(self.mem, vram_pool=self.vram_pool)
+                else:
+                    exp_names: list[str] = []
+                    for e in sorted(active_experts):
+                        exp_names.extend(
+                            [
+                                f"{pfx}.mlp.experts.{e}.gate_proj.weight",
+                                f"{pfx}.mlp.experts.{e}.up_proj.weight",
+                                f"{pfx}.mlp.experts.{e}.down_proj.weight",
+                            ]
+                        )
+                    self.mem.prefetch_tensors(exp_names, max_workers=4)
+
+                exp_weights: dict[int, tuple[Any, Any, Any]] = {}
                 for e in sorted(active_experts):
-                    eg, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.gate_proj.weight")
-                    eu, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.up_proj.weight")
-                    ed, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.down_proj.weight")
-                    eg_s = _LinearWeightSlot(eg, use_cuda=self.use_cuda)
-                    eu_s = _LinearWeightSlot(eu, use_cuda=self.use_cuda)
-                    ed_s = _LinearWeightSlot(ed, use_cuda=self.use_cuda)
+                    if is_fused_3d and provider_3d is not None:
+                        egu, _ = provider_3d.fetch_expert_slice(fused_gate_up_name, e)
+                        mid = int(egu.shape[0]) // 2
+                        eg = np.ascontiguousarray(egu[:mid], dtype=np.float32)
+                        eu = np.ascontiguousarray(egu[mid:], dtype=np.float32)
+                        ed, _ = provider_3d.fetch_expert_slice(fused_down_name, e)
+                    else:
+                        eg, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.gate_proj.weight")
+                        eu, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.up_proj.weight")
+                        ed, _ = self.mem.fetch_tensor(f"{pfx}.mlp.experts.{e}.down_proj.weight")
+                    if self.vram_pool is not None:
+                        eg_s: Any = _PooledWeightSlot(
+                            self.vram_pool,
+                            f"{self.mem.repo_id}:{pfx}.exp.{e}.gate",
+                            eg,
+                            quant_mode=self.weight_quant_mode,
+                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                        )
+                        eu_s: Any = _PooledWeightSlot(
+                            self.vram_pool,
+                            f"{self.mem.repo_id}:{pfx}.exp.{e}.up",
+                            eu,
+                            quant_mode=self.weight_quant_mode,
+                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                        )
+                        ed_s: Any = _PooledWeightSlot(
+                            self.vram_pool,
+                            f"{self.mem.repo_id}:{pfx}.exp.{e}.down",
+                            ed,
+                            quant_mode=self.weight_quant_mode,
+                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                        )
+                    else:
+                        eg_s = _LinearWeightSlot(eg, use_cuda=self.use_cuda)
+                        eu_s = _LinearWeightSlot(eu, use_cuda=self.use_cuda)
+                        ed_s = _LinearWeightSlot(ed, use_cuda=self.use_cuda)
+                    cuda_used = cuda_used or eg_s.on_gpu
                     layer_slots.extend([eg_s, eu_s, ed_s])
                     exp_weights[e] = (eg_s, eu_s, ed_s)
 
                 moe_out = np.zeros_like(x, dtype=np.float64)
-                moe_ref64 = np.zeros_like(x, dtype=np.float64) if (verify_layer0_f64 and l_idx == 0) else None
+                moe_ref64 = (
+                    np.zeros_like(x, dtype=np.float64)
+                    if (verify_layer0_f64 and l_idx == 0 and self.weight_quant_mode == "fp32")
+                    else None
+                )
                 for t in range(seq_len):
                     idx = token_top_idx[t]
                     w_sel = np.array([r_probs[t, e] for e in idx], dtype=np.float64)
@@ -1492,7 +1617,7 @@ class StreamingTransformerEngine:
                         u = eu_s.linear_f32(ht)
                         y_e = ed_s.linear_f32(silu * u).astype(np.float64)
                         moe_out[t] += we * y_e[0]
-                        if moe_ref64 is not None:
+                        if moe_ref64 is not None and eg_s.w_cpu is not None:
                             ref_e = swiglu_mlp(
                                 ht.astype(np.float64),
                                 eg_s.w_cpu.astype(np.float64),
@@ -1505,8 +1630,9 @@ class StreamingTransformerEngine:
                     layer0_f64_max_diff = float(np.max(np.abs(moe_out - moe_ref64)))
 
                 x = x + moe_out.astype(np.float32)
+                self._observe_hidden_state(x, unit_id=f"moe:L{l_idx}")
             finally:
-                # Always free this layer's GPU handles even on exception so VRAM stays strictly bounded!
+                # Always free non-pooled GPU handles even on exception so VRAM stays strictly bounded!
                 for s in layer_slots:
                     s.close()
 
@@ -1518,6 +1644,7 @@ class StreamingTransformerEngine:
                     "active_fraction": round(len(active_experts) / float(num_experts), 4),
                     "experts_fetched": len(active_experts),
                     "experts_total": num_experts,
+                    "fused_3d": is_fused_3d,
                     "layer": l_idx,
                     "output_l2_norm": round(float(np.linalg.norm(x)), 6),
                 }
@@ -1530,6 +1657,7 @@ class StreamingTransformerEngine:
             ).to_dict()
 
         return {
+            "active_routes": dict(self.active_routes) if self.active_observer is not None else None,
             "cuda_resident_active": cuda_used,
             "embedding_slice": emb_meta,
             "experts_fetched_fraction": round(total_experts_fetched / float(max(1, total_experts_possible)), 4),
@@ -1546,6 +1674,8 @@ class StreamingTransformerEngine:
             "status": "PASS",
             "top_k": top_k,
             "total_seconds": round(time.perf_counter() - t0, 3),
+            "vram_pool_stats": self.vram_pool.stats() if self.vram_pool is not None else None,
+            "weight_quant_mode": self.weight_quant_mode,
         }
 
 

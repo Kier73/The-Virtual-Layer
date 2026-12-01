@@ -17,6 +17,7 @@ from collections.abc import Mapping
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -235,12 +236,18 @@ class VLDaemonRuntime:
             raw = str(payload["text"])
         else:
             raise VLRouterError("observe_raw requires 'text' or 'data_b64'.")
+        dim = payload.get("dimension", 64)
+        top_k = payload.get("top_k", 5)
+        if isinstance(dim, bool) or not isinstance(dim, int) or not (1 <= dim <= 4096):
+            raise VLRouterError("observe_raw 'dimension' must be an integer in [1, 4096].")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 256):
+            raise VLRouterError("observe_raw 'top_k' must be an integer in [0, 256].")
         return inspect_raw_artifact(
             raw,
             source=str(payload.get("source", "daemon-raw")),
             modality=str(payload.get("modality", "auto")),
-            dimension=int(payload.get("dimension", 64)),
-            top_k=int(payload.get("top_k", 5)),
+            dimension=dim,
+            top_k=top_k,
         )
 
     def inspect_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -249,11 +256,24 @@ class VLDaemonRuntime:
         from adapters.intelligence.inference import ShardedSafetensorsRangeMemory
         from adapters.intelligence.weight_store import inspect_model_architecture
 
-        vram_cap = int(float(payload.get("vram_gb", 6.8)) * (1024**3))
+        raw_vram_gb = payload.get("vram_gb", 6.8)
+        if isinstance(raw_vram_gb, bool) or not isinstance(raw_vram_gb, (int, float)):
+            raise VLRouterError("inspect_model 'vram_gb' must be a positive finite number.")
+        vram_gb = float(raw_vram_gb)
+        if not math.isfinite(vram_gb) or vram_gb <= 0.0:
+            raise VLRouterError("inspect_model 'vram_gb' must be a positive finite number.")
+        vram_cap = max(1, int(vram_gb * (1024**3)))
         if isinstance(payload.get("config"), Mapping):
+            t_names = payload.get("tensor_names")
+            if t_names is not None and (
+                isinstance(t_names, (str, bytes))
+                or not isinstance(t_names, list)
+                or any(not isinstance(t, str) for t in t_names)
+            ):
+                raise VLRouterError("inspect_model 'tensor_names' must be a list of strings.")
             arch = inspect_model_architecture(
                 payload["config"],
-                tensor_names=payload.get("tensor_names"),
+                tensor_names=t_names,
                 total_model_bytes=payload.get("total_model_bytes"),
                 vram_cap_bytes=vram_cap,
             )
@@ -261,19 +281,23 @@ class VLDaemonRuntime:
         repo_id = str(payload.get("repo_id", "")).strip()
         if not repo_id:
             raise VLRouterError("inspect_model requires 'repo_id' or inline 'config'.")
+        fast_mode = bool(payload.get("fast", False))
         mem = ShardedSafetensorsRangeMemory(
-            repo_id, page_space=self.page_space, revision=str(payload.get("revision", "main"))
+            repo_id,
+            page_space=self.page_space,
+            revision=str(payload.get("revision", "main")),
+            load_index=not fast_mode,
         )
         try:
             arch = inspect_model_architecture(
                 mem.config,
-                tensor_names=list(mem.weight_map.keys()),
+                tensor_names=None if fast_mode else list(mem.weight_map.keys()),
                 total_model_bytes=mem.total_model_bytes,
                 vram_cap_bytes=vram_cap,
             )
             return {
                 "architecture": arch,
-                "mode": "remote_header_probe",
+                "mode": "remote_config_fast_probe" if fast_mode else "remote_header_probe",
                 "range_memory_stats": mem.stats(),
                 "repo_id": repo_id,
                 "status": "PASS",

@@ -17,7 +17,11 @@ import sys
 
 import numpy as np
 import pytest
-import torch
+
+try:
+    import torch as _torch
+except ImportError:
+    _torch = None
 
 from adapters.cuda import (
     CUDA_BRIDGE,
@@ -473,29 +477,43 @@ def test_universal_wire_codecs_fused_3d_moe_and_2026_primitives_torch_f64_parity
     s0_np = rng.standard_normal((h_n, dv, dk)).astype(np.float32)
     y_gdn, s1_gdn = realize_gated_deltanet_step(q_np, k_np, v_np, a_np, b_np, s0_np)
 
-    # Independent torch.float64 oracle for S_t = alpha * S_{t-1} (I - beta k k^T) + beta v k^T, y = S_t q
-    q_t = torch.tensor(q_np, dtype=torch.float64)
-    k_t = torch.tensor(k_np, dtype=torch.float64)
-    v_t = torch.tensor(v_np, dtype=torch.float64)
-    a_t = torch.tensor(a_np, dtype=torch.float64)
-    b_t = torch.tensor(b_np, dtype=torch.float64)
-    s0_t = torch.tensor(s0_np, dtype=torch.float64)
-    eye = torch.eye(dk, dtype=torch.float64).unsqueeze(0)
-    kk = torch.einsum("hi,hj->hij", k_t, k_t)
-    vk = torch.einsum("hv,hk->hvk", v_t, k_t)
-    s1_ref = a_t[:, None, None] * torch.matmul(s0_t, eye - b_t[:, None, None] * kk) + b_t[:, None, None] * vk
-    y_ref = torch.einsum("hvk,hk->hv", s1_ref, q_t)
-    assert float(np.max(np.abs(y_gdn - y_ref.numpy()))) < 1e-5
-    assert float(np.max(np.abs(s1_gdn - s1_ref.numpy()))) < 1e-5
+    # Independent float64 oracle (torch.float64 when available, else independent np.float64 matrix form)
+    if _torch is not None:
+        q_t = _torch.tensor(q_np, dtype=_torch.float64)
+        k_t = _torch.tensor(k_np, dtype=_torch.float64)
+        v_t = _torch.tensor(v_np, dtype=_torch.float64)
+        a_t = _torch.tensor(a_np, dtype=_torch.float64)
+        b_t = _torch.tensor(b_np, dtype=_torch.float64)
+        s0_t = _torch.tensor(s0_np, dtype=_torch.float64)
+        eye = _torch.eye(dk, dtype=_torch.float64).unsqueeze(0)
+        kk = _torch.einsum("hi,hj->hij", k_t, k_t)
+        vk = _torch.einsum("hv,hk->hvk", v_t, k_t)
+        s1_ref = (a_t[:, None, None] * _torch.matmul(s0_t, eye - b_t[:, None, None] * kk) + b_t[:, None, None] * vk).numpy()
+        y_ref = _torch.einsum("hvk,hk->hv", _torch.tensor(s1_ref, dtype=_torch.float64), q_t).numpy()
+    else:
+        eye_np = np.eye(dk, dtype=np.float64)[None, :, :]
+        kk_np = k_np.astype(np.float64)[:, :, None] * k_np.astype(np.float64)[:, None, :]
+        vk_np = v_np.astype(np.float64)[:, :, None] * k_np.astype(np.float64)[:, None, :]
+        s1_ref = (
+            a_np.astype(np.float64)[:, None, None]
+            * np.matmul(s0_np.astype(np.float64), eye_np - b_np.astype(np.float64)[:, None, None] * kk_np)
+            + b_np.astype(np.float64)[:, None, None] * vk_np
+        )
+        y_ref = np.matmul(s1_ref, q_np.astype(np.float64)[:, :, None])[:, :, 0]
+    assert float(np.max(np.abs(y_gdn - y_ref))) < 1e-5
+    assert float(np.max(np.abs(s1_gdn - s1_ref))) < 1e-5
 
-    # Causal depthwise conv1d + ShortConv vs torch.float64
+    # Causal depthwise conv1d + ShortConv vs independent float64 oracle
     c_dim, k_conv = 16, 4
     xc = rng.standard_normal(c_dim).astype(np.float32)
     wc = rng.standard_normal((c_dim, k_conv)).astype(np.float32)
     hc = rng.standard_normal((k_conv - 1, c_dim)).astype(np.float32)
     yc, hc_next = realize_causal_conv1d_step(xc, wc, hc)
-    win_t = torch.vstack([torch.tensor(hc, dtype=torch.float64), torch.tensor(xc, dtype=torch.float64).unsqueeze(0)])
-    yc_ref = torch.sum(win_t.T * torch.tensor(wc, dtype=torch.float64), dim=1).numpy()
+    win64 = np.vstack([hc.astype(np.float64), xc.astype(np.float64)[None, :]])
+    if _torch is not None:
+        yc_ref = _torch.sum(_torch.tensor(win64, dtype=_torch.float64).T * _torch.tensor(wc, dtype=_torch.float64), dim=1).numpy()
+    else:
+        yc_ref = np.sum(win64.T * wc.astype(np.float64), axis=1)
     assert float(np.max(np.abs(yc - yc_ref))) < 1e-5
     assert hc_next.shape == hc.shape
 
@@ -888,3 +906,355 @@ def test_daemon_mcp_and_cli_observe_and_inspect_model(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     cli_out = json.loads(proc.stdout)
     assert cli_out["modality"] == "table"
+
+
+# ============================================================================
+# 7. Hardening, Concurrency, Persistence, Security, & End-to-End 4-Bit Wiring
+# ============================================================================
+
+
+def test_phase9_adversarial_concurrency_perception_and_security_hardening(tmp_path: Path) -> None:
+    import time
+    import warnings
+
+    from vl.authority import PageSpace
+
+    # 1. Subnormal float32 quantization produces 0 divide-by-zero warnings and finite scales
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always")
+        w_tiny = np.full((2, 8), np.nextafter(np.float32(0), np.float32(1)), dtype=np.float32)
+        _, s_i4, deq_i4, _, _ = quantize_i4_grouped(w_tiny, group_size=8)
+        _, s_fp4, deq_fp4, _, _ = quantize_fp4_e2m1_grouped(w_tiny, group_size=8)
+        assert len(wlog) == 0
+        assert np.isfinite(s_i4).all() and np.isfinite(deq_i4).all()
+        assert np.isfinite(s_fp4).all() and np.isfinite(deq_fp4).all()
+
+    # 2. Odd non-power-of-two group_size (1, 3, 12) & K=1 parity on CUDA GPU (GEMV + tiled GEMM)
+    rng = np.random.default_rng(707)
+    if CUDA_BRIDGE.supports_resident_4bit:
+        base_vram = CUDA_BRIDGE.vram_usage_bytes()
+        for k_in, gs in ((1, 1), (1, 16), (7, 3), (33, 12), (64, 12)):
+            w = rng.standard_normal((16, k_in)).astype(np.float32)
+            x1 = rng.standard_normal((2, k_in)).astype(np.float32)
+            x2 = rng.standard_normal((17, k_in)).astype(np.float32)
+            for fn, qfn in (
+                (CUDA_BRIDGE.upload_weight_i4_g128, quantize_i4_grouped),
+                (CUDA_BRIDGE.upload_weight_fp4, quantize_fp4_e2m1_grouped),
+            ):
+                _, _, deq, _, _ = qfn(w, group_size=gs)
+                h, n_o, _, _, _, _ = fn(w, group_size=gs)
+                try:
+                    y1 = CUDA_BRIDGE.linear_resident(h, n_o, x1)
+                    y2 = CUDA_BRIDGE.linear_resident(h, n_o, x2)
+                    assert float(np.max(np.abs(y1.astype(np.float64) - x1.astype(np.float64) @ deq.astype(np.float64).T))) < 1e-4
+                    assert float(np.max(np.abs(y2.astype(np.float64) - x2.astype(np.float64) @ deq.astype(np.float64).T))) < 1e-4
+                finally:
+                    CUDA_BRIDGE.free_weight(h)
+        assert CUDA_BRIDGE.vram_usage_bytes() == base_vram
+
+    # 3. VramResidentPool concurrent same-key upload (0 leaked VRAM), group_size isolation, & 8-thread tight thrash
+    w_dup = rng.standard_normal((64, 256)).astype(np.float32)
+    with VramResidentPool(max_vram_bytes=1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool:
+        def _slow_loader() -> np.ndarray:
+            time.sleep(0.03)
+            return w_dup
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(lambda _: pool.put_or_get("dup_k", _slow_loader, quant_mode="INT4"), range(6)))
+        st = pool.stats()
+        assert st["resident_count"] == 1
+        assert st["vram_used_bytes"] == 8704
+        if CUDA_BRIDGE.supports_resident_4bit:
+            assert st["cuda_vram_reported_bytes"] == 8704
+    assert CUDA_BRIDGE.vram_usage_bytes() == 0
+
+    w_gs = rng.standard_normal((16, 128)).astype(np.float32)
+    x_gs = rng.standard_normal((1, 128)).astype(np.float32)
+    with VramResidentPool(max_vram_bytes=1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool:
+        _ = pool.linear("gs_k", x_gs, w_gs, quant_mode="int4", group_size=128)
+        y16 = pool.linear("gs_k", x_gs, w_gs, quant_mode="int4", group_size=16)
+        _, _, deq16, _, _ = quantize_i4_grouped(w_gs, group_size=16)
+        assert float(np.max(np.abs(y16.astype(np.float64) - x_gs.astype(np.float64) @ deq16.astype(np.float64).T))) < 1e-4
+
+    ws_thrash = [rng.standard_normal((64, 256)).astype(np.float32) for _ in range(6)]
+    x_thrash = rng.standard_normal((1, 256)).astype(np.float32)
+    with VramResidentPool(max_vram_bytes=13_500, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool:
+        def _thrash(i: int) -> np.ndarray:
+            return pool.linear(f"t_{i % 6}", x_thrash, ws_thrash[i % 6], quant_mode="int4")
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            outs = list(ex.map(_thrash, range(48)))
+        assert len(outs) == 48 and all(np.isfinite(o).all() for o in outs)
+        assert pool.stats()["vram_used_bytes"] <= 13_500
+    assert CUDA_BRIDGE.vram_usage_bytes() == 0
+
+    # 4. Perception adversarial inputs: giant int, strict max_nodes, PARTIAL_CAPTURE scope, HTML stack, CSV >128KB
+    obs_giant = observe_raw_artifact(('{"x":' + "9" * 400 + "}").encode(), modality="json")
+    assert obs_giant.modality == "json"
+    obs_j_trunc = observe_raw_artifact(b"[1,2,3,4,5,6,7,8,9]", modality="json", max_nodes=3)
+    assert obs_j_trunc.metadata["truncated"] is True and obs_j_trunc.source_ref.scope == "PARTIAL_CAPTURE"
+    obs_t_trunc = observe_raw_artifact(b"hello\n" * 100, modality="text", max_bytes=20)
+    assert obs_t_trunc.metadata["truncated"] is True and obs_t_trunc.source_ref.scope == "PARTIAL_CAPTURE"
+    obs_csv_cap = observe_raw_artifact(("a,b,c,d\n" + "1,2,3,4\n" * 40).encode(), modality="table", max_nodes=16)
+    assert len(obs_csv_cap.units) <= 16 and obs_csv_cap.source_ref.scope == "PARTIAL_CAPTURE"
+    http_hdrs = b"HTTP/1.1 200 OK\r\n" + b"".join(f"X-H-{i}: v\r\n".encode() for i in range(40)) + b"\r\nbody"
+    obs_http_cap = observe_raw_artifact(http_hdrs, modality="http", max_nodes=10)
+    assert len(obs_http_cap.units) <= 10 and obs_http_cap.source_ref.scope == "PARTIAL_CAPTURE"
+    obs_html_cap = observe_raw_artifact(b"<div><span><p>inside</p></span><div/>AFTER</div>", modality="html", max_nodes=4)
+    assert len(obs_html_cap.units) <= 4 and obs_html_cap.units[0].metadata["text_preview"] == ""
+    with pytest.raises(PerceptionError):
+        observe_raw_artifact(b"a,b\n1," + b"x" * 200_000 + b"\n", modality="table")
+    assert observe_raw_artifact(b"a,b\n1," + b"x" * 200_000 + b"\n", modality="auto").modality == "text"
+
+    # 5. ModelStateTensorRef rejects negative dims & durable CausalModelStateJournal survives restart + refuses tamper
+    with pytest.raises(ModelStateRefusedError):
+        ModelStateTensorRef.from_bytes("neg", "F32", (-2, -2), b"\x00" * 16, PageSpace())
+
+    ps_disk = DiskPageSpace(tmp_path / "durable_ps")
+    j_path = tmp_path / "state_journal.jsonl"
+    j1 = CausalModelStateJournal(ps_disk, journal_path=j_path)
+    t_ref = ModelStateTensorRef.from_bytes("gdn.s", "F32", (2, 2), np.arange(4, dtype=np.float32).tobytes(), ps_disk)
+    g_dg = ModelGroundContract("m/test", "rev1", {"k": 1}, {"t": {"shape": [2, 2]}}).ground_digest
+    s0 = ModelStateSnapshotV2(g_dg, "seq-p", "recurrent", 0, sha256_hex(b"p0"), "r1", (t_ref,), None, {"step": 0})
+    dg0 = j1.put_snapshot(s0, expected_head_digest=None)
+
+    # Fresh journal instance reloads state durably from disk!
+    j2 = CausalModelStateJournal(DiskPageSpace(tmp_path / "durable_ps"), journal_path=j_path)
+    assert j2.head_digest(g_dg, "seq-p", "recurrent") == dg0
+    assert j2.restore(dg0).read_tensor_range("gdn.s", 0, 16) == np.arange(4, dtype=np.float32).tobytes()
+
+    # Tampering the journal file MUST fail closed on reload!
+    tampered = j_path.read_text(encoding="utf-8").replace('"step":0', '"step":9')
+    j_path.write_text(tampered, encoding="utf-8")
+    with pytest.raises(ModelStateRefusedError):
+        CausalModelStateJournal(DiskPageSpace(tmp_path / "durable_ps"), journal_path=j_path)
+
+    # 6. StructuralLinearOperator digest distinctness + FP8 fused-3D _scale_inv + mHC torch.float64 parity
+    op_a = StructuralLinearOperator(rows=4, cols=4, u_mat=np.ones((4, 1), dtype=np.float32), v_mat=np.ones((4, 1), dtype=np.float32))
+    op_b = StructuralLinearOperator(rows=4, cols=4, u_mat=np.full((4, 1), 9.0, dtype=np.float32), v_mat=np.ones((4, 1), dtype=np.float32))
+    assert op_a.ground_digest != op_b.ground_digest
+    with pytest.raises(IntelligenceError):
+        StructuralLinearOperator(rows=4, cols=4, sparse_delta=((9, 0, 1.0),))
+
+    q_3d = np.full((4, 8, 8), 0x38, dtype=np.uint8)
+    sc_3d = np.array([[[2.0]], [[4.0]], [[8.0]], [[16.0]]], dtype=np.float32)
+    hdr = {
+        "model.layers.0.mlp.experts.gate_up_proj": {"dtype": "F8_E4M3", "shape": [4, 8, 8], "data_offsets": [0, q_3d.nbytes]},
+        "model.layers.0.mlp.experts.gate_up_proj_scale_inv": {"dtype": "F32", "shape": [4, 1, 1], "data_offsets": [q_3d.nbytes, q_3d.nbytes + sc_3d.nbytes]},
+    }
+    hb = json.dumps(hdr).encode()
+    sb = struct.pack("<Q", len(hb)) + hb + q_3d.tobytes() + sc_3d.tobytes()
+    cfg_b = json.dumps({"model_type": "qwen4_exp", "num_hidden_layers": 1, "hidden_size": 8, "num_experts": 4}).encode()
+    mem_fp8 = ShardedSafetensorsRangeMemory(
+        "mock/fp8-3d",
+        file_fetcher=lambda f: cfg_b if f == "config.json" else (_ for _ in ()).throw(FileNotFoundError(f)),
+        shard_range_fetcher=lambda _s, lo, hi: (sb[lo:hi], len(sb)),
+    )
+    prov_fp8 = UniversalHttpWeightProvider(mem_fp8)
+    try:
+        arr_e2, _ = prov_fp8.fetch_expert_slice("model.layers.0.mlp.experts.gate_up_proj", 2)
+        assert np.allclose(arr_e2, 8.0, atol=1e-6)
+    finally:
+        prov_fp8.close()
+
+    streams = rng.standard_normal((4, 16)).astype(np.float32)
+    hp = rng.standard_normal(4).astype(np.float32)
+    hq = rng.standard_normal(4).astype(np.float32)
+    lg = rng.standard_normal((4, 4)).astype(np.float32)
+    out_vl, hres_vl = realize_mhc_residual(streams, hp, hq, lg, lambda v: v * 0.5, sinkhorn_iters=20, eps=1e-6)
+    if _torch is not None:
+        hp_t = _torch.sigmoid(_torch.tensor(hp, dtype=_torch.float64)) + 1e-6
+        hq_t = 2.0 * _torch.sigmoid(_torch.tensor(hq, dtype=_torch.float64))
+        z2 = _torch.tensor(lg, dtype=_torch.float64)
+        z2 = _torch.exp(z2 - z2.max(dim=-1, keepdim=True).values)
+        z2 = z2 / (z2.sum(dim=-1, keepdim=True) + 1e-6)
+        for _ in range(20):
+            z2 = z2 / (z2.sum(dim=-1, keepdim=True) + 1e-6)
+            z2 = z2 / (z2.sum(dim=-2, keepdim=True) + 1e-6)
+        out_ref_np = (z2 @ _torch.tensor(streams, dtype=_torch.float64) + _torch.outer(hq_t, 0.5 * (hp_t @ _torch.tensor(streams, dtype=_torch.float64)))).numpy()
+        z2_np = z2.numpy()
+    else:
+        hp64 = 1.0 / (1.0 + np.exp(-hp.astype(np.float64))) + 1e-6
+        hq64 = 2.0 / (1.0 + np.exp(-hq.astype(np.float64)))
+        z2_np = lg.astype(np.float64)
+        z2_np = np.exp(z2_np - np.max(z2_np, axis=-1, keepdims=True))
+        z2_np = z2_np / (np.sum(z2_np, axis=-1, keepdims=True) + 1e-6)
+        for _ in range(20):
+            z2_np = z2_np / (np.sum(z2_np, axis=-1, keepdims=True) + 1e-6)
+            z2_np = z2_np / (np.sum(z2_np, axis=-2, keepdims=True) + 1e-6)
+        out_ref_np = z2_np @ streams.astype(np.float64) + np.outer(hq64, 0.5 * (hp64 @ streams.astype(np.float64)))
+    assert float(np.max(np.abs(out_vl - out_ref_np))) < 1e-5
+    assert float(np.max(np.abs(hres_vl - z2_np))) < 1e-5
+
+
+def test_phase9_lifter_soundness_security_bypasses_and_pool_student_inference(tmp_path: Path) -> None:
+    from adapters.intelligence.lifting_and_distill import LiftingError, _linear_cka_and_grad
+    from vl.triad import EpistemicStatus
+
+    # 1. Attack 7a: repeating same basis input cannot spoof Tier 3 linearity witness for f(x) = x^2!
+    lifter_sq = VirtualLayerModelLifter(model_id="sq", intention_id="t")
+    x1 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    lifter_sq.eval_vector(x1, lambda x: (x * x).astype(np.float32), allow_tier0_pin=False)
+    _, r_dup = lifter_sq.eval_vector(x1, lambda x: (x * x).astype(np.float32), allow_tier0_pin=False)
+    assert r_dup.refusal_reason == "TRIVIAL_BASIS_DUPLICATE_NOT_WITNESS"
+    assert lifter_sq.summary()["linear_witnesses_verified"] == 0
+    y2, r_nl = lifter_sq.eval_vector(2.0 * x1, lambda x: (x * x).astype(np.float32), allow_tier0_pin=False)
+    assert r_nl.tier_used == 4 and r_nl.lifted is False and r_nl.refusal_reason == "LIFT_REFUSED_NONLINEAR_SUBSPACE"
+    assert np.allclose(y2, (2.0 * x1) ** 2)
+
+    # 2. Attack 7b: partially nonlinear f(x1, x2) = (x1, x2^2) refused after rank expansion!
+    lifter_p = VirtualLayerModelLifter(model_id="part", intention_id="t")
+
+    def p_fn(x: np.ndarray) -> np.ndarray:
+        return np.array([x[0], x[1] ** 2], dtype=np.float32)
+    lifter_p.eval_vector(np.array([1.0, 0.0], dtype=np.float32), p_fn, allow_tier0_pin=False)
+    lifter_p.eval_vector(np.array([2.0, 0.0], dtype=np.float32), p_fn, allow_tier0_pin=False)
+    lifter_p.eval_vector(np.array([0.0, 1.0], dtype=np.float32), p_fn, allow_tier0_pin=False)
+    yp, rp = lifter_p.eval_vector(np.array([0.0, 2.0], dtype=np.float32), p_fn, allow_tier0_pin=False)
+    assert rp.tier_used == 4 and rp.lifted is False and rp.refusal_reason == "LIFT_REFUSED_NONLINEAR_SUBSPACE"
+    assert np.allclose(yp, np.array([0.0, 4.0], dtype=np.float32))
+
+    # 3. Finite-difference gradient check on _linear_cka_and_grad
+    rng = np.random.default_rng(55)
+    x_mat = rng.standard_normal((5, 6))
+    y_mat = rng.standard_normal((5, 9))
+    g_y = y_mat @ y_mat.T
+    _, grad_ana = _linear_cka_and_grad(x_mat, g_y)  # also tests defensive symmetrization/centering/unit-norm!
+    grad_num = np.zeros_like(x_mat)
+    eps_fd = 1e-6
+    for i in range(x_mat.shape[0]):
+        for j in range(x_mat.shape[1]):
+            xp = x_mat.copy()
+            xp[i, j] += eps_fd
+            xm = x_mat.copy()
+            xm[i, j] -= eps_fd
+            grad_num[i, j] = (_linear_cka_and_grad(xp, g_y)[0] - _linear_cka_and_grad(xm, g_y)[0]) / (2.0 * eps_fd)
+    assert float(np.max(np.abs(grad_ana - grad_num))) < 1e-7
+
+    # 4. Harvester tie & NaN hidden_vec hardening
+    harv = MultiModelTraceHarvester()
+    tr_tie = harv.harvest_round(
+        trace_id="tie",
+        raw_payload=b'{"x":1}',
+        intention_tag="t",
+        teacher_responses={
+            "a": {"action": "JSON_EXTRACT", "hidden_vec": [1.0, 2.0]},
+            "b": {"action": "REFUSE", "hidden_vec": [0.0, 1.0]},
+        },
+    )
+    assert tr_tie.honest_teachers == () and tr_tie.teacher_hidden_by_id == {}
+    with pytest.raises(LiftingError):
+        harv.harvest_round(
+            trace_id="nan",
+            raw_payload=b'{"x":1}',
+            intention_tag="t",
+            teacher_responses={"a": {"action": "JSON_EXTRACT", "hidden_vec": [1.0, float("nan")]}},
+        )
+
+    # 5. All security & epistemic bypass controls on verify_student_action_admissibility
+    hv = ReceiverHypervisor(
+        cost_ceiling=NavigationCostVector(1000.0, 1e7, 1e6, 1e5, 100.0, 1.0)
+    )
+    for bad_prop in (
+        {"action": "DOM_SUBMIT_FORM", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"tag": "form", "href": "https://example.com/ok", "action": "https://evil.invalid/steal"}},
+        {"action": "DOM_FOLLOW_LINK", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"tag": "a", "href": "\x01javascript:alert(1)"}},
+        {"action": "DOM_FOLLOW_LINK", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"tag": "a", "href": r"\\evil.invalid/pwn"}},
+        {"action": "DOM_FOLLOW_LINK", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"tag": "iframe", "src": "javascript:alert(1)"}},
+        {"action": "DOM_FOLLOW_LINK", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"tag": "a", "href": "https://example.com/ok", "attr_names": ["href", "onclick"]}},
+        {"action": "HTTP_HANDLE_STATUS", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "target_metadata": {"location": "https://evil.invalid/ssrf"}},
+        {"action": "DOM_FOLLOW_LINK", "confidence": 0.99, "observation_digest": "d", "target_unit_id": "u",
+         "epistemic_status": EpistemicStatus.HYPOTHESIS,
+         "target_metadata": {"tag": "a", "href": "https://example.com/ok"}},
+    ):
+        assert verify_student_action_admissibility(bad_prop, hypervisor=hv)["decision"] == "REFUSE"
+
+    # 6. RawFormatVLStudent.predict_raw_from_pool matches NumPy predict_raw under fp32 & runs cleanly under int4!
+    st = RawFormatVLStudent(obs_dim=32, intent_dim=16, hidden_dim=32, seed=11)
+    sample_html = b"<html><body><a href='https://example.com/x'>Go</a></body></html>"
+    ref_pred = st.predict_raw(sample_html, intention_tag="browse")
+    with VramResidentPool(max_vram_bytes=4 * 1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool:
+        st.mount_into_vram_pool(pool, prefix="st_fp32", quant_mode="fp32")
+        pool_pred_f32 = st.predict_raw_from_pool(pool, sample_html, intention_tag="browse", prefix="st_fp32")
+        assert pool_pred_f32["action"] == ref_pred["action"]
+        assert pool_pred_f32["confidence"] == pytest.approx(ref_pred["confidence"], abs=1e-4)
+        st.mount_into_vram_pool(pool, prefix="st_i4", quant_mode="int4")
+        pool_pred_i4 = st.predict_raw_from_pool(pool, sample_html, intention_tag="browse", prefix="st_i4")
+        assert pool_pred_i4["action"] in ("DOM_FOLLOW_LINK", "DOM_SUBMIT_FORM", "JSON_EXTRACT", "TABLE_QUERY", "HTTP_HANDLE_STATUS", "ZOOM_BYTE_RANGE", "ESCALATE_TEACHER", "REFUSE")
+    assert CUDA_BRIDGE.vram_usage_bytes() == 0
+
+    # 7. Daemon bounds validation on observe_raw & inspect_model
+    rt = VLDaemonRuntime(tmp_path / "bounds_rt")
+    with pytest.raises(Exception):
+        rt.observe_raw({"text": "hi", "dimension": 100_000})
+    with pytest.raises(Exception):
+        rt.inspect_model({"config": {"model_type": "llama"}, "vram_gb": -2.0})
+    with pytest.raises(Exception):
+        rt.inspect_model({"config": {"model_type": "llama"}, "tensor_names": "not_a_list"})
+
+
+def test_phase9_streaming_engine_4bit_vram_pool_active_observer_and_fused_3d_moe() -> None:
+    from adapters.intelligence.inference import StreamingTransformerEngine
+
+    rng = np.random.default_rng(2027)
+    d, h, kv_h, inter, n_exp, vocab = 16, 4, 2, 12, 4, 32
+    cfg_moe = {
+        "hidden_size": d,
+        "intermediate_size": inter,
+        "model_type": "qwen4_exp",
+        "num_attention_heads": h,
+        "num_experts": n_exp,
+        "num_experts_per_tok": 2,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": kv_h,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "vocab_size": vocab,
+    }
+    tensors_moe: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": (rng.standard_normal((vocab, d)) * 0.2).astype(np.float32),
+    }
+    for l_idx in range(2):
+        pfx = f"model.layers.{l_idx}"
+        tensors_moe[f"{pfx}.input_layernorm.weight"] = np.ones(d, dtype=np.float32)
+        tensors_moe[f"{pfx}.post_attention_layernorm.weight"] = np.ones(d, dtype=np.float32)
+        tensors_moe[f"{pfx}.self_attn.q_proj.weight"] = (rng.standard_normal((d, d)) * 0.1).astype(np.float32)
+        tensors_moe[f"{pfx}.self_attn.k_proj.weight"] = (rng.standard_normal(((d // h) * kv_h, d)) * 0.1).astype(np.float32)
+        tensors_moe[f"{pfx}.self_attn.v_proj.weight"] = (rng.standard_normal(((d // h) * kv_h, d)) * 0.1).astype(np.float32)
+        tensors_moe[f"{pfx}.self_attn.o_proj.weight"] = (rng.standard_normal((d, d)) * 0.1).astype(np.float32)
+        tensors_moe[f"{pfx}.mlp.gate.weight"] = (rng.standard_normal((n_exp, d)) * 0.2).astype(np.float32)
+        # Fused 3D MoE expert tensors `[E, 2*inter, d]` and `[E, d, inter]`!
+        tensors_moe[f"{pfx}.mlp.experts.gate_up_proj"] = (rng.standard_normal((n_exp, 2 * inter, d)) * 0.1).astype(np.float32)
+        tensors_moe[f"{pfx}.mlp.experts.down_proj"] = (rng.standard_normal((n_exp, d, inter)) * 0.1).astype(np.float32)
+
+    shard_b = pack_safetensors_bytes(tensors_moe)
+    cfg_b = json.dumps(cfg_moe).encode("utf-8")
+    mem = ShardedSafetensorsRangeMemory(
+        "mock/fused-3d-moe-4bit",
+        file_fetcher=lambda f: cfg_b if f == "config.json" else (_ for _ in ()).throw(FileNotFoundError(f)),
+        shard_range_fetcher=lambda _s, lo, hi: (shard_b[lo:hi], len(shard_b)),
+    )
+    obs = ActiveStreamObserver(dimension=16, stream_id="moe-4bit-stream")
+    with VramResidentPool(max_vram_bytes=4 * 1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool:
+        try:
+            with StreamingTransformerEngine(
+                mem,
+                use_cuda=CUDA_BRIDGE.supports_resident_4bit,
+                vram_pool=pool,
+                weight_quant_mode="int4",
+                active_observer=obs,
+            ) as eng:
+                res = eng.run_sparse_moe_layers("hello virtual layer", n_layers=2)
+            assert res["status"] == "PASS"
+            assert res["weight_quant_mode"] == "int4"
+            assert all(ly["fused_3d"] is True for ly in res["layers"])
+            assert res["active_routes"] is not None and sum(res["active_routes"].values()) == 2
+            assert res["vram_pool_stats"] is not None and res["vram_pool_stats"]["resident_count"] > 0
+        finally:
+            mem.close()
+    assert CUDA_BRIDGE.vram_usage_bytes() == 0

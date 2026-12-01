@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -54,7 +55,8 @@ def quantize_i4_grouped(
         w_pad = w_arr
     w_grp = w_pad.reshape(n_out, num_groups, group_size)
     max_abs = np.max(np.abs(w_grp), axis=2).astype(np.float32)
-    scales = np.where(max_abs > 0.0, max_abs / np.float32(7.0), np.float32(1.0)).astype(np.float32)
+    raw_scales = (max_abs / np.float32(7.0)).astype(np.float32)
+    scales = np.where(raw_scales > 0.0, raw_scales, np.float32(1.0)).astype(np.float32)
     q_signed = np.clip(np.rint(w_grp / scales[:, :, None]), -7, 7).astype(np.int16)
     deq_grp = q_signed.astype(np.float64) * scales[:, :, None].astype(np.float64)
     deq_f64 = deq_grp.reshape(n_out, k_pad)[:, :k_in]
@@ -102,7 +104,8 @@ def quantize_fp4_e2m1_grouped(
         w_pad = w_arr
     w_grp = w_pad.reshape(n_out, num_groups, group_size)
     max_abs = np.max(np.abs(w_grp), axis=2).astype(np.float32)
-    scales = np.where(max_abs > 0.0, max_abs / np.float32(6.0), np.float32(1.0)).astype(np.float32)
+    raw_scales = (max_abs / np.float32(6.0)).astype(np.float32)
+    scales = np.where(raw_scales > 0.0, raw_scales, np.float32(1.0)).astype(np.float32)
     normed = w_grp / scales[:, :, None]
     signs = (normed < 0.0).astype(np.uint8) << np.uint8(3)
     abs_norm = np.abs(normed)
@@ -135,8 +138,18 @@ def dequantize_fp4_e2m1_grouped(
     packed_u8: np.ndarray, scales_f32: np.ndarray, *, k_in: int, group_size: int = 16
 ) -> np.ndarray:
     """Decode packed OCP/NVIDIA FP4 `E2M1` nibbles + group scales into contiguous FP32 `[N, K]`."""
+    if isinstance(k_in, bool) or not isinstance(k_in, int) or k_in < 1:
+        raise ValueError("k_in must be a positive integer.")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError("group_size must be a positive integer.")
     p_arr = np.ascontiguousarray(packed_u8, dtype=np.uint8)
     s_arr = np.ascontiguousarray(scales_f32, dtype=np.float32)
+    if p_arr.ndim != 2 or s_arr.ndim != 2 or p_arr.shape[0] == 0 or p_arr.shape[0] != s_arr.shape[0]:
+        raise ValueError("Invalid 2D shapes for dequantize_fp4_e2m1_grouped.")
+    if p_arr.shape[1] != (k_in + 1) // 2 or s_arr.shape[1] != (k_in + group_size - 1) // group_size:
+        raise ValueError("Packed width or group scale count mismatch in dequantize_fp4_e2m1_grouped.")
+    if not np.isfinite(s_arr).all():
+        raise ValueError("Non-finite scales in dequantize_fp4_e2m1_grouped.")
     n_out = int(p_arr.shape[0])
     lo = p_arr & np.uint8(0x0F)
     hi = (p_arr >> np.uint8(4)) & np.uint8(0x0F)
@@ -438,7 +451,8 @@ class CudaKernelBridge:
             raise ValueError("Non-finite weight in upload_weight_i8.")
         n_out, k_in = int(w_arr.shape[0]), int(w_arr.shape[1])
         max_abs = np.max(np.abs(w_arr), axis=1).astype(np.float32)
-        scales = np.where(max_abs > 0.0, max_abs / np.float32(127.0), np.float32(1.0)).astype(np.float32)
+        raw_scales = (max_abs / np.float32(127.0)).astype(np.float32)
+        scales = np.where(raw_scales > 0.0, raw_scales, np.float32(1.0)).astype(np.float32)
         q_i8 = np.clip(np.rint(w_arr / scales[:, None]), -127, 127).astype(np.int8)
         w_deq = q_i8.astype(np.float64) * scales[:, None].astype(np.float64)
         diff = w_arr.astype(np.float64) - w_deq
@@ -486,8 +500,8 @@ class CudaKernelBridge:
         """
         if not self.supports_resident_4bit or self._lib is None:
             raise RuntimeError("CUDA 4-bit resident weight substrate unavailable.")
-        packed, scales, _, frob_err, row_l2_err = quantize_i4_grouped(weight_nk, group_size=group_size)
-        n_out, k_in = int(weight_nk.shape[0]), int(weight_nk.shape[1])
+        packed, scales, deq, frob_err, row_l2_err = quantize_i4_grouped(weight_nk, group_size=group_size)
+        n_out, k_in = int(deq.shape[0]), int(deq.shape[1])
         h = ctypes.c_uint64(0)
         rc = self._lib.vl_cuda_weight_upload_i4_g128(
             n_out, k_in, group_size, packed.ctypes.data, scales.ctypes.data, ctypes.byref(h)
@@ -503,8 +517,8 @@ class CudaKernelBridge:
         """Quantize `[N, K]` weight to OCP/NVIDIA FP4 `E2M1` (`group_size=16|32`) and upload into VRAM."""
         if not self.supports_resident_4bit or self._lib is None:
             raise RuntimeError("CUDA 4-bit resident weight substrate unavailable.")
-        packed, scales, _, frob_err, row_l2_err = quantize_fp4_e2m1_grouped(weight_nk, group_size=group_size)
-        n_out, k_in = int(weight_nk.shape[0]), int(weight_nk.shape[1])
+        packed, scales, deq, frob_err, row_l2_err = quantize_fp4_e2m1_grouped(weight_nk, group_size=group_size)
+        n_out, k_in = int(deq.shape[0]), int(deq.shape[1])
         h = ctypes.c_uint64(0)
         rc = self._lib.vl_cuda_weight_upload_fp4(
             n_out, k_in, group_size, packed.ctypes.data, scales.ctypes.data, ctypes.byref(h)
@@ -520,10 +534,16 @@ class CudaKernelBridge:
         """Upload pre-packed wire `NVFP4`/`MXFP4` bytes directly into VRAM with ZERO host FP32 expansion!"""
         if not self.supports_resident_4bit or self._lib is None:
             raise RuntimeError("CUDA 4-bit resident weight substrate unavailable.")
+        if isinstance(k_in, bool) or not isinstance(k_in, int) or k_in < 1:
+            raise ValueError("k_in must be a positive integer.")
+        if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+            raise ValueError("group_size must be a positive integer.")
         p_arr = np.ascontiguousarray(packed_u8, dtype=np.uint8)
         s_arr = np.ascontiguousarray(scales_f32, dtype=np.float32)
-        if p_arr.ndim != 2 or s_arr.ndim != 2 or p_arr.shape[0] != s_arr.shape[0]:
+        if p_arr.ndim != 2 or s_arr.ndim != 2 or p_arr.shape[0] == 0 or p_arr.shape[0] != s_arr.shape[0]:
             raise ValueError("Invalid shapes for upload_weight_fp4_raw.")
+        if not np.isfinite(s_arr).all():
+            raise ValueError("Non-finite scales in upload_weight_fp4_raw.")
         n_out = int(p_arr.shape[0])
         if p_arr.shape[1] != (k_in + 1) // 2 or s_arr.shape[1] != (k_in + group_size - 1) // group_size:
             raise ValueError("Packed width or group scale count mismatch in upload_weight_fp4_raw.")
@@ -548,6 +568,7 @@ class CudaKernelBridge:
 class _PoolEntry:
     key: str
     quant_mode: str
+    group_size: int
     n_out: int
     k_in: int
     vram_bytes: int
@@ -559,13 +580,30 @@ class _PoolEntry:
     in_flight: int = 0
 
 
+def _normalize_quant_spec(quant_mode: str, group_size: int | None) -> tuple[str, int]:
+    qmode = str(quant_mode).strip().lower()
+    if qmode in ("fp32", "int8"):
+        return qmode, 0
+    if qmode in ("int4", "i4_g128"):
+        gs = 128 if group_size is None else group_size
+        if isinstance(gs, bool) or not isinstance(gs, int) or gs < 1:
+            raise ValueError("group_size must be a positive integer.")
+        return "int4", int(gs)
+    if qmode in ("fp4", "nvfp4", "mxfp4"):
+        gs = (32 if qmode == "mxfp4" else 16) if group_size is None else group_size
+        if isinstance(gs, bool) or not isinstance(gs, int) or gs < 1:
+            raise ValueError("group_size must be a positive integer.")
+        return "fp4", int(gs)
+    raise ValueError(f"Unsupported quant_mode {quant_mode!r}.")
+
+
 class VramResidentPool:
     r"""Thread-safe byte-budgeted LRU VRAM pool for Stage 5 thin-weight streaming (`M5.1`).
 
     Supports `fp32`, `int8`, `int4` (group-128), and `fp4` (OCP `E2M1` group-16/32) resident
     handles on RTX CUDA with seamless CPU fallback on non-CUDA hosts. Pins shared weights
     when requested and LRU-evicts cold unpinned `(layer, expert)` handles strictly within
-    `max_vram_bytes`.
+    `max_vram_bytes`, coordinating safely around `in_flight` handles without leaks or recursion.
     """
 
     def __init__(
@@ -574,13 +612,16 @@ class VramResidentPool:
         max_vram_bytes: int = int(5.5 * (1024**3)),
         use_cuda: bool = True,
         bridge: CudaKernelBridge | None = None,
+        wait_timeout_seconds: float = 10.0,
     ) -> None:
         if isinstance(max_vram_bytes, bool) or not isinstance(max_vram_bytes, int) or max_vram_bytes < 1:
             raise ValueError("max_vram_bytes must be a positive integer.")
         self.max_vram_bytes = int(max_vram_bytes)
+        self._wait_timeout_seconds = float(wait_timeout_seconds)
         self._bridge = bridge if bridge is not None else CUDA_BRIDGE
         self._use_cuda = bool(use_cuda and self._bridge.supports_resident_weights)
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._entries: OrderedDict[str, _PoolEntry] = OrderedDict()
         self.vram_used_bytes: int = 0
         self.vram_peak_bytes: int = 0
@@ -592,23 +633,50 @@ class VramResidentPool:
     def on_gpu(self) -> bool:
         return self._use_cuda
 
-    def _evict_for(self, needed_bytes: int) -> None:
+    def _evict_for(
+        self,
+        needed_bytes: int,
+        *,
+        reuse_spec: tuple[str, str, int] | None = None,
+    ) -> _PoolEntry | None:
         if needed_bytes > self.max_vram_bytes:
             raise MemoryError(
                 f"Weight requires {needed_bytes} bytes, exceeding pool budget {self.max_vram_bytes}."
             )
+        deadline = time.monotonic() + self._wait_timeout_seconds
         while self.vram_used_bytes + needed_bytes > self.max_vram_bytes:
+            if reuse_spec is not None:
+                rk, rq, rg = reuse_spec
+                ex = self._entries.get(rk)
+                if ex is not None and ex.quant_mode == rq and ex.group_size == rg:
+                    return ex
             victim_key: str | None = None
+            has_unpinned_in_flight = False
+            pinned_bytes = 0
             for k, entry in self._entries.items():
-                if not entry.pinned and entry.in_flight == 0:
+                if entry.pinned:
+                    pinned_bytes += entry.vram_bytes
+                    continue
+                if entry.in_flight == 0:
                     victim_key = k
                     break
-            if victim_key is None:
+                has_unpinned_in_flight = True
+            if victim_key is not None:
+                self._remove_locked(victim_key, count_eviction=True)
+                continue
+            if pinned_bytes + needed_bytes > self.max_vram_bytes or not has_unpinned_in_flight:
                 raise MemoryError(
-                    f"All resident weights are pinned or in-flight ({self.vram_used_bytes}/{self.max_vram_bytes} bytes); "
+                    f"All resident weights are pinned or un-evictable ({self.vram_used_bytes}/{self.max_vram_bytes} bytes); "
                     f"cannot admit {needed_bytes} bytes."
                 )
-            self._remove_locked(victim_key, count_eviction=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise MemoryError(
+                    f"Timed out waiting for in-flight VRAM slots ({self.vram_used_bytes}/{self.max_vram_bytes} bytes) "
+                    f"to admit {needed_bytes} bytes."
+                )
+            self._cond.wait(timeout=remaining)
+        return None
 
     def _remove_locked(self, key: str, *, count_eviction: bool) -> None:
         entry = self._entries.pop(key, None)
@@ -619,8 +687,9 @@ class VramResidentPool:
         self.vram_used_bytes = max(0, self.vram_used_bytes - entry.vram_bytes)
         if count_eviction:
             self.evictions += 1
+        self._cond.notify_all()
 
-    def put_or_get(
+    def _put_or_get_internal(
         self,
         key: str,
         weight_loader: Any,
@@ -628,72 +697,122 @@ class VramResidentPool:
         quant_mode: str = "int4",
         group_size: int | None = None,
         pinned: bool = False,
+        acquire_in_flight: bool = False,
     ) -> _PoolEntry:
-        """Fetch resident entry by `key`, or quantize/upload via `weight_loader()` on miss."""
+        qmode, gs = _normalize_quant_spec(quant_mode, group_size)
         with self._lock:
             existing = self._entries.get(key)
-            if existing is not None and existing.quant_mode == quant_mode:
+            if existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
                 self._entries.move_to_end(key)
                 if pinned:
                     existing.pinned = True
+                if acquire_in_flight:
+                    existing.in_flight += 1
                 self.hits += 1
                 return existing
-            if existing is not None:
-                self._remove_locked(key, count_eviction=False)
             self.misses += 1
 
         w_nk = np.ascontiguousarray(weight_loader() if callable(weight_loader) else weight_loader, dtype=np.float32)
         if w_nk.ndim != 2 or w_nk.shape[0] == 0 or w_nk.shape[1] == 0:
             raise ValueError("Weight matrix must be non-empty 2D [N, K].")
+        if not np.isfinite(w_nk).all():
+            raise ValueError("Non-finite weight in VramResidentPool.put_or_get.")
         n_out, k_in = int(w_nk.shape[0]), int(w_nk.shape[1])
 
-        qmode = quant_mode.lower()
+        # Perform quantization outside lock so concurrent threads aren't serialized on CPU work
         row_l2_err: np.ndarray | None = None
         frob_err = 0.0
-        cuda_handle: int | None = None
-        cpu_weight: np.ndarray | None = None
+        packed: np.ndarray | None = None
+        scales: np.ndarray | None = None
+        q_i8: np.ndarray | None = None
+        deq_cpu: np.ndarray | None = None
 
         if qmode == "fp32":
             est_bytes = int(w_nk.nbytes)
-            cpu_weight = w_nk
-            with self._lock:
-                self._evict_for(est_bytes)
-                if self._use_cuda:
-                    cuda_handle, _, _ = self._bridge.upload_weight_f32(w_nk)
-                entry = _PoolEntry(key, qmode, n_out, k_in, est_bytes, pinned, cuda_handle, cpu_weight, None, 0.0)
-                self._entries[key] = entry
-                self.vram_used_bytes += est_bytes
-                self.vram_peak_bytes = max(self.vram_peak_bytes, self.vram_used_bytes)
-                return entry
-
-        if qmode == "int8":
+            deq_cpu = w_nk
+        elif qmode == "int8":
+            max_abs = np.max(np.abs(w_nk), axis=1).astype(np.float32)
+            raw_scales = (max_abs / np.float32(127.0)).astype(np.float32)
+            scales = np.where(raw_scales > 0.0, raw_scales, np.float32(1.0)).astype(np.float32)
+            q_i8 = np.ascontiguousarray(np.clip(np.rint(w_nk / scales[:, None]), -127, 127), dtype=np.int8)
+            deq64 = q_i8.astype(np.float64) * scales[:, None].astype(np.float64)
+            row_l2_err = np.linalg.norm(w_nk.astype(np.float64) - deq64, axis=1)
+            frob_err = float(np.linalg.norm(row_l2_err))
+            deq_cpu = deq64.astype(np.float32)
             est_bytes = n_out * k_in + n_out * 4
-            with self._lock:
-                self._evict_for(est_bytes)
-                if self._use_cuda:
-                    cuda_handle, _, _, frob_err, row_l2_err = self._bridge.upload_weight_i8(w_nk)
-                else:
-                    max_abs = np.max(np.abs(w_nk), axis=1).astype(np.float32)
-                    scales = np.where(max_abs > 0.0, max_abs / np.float32(127.0), np.float32(1.0)).astype(np.float32)
-                    q_i8 = np.clip(np.rint(w_nk / scales[:, None]), -127, 127).astype(np.int8)
-                    deq64 = q_i8.astype(np.float64) * scales[:, None].astype(np.float64)
-                    row_l2_err = np.linalg.norm(w_nk.astype(np.float64) - deq64, axis=1)
-                    frob_err = float(np.linalg.norm(row_l2_err))
-                    cpu_weight = deq64.astype(np.float32)
-                entry = _PoolEntry(
-                    key, qmode, n_out, k_in, est_bytes, pinned, cuda_handle, cpu_weight, row_l2_err, frob_err
-                )
-                self._entries[key] = entry
-                self.vram_used_bytes += est_bytes
-                self.vram_peak_bytes = max(self.vram_peak_bytes, self.vram_used_bytes)
-                return entry
-
-        if qmode in ("int4", "i4_g128"):
-            gs = 128 if group_size is None else int(group_size)
+        elif qmode == "int4":
             packed, scales, deq_cpu, frob_err, row_l2_err = quantize_i4_grouped(w_nk, group_size=gs)
             est_bytes = int(packed.nbytes + scales.nbytes)
-            with self._lock:
-                self._evict_for(est_bytes)
+        else:
+            packed, scales, deq_cpu, frob_err, row_l2_err = quantize_fp4_e2m1_grouped(w_nk, group_size=gs)
+            est_bytes = int(packed.nbytes + scales.nbytes)
+
+        with self._lock:
+            # Double-check after reacquiring lock: reuse if a concurrent thread already admitted identical (key, qmode, gs)!
+            replace_deadline = time.monotonic() + self._wait_timeout_seconds
+            while True:
+                existing = self._entries.get(key)
+                if existing is None:
+                    break
+                if existing.quant_mode == qmode and existing.group_size == gs:
+                    self._entries.move_to_end(key)
+                    if pinned:
+                        existing.pinned = True
+                    if acquire_in_flight:
+                        existing.in_flight += 1
+                    return existing
+                if existing.in_flight == 0:
+                    self._remove_locked(key, count_eviction=False)
+                    break
+                rem_rep = replace_deadline - time.monotonic()
+                if rem_rep <= 0.0:
+                    raise MemoryError(f"Timed out waiting for in-flight entry {key!r} to finish before replacement.")
+                self._cond.wait(timeout=rem_rep)
+
+            reused = self._evict_for(est_bytes, reuse_spec=(key, qmode, gs))
+            if reused is not None:
+                self._entries.move_to_end(key)
+                if pinned:
+                    reused.pinned = True
+                if acquire_in_flight:
+                    reused.in_flight += 1
+                return reused
+
+            # Re-verify no concurrent waiter inserted `key` while we waited inside `_evict_for`
+            existing = self._entries.get(key)
+            if existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
+                self._entries.move_to_end(key)
+                if pinned:
+                    existing.pinned = True
+                if acquire_in_flight:
+                    existing.in_flight += 1
+                return existing
+            if existing is not None:
+                if existing.in_flight > 0:
+                    raise MemoryError(f"Concurrent in-flight entry {key!r} cannot be replaced safely.")
+                self._remove_locked(key, count_eviction=False)
+
+            cuda_handle: int | None = None
+            cpu_weight: np.ndarray | None = None
+            if qmode == "fp32":
+                if self._use_cuda:
+                    cuda_handle, _, _ = self._bridge.upload_weight_f32(w_nk)
+                else:
+                    cpu_weight = deq_cpu
+            elif qmode == "int8":
+                if self._use_cuda:
+                    assert q_i8 is not None and scales is not None and self._bridge._lib is not None
+                    h = ctypes.c_uint64(0)
+                    rc = self._bridge._lib.vl_cuda_weight_upload_i8(
+                        n_out, k_in, q_i8.ctypes.data, scales.ctypes.data, ctypes.byref(h)
+                    )
+                    if rc != 0:
+                        raise ValueError(f"vl_cuda_weight_upload_i8 failed (rc={rc}).")
+                    cuda_handle = int(h.value)
+                else:
+                    cpu_weight = deq_cpu
+            elif qmode == "int4":
+                assert packed is not None and scales is not None
                 if self._use_cuda and self._bridge.supports_resident_4bit:
                     h = ctypes.c_uint64(0)
                     assert self._bridge._lib is not None
@@ -705,35 +824,52 @@ class VramResidentPool:
                     cuda_handle = int(h.value)
                 else:
                     cpu_weight = deq_cpu
-                entry = _PoolEntry(
-                    key, qmode, n_out, k_in, est_bytes, pinned, cuda_handle, cpu_weight, row_l2_err, frob_err
-                )
-                self._entries[key] = entry
-                self.vram_used_bytes += est_bytes
-                self.vram_peak_bytes = max(self.vram_peak_bytes, self.vram_used_bytes)
-                return entry
-
-        if qmode in ("fp4", "nvfp4", "mxfp4"):
-            gs = (32 if qmode == "mxfp4" else 16) if group_size is None else int(group_size)
-            packed, scales, deq_cpu, frob_err, row_l2_err = quantize_fp4_e2m1_grouped(w_nk, group_size=gs)
-            est_bytes = int(packed.nbytes + scales.nbytes)
-            with self._lock:
-                self._evict_for(est_bytes)
+            else:
+                assert packed is not None and scales is not None
                 if self._use_cuda and self._bridge.supports_resident_4bit:
                     cuda_handle, _, _, _ = self._bridge.upload_weight_fp4_raw(
                         packed, scales, k_in=k_in, group_size=gs
                     )
                 else:
                     cpu_weight = deq_cpu
-                entry = _PoolEntry(
-                    key, qmode, n_out, k_in, est_bytes, pinned, cuda_handle, cpu_weight, row_l2_err, frob_err
-                )
-                self._entries[key] = entry
-                self.vram_used_bytes += est_bytes
-                self.vram_peak_bytes = max(self.vram_peak_bytes, self.vram_used_bytes)
-                return entry
 
-        raise ValueError(f"Unsupported quant_mode {quant_mode!r}.")
+            entry = _PoolEntry(
+                key=key,
+                quant_mode=qmode,
+                group_size=gs,
+                n_out=n_out,
+                k_in=k_in,
+                vram_bytes=est_bytes,
+                pinned=pinned,
+                cuda_handle=cuda_handle,
+                cpu_weight=cpu_weight,
+                row_l2_err=row_l2_err,
+                frob_err=frob_err,
+                in_flight=1 if acquire_in_flight else 0,
+            )
+            self._entries[key] = entry
+            self.vram_used_bytes += est_bytes
+            self.vram_peak_bytes = max(self.vram_peak_bytes, self.vram_used_bytes)
+            return entry
+
+    def put_or_get(
+        self,
+        key: str,
+        weight_loader: Any,
+        *,
+        quant_mode: str = "int4",
+        group_size: int | None = None,
+        pinned: bool = False,
+    ) -> _PoolEntry:
+        """Fetch resident entry by `key`, or quantize/upload via `weight_loader()` on miss."""
+        return self._put_or_get_internal(
+            key,
+            weight_loader,
+            quant_mode=quant_mode,
+            group_size=group_size,
+            pinned=pinned,
+            acquire_in_flight=False,
+        )
 
     def linear(
         self,
@@ -746,9 +882,12 @@ class VramResidentPool:
         pinned: bool = False,
     ) -> np.ndarray:
         """Compute `Y[M, N] = X[M, K] @ W[N, K]^T` from resident pool (loading lazily if needed)."""
+        qmode, gs = _normalize_quant_spec(quant_mode, group_size)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and (weight_loader is None or entry.quant_mode == quant_mode):
+            if entry is not None and (
+                weight_loader is None or (entry.quant_mode == qmode and entry.group_size == gs)
+            ):
                 self._entries.move_to_end(key)
                 self.hits += 1
                 entry.in_flight += 1
@@ -757,17 +896,14 @@ class VramResidentPool:
         if entry is None:
             if weight_loader is None:
                 raise KeyError(f"Weight key {key!r} not resident in VramResidentPool.")
-            entry = self.put_or_get(
-                key, weight_loader, quant_mode=quant_mode, group_size=group_size, pinned=pinned
+            entry = self._put_or_get_internal(
+                key,
+                weight_loader,
+                quant_mode=quant_mode,
+                group_size=group_size,
+                pinned=pinned,
+                acquire_in_flight=True,
             )
-            with self._lock:
-                # Re-verify entry is still resident (could have been replaced before lock reacquire)
-                live = self._entries.get(key)
-                if live is not entry:
-                    return self.linear(
-                        key, x_mk, weight_loader, quant_mode=quant_mode, group_size=group_size, pinned=pinned
-                    )
-                entry.in_flight += 1
         try:
             x_arr = np.ascontiguousarray(x_mk, dtype=np.float32)
             if entry.cuda_handle is not None:
@@ -777,6 +913,7 @@ class VramResidentPool:
         finally:
             with self._lock:
                 entry.in_flight = max(0, entry.in_flight - 1)
+                self._cond.notify_all()
 
     def evict(self, key: str) -> None:
         with self._lock:
@@ -801,6 +938,7 @@ class VramResidentPool:
             keys = list(self._entries.keys())
             for k in keys:
                 self._remove_locked(k, count_eviction=False)
+            self._cond.notify_all()
 
     def __enter__(self) -> VramResidentPool:
         return self

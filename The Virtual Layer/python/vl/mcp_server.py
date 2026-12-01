@@ -156,6 +156,7 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "inputSchema": {
             "properties": {
                 "config": {"type": "object"},
+                "fast": {"default": False, "type": "boolean"},
                 "repo_id": {"type": "string"},
                 "revision": {"default": "main", "type": "string"},
                 "vram_gb": {"default": 6.8, "type": "number"},
