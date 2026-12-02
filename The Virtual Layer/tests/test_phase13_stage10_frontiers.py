@@ -1,9 +1,18 @@
 r"""Phase 13 — Stage 10 Remaining Frontiers Verification Suite (`tests/test_phase13_stage10_frontiers.py`).
 
-Covers:
+Covers all 5 Stage 10 Remaining Frontiers:
 - M10.1: Zero-TOCTOU post-DNS IP-pinning SSRF / DNS-rebinding defense, authenticated TLS & mTLS
          federation (`VLDaemonHTTPServer`/`VLDaemonClient`/`PeerDaemonSpaceMount`/`ActivePathComputeFabric`),
          and real 3-namespace routed WAN-like Linux TLS federation (`ns_edge -> ns_transit -> ns_core`).
+- M10.2: Browser-executable zero-import `vl_wasm.wasm` + `web/vl_browser_runtime.mjs` + `web/index.html`
+         Key State Capsule & independent audit runtime (5-way C11/Rust/Python/Node/Headless-Browser parity).
+- M10.3: Live OS subprocess `stdout` & IP-pinned TCP socket stream mounting under strict bounded RAM
+         with real-time pattern lifting into `vl.key-state-capsule.v1` and honest regime-shift falsification.
+- M10.4: Exact 4-stream dynamic `hc_lowrank` `mHC` Birkhoff residual mixing (`Qwen/Qwen3.8-Flash-Next-FP8`
+         `attn_hyper_connection`), full 48-layer external frontier model unified on `ExternalMemoryBus` +
+         `ActivePathComputeFabric` + `VramResidentPool` + bit-identical `CausalModelStateJournal` resume.
+- M10.5: Origin-scoped stateful raw-format internet/app navigation (`OriginCookieJar` + multi-hop CSRF/session
+         workflows + privacy-preserving `EffectLedger` WAL receipts & zero-duplicate-POST CAS restart replay).
 """
 
 from __future__ import annotations
@@ -1055,12 +1064,12 @@ def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rt
     u64 = u64 / (1.0 + np.exp(-u64))
     g64 = (u64 @ w_up.astype(np.float64).T).reshape(t_len, hc, d_dim)
     inj64 = (z64 @ w_inj.astype(np.float64).T) / float(hc)
-    aff64 = np.einsum("tid,tjd->tij", xh64, g64) / np.sqrt(float(d_dim))
+    aff64 = 6.0 * np.tanh((np.einsum("tid,tjd->tij", xh64, g64) / float(d_dim)) / 6.0)
     ref_out = np.empty_like(x64)
     for t in range(t_len):
-        p_t = 1.0 / (1.0 + np.exp(-np.clip(np.diag(aff64[t]), -20.0, 20.0))) + 1e-6
-        q_t = 2.0 / (1.0 + np.exp(-np.clip(inj64[t], -20.0, 20.0)))
-        mat = np.exp(np.clip(aff64[t] + 2.0 * np.eye(hc), -20.0, 20.0))
+        p_t = 1.0 / (1.0 + np.exp(-np.diag(aff64[t]))) + 1e-6
+        q_t = 2.0 / (1.0 + np.exp(-np.clip(inj64[t], -12.0, 12.0)))
+        mat = np.exp(aff64[t] + 2.0 * np.eye(hc))
         for _ in range(20):
             mat = mat / (np.sum(mat, axis=1, keepdims=True) + 1e-6)
             mat = mat / (np.sum(mat, axis=0, keepdims=True) + 1e-6)
@@ -1282,4 +1291,250 @@ def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rt
     assert bus.peak_resident_bytes <= 16_384
     ap_m, aj_m = _audit_both(path_res["receipt"], tmp_path, "m104_birkhoff_path")
     assert ap_m["receipt_digest"] == aj_m["receipt_digest"]
+
+
+def test_m105_origin_scoped_stateful_raw_navigation_cookie_jar_and_effect_ledger_replay(tmp_path: Path) -> None:
+    """Verify strict origin-scoped `OriginCookieJar` security & multi-hop authenticated CSRF/session workflows
+    with privacy-preserving `EffectLedger` WAL receipts and zero-duplicate-POST CAS restart replay!"""
+    import http.server
+    import urllib.parse
+
+    from adapters.intelligence.lifting_and_distill import (
+        AutopoieticRawNavigator,
+        OriginCookieJar,
+        RawFormatVLNavigator,
+    )
+    from vl.authority import EffectLedger, ReceiverHypervisor
+    from vl.ground import NavigationCostVector
+    from vl.store import DiskPageSpace
+
+    # 1. `OriginCookieJar` RFC-6265 / RFC-6454 security & isolation matrix
+    jar = OriginCookieJar()
+    # Cross-domain / parent-domain cookie tossing refused
+    r_toss = jar.ingest_set_cookie("https://app.example.test/login", "s=1; Domain=.example.test; Secure")
+    assert r_toss["accepted"] is False and r_toss["reason"] == "cross_origin_domain_refused"
+    # Secure cookie on http:// refused
+    r_sec_http = jar.ingest_set_cookie("http://app.example.test/login", "s=1; Secure")
+    assert r_sec_http["accepted"] is False and r_sec_http["reason"] == "secure_cookie_on_http_refused"
+    # __Secure- and __Host- prefix enforcement
+    assert jar.ingest_set_cookie("https://app.example.test/", "__Secure-a=1")["accepted"] is False
+    assert jar.ingest_set_cookie("https://app.example.test/", "__Host-a=1; Secure; Path=/app")["accepted"] is False
+    assert jar.ingest_set_cookie("https://app.example.test/", "__Host-a=1; Secure; Path=/; Domain=app.example.test")["accepted"] is False
+    assert jar.ingest_set_cookie("https://app.example.test/", "__Host-a=topsecret; Secure; Path=/; HttpOnly")["accepted"] is True
+    # CRLF smuggling refused
+    assert jar.ingest_set_cookie("https://app.example.test/", "bad=1\r\nX-Evil: yes")["accepted"] is False
+    # Strict origin isolation across scheme, port, and host
+    assert jar.cookie_header_for_url("https://app.example.test/x")[0] == "__Host-a=topsecret"
+    assert jar.cookie_header_for_url("http://app.example.test/x")[0] is None
+    assert jar.cookie_header_for_url("https://app.example.test:8443/x")[0] is None
+    assert jar.cookie_header_for_url("https://other.example.test/x")[0] is None
+    # Path boundary matching: /app matches /app and /app/sub, NOT /application!
+    assert jar.ingest_set_cookie("http://127.0.0.1:8001/app/start", "scoped=ok; Path=/app")["accepted"] is True
+    assert jar.cookie_header_for_url("http://127.0.0.1:8001/app")[0] == "scoped=ok"
+    assert jar.cookie_header_for_url("http://127.0.0.1:8001/app/sub")[0] == "scoped=ok"
+    assert jar.cookie_header_for_url("http://127.0.0.1:8001/application")[0] is None
+    assert jar.cookie_header_for_url("http://127.0.0.1:8002/app")[0] is None  # Different port = different origin!
+    # Max-Age=0 deletion
+    del_r = jar.ingest_set_cookie("http://127.0.0.1:8001/app", "scoped=gone; Max-Age=0; Path=/app")
+    assert del_r["accepted"] is True and del_r["deleted"] is True
+    assert jar.cookie_header_for_url("http://127.0.0.1:8001/app")[0] is None
+    # Privacy check: jar summary never exposes raw secret value
+    assert "topsecret" not in json.dumps(jar.summary())
+
+    # 2. Live 2-Origin Authenticated Multi-Hop Workflow (Origin A: login->POST/CSRF->302->portal->API; Origin B: isolated!)
+    auth_post_count = [0]
+    origin_b_cookies_seen: list[str] = []
+
+    class _AppAHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+        def do_GET(self) -> None:  # noqa: N802
+            ck = self.headers.get("Cookie", "")
+            if self.path == "/login":
+                body = (
+                    b"<!doctype html><html><body>"
+                    b'<form id="login_form" action="/auth" method="POST">'
+                    b'<input type="hidden" name="csrf" value="csrf_secret_987"/>'
+                    b'<input type="text" name="user" value="alice"/>'
+                    b'<input type="password" name="pw" value="must_not_send"/>'
+                    b"</form></body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Set-Cookie", "pre_csrf=csrf_secret_987; HttpOnly; Path=/")
+                self.send_header("Set-Cookie", "theme=dark; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/portal":
+                if "session_id=sess_live_42" not in ck or "pre_csrf=" in ck:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                body = b'<!doctype html><html><body><a href="/api/account">Account Balance JSON</a></body></html>'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/account":
+                if "session_id=sess_live_42" not in ck:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                body = json.dumps({"account": {"balance_usd": 8420, "tier": "enterprise"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            ck = self.headers.get("Cookie", "")
+            cl = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(cl).decode("utf-8")
+            form = dict(urllib.parse.parse_qsl(raw))
+            if (
+                self.path != "/auth"
+                or "pre_csrf=csrf_secret_987" not in ck
+                or form.get("csrf") != "csrf_secret_987"
+                or form.get("user") != "alice"
+                or "pw" in form  # password field MUST remain excluded!
+            ):
+                self.send_response(403)
+                self.end_headers()
+                return
+            auth_post_count[0] += 1
+            self.send_response(302)
+            self.send_header("Location", "/portal")
+            self.send_header("Set-Cookie", "session_id=sess_live_42; HttpOnly; Path=/")
+            self.send_header("Set-Cookie", "pre_csrf=deleted; Max-Age=0; Path=/")
+            self.send_header("Set-Cookie", "evil_toss=1; Domain=.attacker.test; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    class _AppBHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            _ = (format, args)
+
+        def do_GET(self) -> None:  # noqa: N802
+            ck = self.headers.get("Cookie")
+            if ck:
+                origin_b_cookies_seen.append(ck)
+            body = json.dumps({"peer": {"status": "isolated"}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AppAHandler)
+    srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AppBHandler)
+    port_a = srv_a.server_address[1]
+    port_b = srv_b.server_address[1]
+    th_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    th_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    th_a.start()
+    th_b.start()
+
+    try:
+        def _teacher_fleet(obs: Any, intent: str) -> dict[str, dict[str, Any]]:
+            if obs.modality == "html":
+                for u in obs.units:
+                    if u.metadata.get("tag") == "form" and "login" in intent:
+                        return {f"t{i}": {"action": "DOM_SUBMIT_FORM", "target_unit_id": u.unit_id} for i in range(3)}
+                    if u.metadata.get("tag") == "a" and "account" in intent:
+                        return {f"t{i}": {"action": "DOM_FOLLOW_LINK", "target_unit_id": u.unit_id} for i in range(3)}
+            elif obs.modality == "http":
+                for u in obs.units:
+                    if str(u.metadata.get("name", "")).lower() == "location":
+                        return {f"t{i}": {"action": "HTTP_HANDLE_STATUS", "target_unit_id": u.unit_id} for i in range(3)}
+            elif obs.modality == "json":
+                for u in obs.units:
+                    if "balance_usd" in str(u.provenance.locator) or "status" in str(u.provenance.locator):
+                        return {f"t{i}": {"action": "JSON_EXTRACT", "target_unit_id": u.unit_id} for i in range(3)}
+            return {f"t{i}": {"action": "REFUSE", "target_unit_id": obs.units[0].unit_id} for i in range(3)}
+
+        wal_path = tmp_path / "m105_nav_wal.jsonl"
+        ps = DiskPageSpace(tmp_path / "m105_nav_ps")
+        ledger = EffectLedger(wal_path)
+        hyp = ReceiverHypervisor(
+            cost_ceiling=NavigationCostVector(1000.0, 1e8, 1e8, 1e6, 100.0, 1.0)
+        )
+
+        step_intents = ["submit login form", "follow redirect location", "open account link", "extract balance_usd"]
+        nav1 = RawFormatVLNavigator(obs_dim=16, intent_dim=8, hidden_dim=16, pointer_dim=8, seed=105)
+        auto1 = AutopoieticRawNavigator(
+            nav1,
+            hypervisor=hyp,
+            effect_ledger=ledger,
+            approved_hosts=frozenset({"127.0.0.1"}),
+            teacher_fleet_fn=_teacher_fleet,
+            page_space=ps,
+        )
+        wf1 = auto1.navigate_workflow(
+            f"http://127.0.0.1:{port_a}/login",
+            intention_tag="extract balance_usd",
+            step_intentions=step_intents,
+            max_steps=6,
+        )
+        assert wf1["completed"] is True
+        assert wf1["final_extracted"]["extracted"] == 8420
+        assert auth_post_count[0] == 1
+        assert len(wf1["steps"]) == 4
+        # Verify Origin A jar holds rotated `session_id` & `theme`, deleted `pre_csrf`, and rejected cross-domain toss!
+        orig_a_key = f"http://127.0.0.1:{port_a}"
+        assert sorted(wf1["cookie_jar"]["origins"][orig_a_key]) == ["session_id", "theme"]
+        assert wf1["cookie_jar"]["rejected_set_cookies"] == 1
+        assert wf1["steps"][0]["extracted"]["set_cookie_rejected_count"] == 1
+        assert wf1["steps"][0]["extracted"]["set_cookie_names_accepted"] == ["session_id"]
+        assert wf1["steps"][0]["extracted"]["set_cookie_names_deleted"] == ["pre_csrf"]
+
+        # Same AutopoieticRawNavigator visiting Origin B (different port!) MUST NOT leak Origin A's session cookie!
+        wf_b = auto1.navigate_workflow(
+            f"http://127.0.0.1:{port_b}/status",
+            intention_tag="extract status",
+            max_steps=3,
+        )
+        assert wf_b["completed"] is True
+        assert wf_b["final_extracted"]["extracted"] == "isolated"
+        assert origin_b_cookies_seen == []
+
+        # Privacy check on persisted EffectLedger WAL: ZERO plaintext cookie secrets on disk!
+        wal_txt = wal_path.read_text(encoding="utf-8")
+        assert "sess_live_42" not in wal_txt
+        assert "csrf_secret_987" not in wal_txt
+        assert "must_not_send" not in wal_txt
+
+        # Crash/Restart Replay: fresh AutopoieticRawNavigator + fresh empty OriginCookieJar sharing WAL + PageSpace!
+        nav2 = RawFormatVLNavigator(obs_dim=16, intent_dim=8, hidden_dim=16, pointer_dim=8, seed=105)
+        auto2 = AutopoieticRawNavigator(
+            nav2,
+            hypervisor=hyp,
+            effect_ledger=EffectLedger(wal_path),
+            approved_hosts=frozenset({"127.0.0.1"}),
+            teacher_fleet_fn=_teacher_fleet,
+            page_space=ps,
+        )
+        wf_replay = auto2.navigate_workflow(
+            f"http://127.0.0.1:{port_a}/login",
+            intention_tag="extract balance_usd",
+            step_intentions=step_intents,
+            max_steps=6,
+        )
+        assert wf_replay["completed"] is True
+        assert wf_replay["final_extracted"]["extracted"] == 8420
+        assert auth_post_count[0] == 1  # ZERO duplicate POST /auth side effects on restart replay!
+        assert wf_replay["initial_fetch_receipt"]["effect_replayed"] is True
+        assert wf_replay["steps"][0]["extracted"]["effect_replayed"] is True
+        assert sorted(wf_replay["cookie_jar"]["origins"][orig_a_key]) == ["session_id", "theme"]
+    finally:
+        srv_a.shutdown()
+        srv_b.shutdown()
+        srv_a.server_close()
+        srv_b.server_close()
 

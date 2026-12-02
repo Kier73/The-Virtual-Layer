@@ -738,13 +738,15 @@ def realize_dynamic_hc_lowrank_mhc(
     q_logits = inj_raw / float(hc)
 
     x_hat64 = x_hat.astype(np.float64)
-    inv_sqrt_d = 1.0 / math.sqrt(float(d_dim))
-    # Dynamic per-token affinity matrix L_{t, i, j} = <x_hat_{t,i}, G_{t,j}> / sqrt(d) + gamma * I
-    aff_tss = np.einsum("tid,tjd->tij", x_hat64, g_tsd) * inv_sqrt_d
+    inv_d = 1.0 / float(d_dim)
+    # Dimension-invariant per-stream affinity L_{t,i,j} = (1/d) <x_hat_{t,i}, G_{t,j}>
+    # Smoothly bounded into [-6, 6] + identity_bias * I so 20 Sinkhorn-Knopp iterations
+    # converge to doubly-stochastic Birkhoff polytope B_S (< 1e-6 error) across all widths d!
+    aff_tss = 6.0 * np.tanh((np.einsum("tid,tjd->tij", x_hat64, g_tsd) * inv_d) / 6.0)
     eye_s = np.eye(hc, dtype=np.float64)
-    l_logits = np.clip(aff_tss + float(identity_bias) * eye_s[None, :, :], -20.0, 20.0)
-    p_logits = np.clip(np.diagonal(aff_tss, axis1=1, axis2=2), -20.0, 20.0)
-    q_logits = np.clip(q_logits, -20.0, 20.0)
+    l_logits = aff_tss + float(identity_bias) * eye_s[None, :, :]
+    p_logits = np.diagonal(aff_tss, axis1=1, axis2=2)
+    q_logits = np.clip(q_logits, -12.0, 12.0)
 
     mixes = np.concatenate(
         [p_logits, q_logits, l_logits.reshape(t_len, hc * hc)],
