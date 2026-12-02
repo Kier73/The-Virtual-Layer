@@ -34,7 +34,18 @@ from typing import Any
 
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
-from vl.canonical import CanonicalError, parse_strict_json
+from vl.canonical import CanonicalError, domain_digest, parse_strict_json
+from vl.capsule import CapsuleError
+from vl.external_bus import (
+    ActivePathComputeFabric,
+    DEFAULT_ALLOWED_HOSTS,
+    ExternalBusError,
+    ExternalMemoryBus,
+    HttpRangeSpaceMount,
+    MemoryMapSpaceMount,
+    ProceduralExternalSpaceMount,
+    execute_local_path_stage,
+)
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
 from vl.perception import inspect_raw_artifact
@@ -80,7 +91,13 @@ def _ensure_workspace_root() -> None:
 class VLDaemonRuntime:
     """Persistent single-node Virtual Layer runtime uniting Wedge A storage/routing and Wedge B VI protocol."""
 
-    def __init__(self, data_dir: Path | str, *, cost_ceiling: NavigationCostVector | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | str,
+        *,
+        cost_ceiling: NavigationCostVector | None = None,
+        max_external_local_bytes: int = 262_144,
+    ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = time.time()
@@ -103,11 +120,15 @@ class VLDaemonRuntime:
                 )
             )
         )
+        self.external_bus = ExternalMemoryBus(max_local_bytes=max_external_local_bytes)
+        self.path_fabric = ActivePathComputeFabric(self.external_bus)
         self.router = VLRouter(
             page_space=self.page_space,
             structural_memory=self.memory,
             hypervisor=self.hypervisor,
             effect_ledger=self.effect_ledger,
+            external_bus=self.external_bus,
+            path_fabric=self.path_fabric,
         )
         self.vi = CognitiveSubstrate(
             self.data_dir / "vi",
@@ -137,6 +158,7 @@ class VLDaemonRuntime:
             "cas_register": self.cas_register.snapshot(),
             "cuda": cuda_info,
             "data_dir": str(self.data_dir),
+            "external_bus": self.external_bus.stats(),
             "native_vl_core_loaded": BRIDGE.is_native_loaded,
             "page_space": self.page_space.stats(),
             "platform": sys.platform,
@@ -545,6 +567,72 @@ class VLDaemonRuntime:
         finally:
             tmp_path.unlink(missing_ok=True)
 
+    # --- Stage 9: Universal External Memory Bus, Active Path Compute, Capsules, & Streaming Vision ---
+
+    def list_external_spaces(self) -> dict[str, Any]:
+        return {"spaces": self.external_bus.list_spaces(), "stats": self.external_bus.stats()}
+
+    def read_external_window(self, space_id: str, offset: int, length: int) -> dict[str, Any]:
+        raw, rcpt = self.external_bus.read_window(space_id, offset, length)
+        return {
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "receipt": rcpt.to_dict(),
+            "sha256": rcpt.sha256,
+        }
+
+    def mount_external_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        kind = str(payload.get("kind", "")).strip().lower()
+        space_id = str(payload["space_id"])
+        if kind == "procedural":
+            tile_b64 = payload.get("tile_b64")
+            tile = base64.b64decode(str(tile_b64).encode("ascii"), validate=True) if tile_b64 else None
+            mount = ProceduralExternalSpaceMount(
+                space_id=space_id,
+                total_bytes=int(payload["total_bytes"]),
+                tile=tile,
+                stride_header=bool(payload.get("stride_header", False)),
+                stride_step=int(payload.get("stride_step", 37)),
+                block_size=int(payload.get("block_size", 512)),
+            )
+        elif kind == "http":
+            allow = tuple(str(h) for h in payload.get("allowed_hosts", DEFAULT_ALLOWED_HOSTS))
+            mount = HttpRangeSpaceMount(
+                space_id=space_id,
+                url=str(payload["url"]),
+                allowed_hosts=allow,
+                total_bytes=(None if payload.get("total_bytes") is None else int(payload["total_bytes"])),
+            )
+        elif kind == "bytes":
+            raw = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
+            mount = MemoryMapSpaceMount.from_buffer(space_id, raw)
+        else:
+            raise VLRouterError(f"Unsupported HTTP external mount kind {kind!r} (use procedural, http, or bytes).")
+        return self.external_bus.mount(mount, replace=bool(payload.get("replace", True)))
+
+    def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if "hops" in payload:
+            return self.path_fabric.execute_pipeline(
+                list(payload["hops"]),
+                pipeline_id=str(payload.get("pipeline_id", "daemon.path")),
+                initial_input=payload.get("initial_input"),
+            )
+        if "stage" in payload:
+            res = execute_local_path_stage(
+                payload["stage"],
+                external_bus=self.external_bus,
+                incoming_payload=payload.get("incoming_payload"),
+                hop_id=str(payload.get("hop_id", "daemon.hop")),
+            )
+            res["output_digest"] = domain_digest("vl.path-payload.v1", res["output"])
+            return res
+        raise VLRouterError("execute_path_compute requires 'hops' or 'stage'.")
+
+    def navigate_capsule(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.router.route({"kind": "capsule_navigate", "payload": dict(payload)}).to_dict()
+
+    def scan_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.router.route({"kind": "stream_vision", "payload": dict(payload)}).to_dict()
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -686,11 +774,21 @@ class VLDaemonHTTPServer:
                     elif path.startswith("/v1/vi/claims/"):
                         topic = urllib.parse.unquote(path[len("/v1/vi/claims/"):])
                         self._send_json(200, rt.get_vi_topic_claims(topic))
+                    elif path == "/v1/ext/spaces":
+                        self._send_json(200, rt.list_external_spaces())
+                    elif path == "/v1/ext/window":
+                        qs = urllib.parse.parse_qs(
+                            self.path.split("?", 1)[1] if "?" in self.path else ""
+                        )
+                        sid = str((qs.get("space_id") or [""])[0])
+                        off = int((qs.get("offset") or ["0"])[0])
+                        ln = int((qs.get("length") or ["0"])[0])
+                        self._send_json(200, rt.read_external_window(sid, off, ln))
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, CapsuleError, ExternalBusError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -721,13 +819,21 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.synthesize_procedural(body))
                     elif path == "/v1/navigate/raw":
                         self._send_json(200, rt.navigate_raw(body))
+                    elif path == "/v1/ext/mount":
+                        self._send_json(200, rt.mount_external_space(body))
+                    elif path == "/v1/path/execute":
+                        self._send_json(200, rt.execute_path_compute(body))
+                    elif path == "/v1/capsule/navigate":
+                        self._send_json(200, rt.navigate_capsule(body))
+                    elif path == "/v1/stream/scan":
+                        self._send_json(200, rt.scan_stream(body))
                     elif path == "/v1/audit":
                         self._send_json(200, rt.audit_bundle(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, CapsuleError, ExternalBusError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -866,6 +972,25 @@ class VLDaemonClient:
 
     def navigate_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/navigate/raw", payload)
+
+    def list_external_spaces(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/ext/spaces")
+
+    def read_external_window(self, space_id: str, offset: int, length: int) -> dict[str, Any]:
+        q = urllib.parse.urlencode({"length": length, "offset": offset, "space_id": space_id})
+        return self._req("GET", f"/v1/ext/window?{q}")
+
+    def mount_external_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/ext/mount", payload)
+
+    def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/path/execute", payload)
+
+    def navigate_capsule(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/capsule/navigate", payload)
+
+    def scan_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/stream/scan", payload)
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/audit", bundle)

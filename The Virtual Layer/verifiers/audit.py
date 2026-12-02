@@ -1950,6 +1950,129 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_PATH_HOP_ROLES: frozenset[str] = frozenset({"l2_carrier", "l3_transform", "relay_compute"})
+
+
+def audit_path_compute_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently audit a `vl.path-compute-receipt.v1` multi-hop active path-compute chain."""
+    expected_keys = {
+        "external_bytes_total",
+        "final_hop_digest",
+        "final_output_digest",
+        "hops",
+        "local_bytes_received",
+        "pipeline_id",
+        "receipt_digest",
+        "schema",
+    }
+    if not _has_exact_keys(bundle, expected_keys):
+        raise AuditError("PathComputeReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.path-compute-receipt.v1":
+        raise AuditError("Invalid PathComputeReceipt schema.")
+    pid = bundle["pipeline_id"]
+    if type(pid) is not str or not pid.strip():
+        raise AuditError("PathComputeReceipt pipeline_id must be non-empty string.")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    decl_fhdg = _require_sha256_hex(bundle["final_hop_digest"], "final_hop_digest")
+    decl_fodg = _require_sha256_hex(bundle["final_output_digest"], "final_output_digest")
+
+    def _req_i(val: Any, label: str, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or abs(val) > MAX_SAFE_INTEGER:
+            raise AuditError(f"{label} must be a safe integer (not bool).")
+        if lo is not None and val < lo:
+            raise AuditError(f"{label} must be >= {lo}.")
+        if hi is not None and val > hi:
+            raise AuditError(f"{label} must be <= {hi}.")
+        return val
+
+    decl_ext = _req_i(bundle["external_bytes_total"], "external_bytes_total", 0)
+    decl_rx = _req_i(bundle["local_bytes_received"], "local_bytes_received", 0)
+
+    hops = bundle["hops"]
+    if not isinstance(hops, list) or not hops:
+        raise AuditError("PathComputeReceipt hops must be a non-empty list.")
+
+    hop_keys = {
+        "delta_ttl",
+        "emitted_bytes",
+        "external_bytes_scanned",
+        "hop_digest",
+        "hop_id",
+        "hop_index",
+        "input_digest",
+        "op",
+        "output_digest",
+        "prev_hop_digest",
+        "role",
+    }
+    prev_hop_dg = GENESIS_DIGEST
+    prev_out_dg: str | None = None
+    sum_ext = 0
+
+    for idx, hop in enumerate(hops):
+        if not _has_exact_keys(hop, hop_keys):
+            raise AuditError(f"PathComputeReceipt hop {idx} missing or unexpected keys.")
+        hidx = _req_i(hop["hop_index"], f"hops[{idx}].hop_index", 0)
+        if hidx != idx:
+            raise AuditError(f"PathComputeReceipt hop {idx} non-sequential hop_index={hidx}.")
+        if type(hop["hop_id"]) is not str or not hop["hop_id"].strip():
+            raise AuditError(f"PathComputeReceipt hop {idx} hop_id invalid.")
+        if type(hop["op"]) is not str or not hop["op"].strip():
+            raise AuditError(f"PathComputeReceipt hop {idx} op invalid.")
+        role = hop["role"]
+        if role not in _PATH_HOP_ROLES:
+            raise AuditError(f"PathComputeReceipt hop {idx} invalid role {role!r}.")
+        d_ttl = hop["delta_ttl"]
+        if d_ttl is not None:
+            d_ttl = _req_i(d_ttl, f"hops[{idx}].delta_ttl", -255, 255)
+        if role == "l2_carrier" and d_ttl != 0:
+            raise AuditError(f"Hop {idx} role='l2_carrier' requires delta_ttl == 0.")
+        if role == "l3_transform" and (d_ttl is None or d_ttl >= 0):
+            raise AuditError(f"Hop {idx} role='l3_transform' requires delta_ttl < 0.")
+        if role == "relay_compute" and d_ttl is not None and d_ttl > 0:
+            raise AuditError(f"Hop {idx} role='relay_compute' forbids positive delta_ttl.")
+
+        ext_b = _req_i(hop["external_bytes_scanned"], f"hops[{idx}].external_bytes_scanned", 0)
+        emit_b = _req_i(hop["emitted_bytes"], f"hops[{idx}].emitted_bytes", 0)
+        in_dg = _require_sha256_hex(hop["input_digest"], f"hops[{idx}].input_digest")
+        out_dg = _require_sha256_hex(hop["output_digest"], f"hops[{idx}].output_digest")
+        p_dg = _require_sha256_hex(hop["prev_hop_digest"], f"hops[{idx}].prev_hop_digest")
+        h_dg = _require_sha256_hex(hop["hop_digest"], f"hops[{idx}].hop_digest")
+        if p_dg != prev_hop_dg:
+            raise AuditError(f"Hop {idx} prev_hop_digest breaks continuity chain.")
+        if prev_out_dg is not None and in_dg != prev_out_dg:
+            raise AuditError(f"Hop {idx} input_digest disagrees with previous hop output_digest.")
+        hop_body = {k: v for k, v in hop.items() if k != "hop_digest"}
+        exp_hdg = domain_digest("vl.path-hop.v1", hop_body)
+        if h_dg != exp_hdg:
+            raise AuditError(f"Hop {idx} hop_digest mismatch.")
+
+        sum_ext += ext_b
+        prev_hop_dg = exp_hdg
+        prev_out_dg = out_dg
+        _ = emit_b
+
+    if sum_ext != decl_ext:
+        raise AuditError("external_bytes_total does not match sum of hop scans.")
+    if int(hops[-1]["emitted_bytes"]) != decl_rx:
+        raise AuditError("local_bytes_received does not match final hop emitted_bytes.")
+    if decl_fhdg != prev_hop_dg or decl_fodg != prev_out_dg:
+        raise AuditError("final_hop_digest or final_output_digest mismatch.")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.path-compute-receipt.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("PathComputeReceipt receipt_digest mismatch.")
+    return {
+        "external_bytes_total": sum_ext,
+        "hops_verified": len(hops),
+        "local_bytes_received": decl_rx,
+        "pipeline_id": pid,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -2173,6 +2296,48 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.key-state-capsule.v1 unexpectedly accepted!")
 
+    # Stage 9 M9.3 selftest: `vl.path-compute-receipt.v1` positive + negative tamper/spoof controls
+    h0_body: dict[str, Any] = {
+        "delta_ttl": -1,
+        "emitted_bytes": 128,
+        "external_bytes_scanned": 65536,
+        "hop_id": "hop-l3-router",
+        "hop_index": 0,
+        "input_digest": "a" * 64,
+        "op": "kernel_l3_ttl_hop",
+        "output_digest": "b" * 64,
+        "prev_hop_digest": GENESIS_DIGEST,
+        "role": "l3_transform",
+    }
+    h0 = {**h0_body, "hop_digest": domain_digest("vl.path-hop.v1", h0_body)}
+    pr_body: dict[str, Any] = {
+        "external_bytes_total": 65536,
+        "final_hop_digest": h0["hop_digest"],
+        "final_output_digest": "b" * 64,
+        "hops": [h0],
+        "local_bytes_received": 128,
+        "pipeline_id": "selftest-path",
+        "schema": "vl.path-compute-receipt.v1",
+    }
+    pr_ok = {**pr_body, "receipt_digest": domain_digest("vl.path-compute-receipt.v1", pr_body)}
+    assert audit_path_compute_receipt(pr_ok)["status"] == "PASS"
+    stage9_checks += 1
+    spoof_h0_body = {**h0_body, "delta_ttl": 0}  # L3 transform claiming delta_ttl=0 MUST fail!
+    spoof_h0 = {**spoof_h0_body, "hop_digest": domain_digest("vl.path-hop.v1", spoof_h0_body)}
+    spoof_pr_body = {**pr_body, "final_hop_digest": spoof_h0["hop_digest"], "hops": [spoof_h0]}
+    spoof_pr = {**spoof_pr_body, "receipt_digest": domain_digest("vl.path-compute-receipt.v1", spoof_pr_body)}
+    for bad_pr in (
+        {**pr_ok, "receipt_digest": "0" * 64},
+        {**pr_ok, "external_bytes_total": 999999},
+        spoof_pr,
+    ):
+        try:
+            audit_path_compute_receipt(bad_pr)
+        except AuditError:
+            stage9_checks += 1
+        else:
+            raise AuditError("Forged vl.path-compute-receipt.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage56_checks": stage56_checks,
@@ -2219,6 +2384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_procedural_model_genome(bundle)
         elif schema == "vl.key-state-capsule.v1":
             res = audit_key_state_capsule(bundle)
+        elif schema == "vl.path-compute-receipt.v1":
+            res = audit_path_compute_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

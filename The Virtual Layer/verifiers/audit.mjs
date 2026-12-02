@@ -1063,6 +1063,51 @@ export function runSelftest(vectorsPath = null) {
     stage9Checks++;
   }
 
+  // Stage 9 M9.3 selftest: vl.path-compute-receipt.v1 positive + negative tamper/spoof controls
+  const h0Body = {
+    delta_ttl: -1,
+    emitted_bytes: 128,
+    external_bytes_scanned: 65536,
+    hop_id: "hop-l3-router",
+    hop_index: 0,
+    input_digest: "a".repeat(64),
+    op: "kernel_l3_ttl_hop",
+    output_digest: "b".repeat(64),
+    prev_hop_digest: GENESIS_DIGEST,
+    role: "l3_transform",
+  };
+  const h0 = { ...h0Body, hop_digest: domainDigest("vl.path-hop.v1", h0Body) };
+  const prBody = {
+    external_bytes_total: 65536,
+    final_hop_digest: h0.hop_digest,
+    final_output_digest: "b".repeat(64),
+    hops: [h0],
+    local_bytes_received: 128,
+    pipeline_id: "selftest-path",
+    schema: "vl.path-compute-receipt.v1",
+  };
+  const prOk = { ...prBody, receipt_digest: domainDigest("vl.path-compute-receipt.v1", prBody) };
+  if (auditPathComputeReceipt(prOk).status !== "PASS") throw new AuditError("Selftest path receipt failed");
+  stage9Checks++;
+  const spoofH0Body = { ...h0Body, delta_ttl: 0 };
+  const spoofH0 = { ...spoofH0Body, hop_digest: domainDigest("vl.path-hop.v1", spoofH0Body) };
+  const spoofPrBody = { ...prBody, final_hop_digest: spoofH0.hop_digest, hops: [spoofH0] };
+  const spoofPr = { ...spoofPrBody, receipt_digest: domainDigest("vl.path-compute-receipt.v1", spoofPrBody) };
+  for (const badPr of [
+    { ...prOk, receipt_digest: "0".repeat(64) },
+    { ...prOk, external_bytes_total: 999999 },
+    spoofPr,
+  ]) {
+    let rejected = false;
+    try {
+      auditPathComputeReceipt(badPr);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.path-compute-receipt.v1 unexpectedly accepted");
+    stage9Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2332,6 +2377,124 @@ export function auditKeyStateCapsule(bundle) {
   };
 }
 
+const PATH_HOP_ROLES = new Set(["l2_carrier", "l3_transform", "relay_compute"]);
+
+export function auditPathComputeReceipt(bundle) {
+  const expectedKeys = [
+    "external_bytes_total",
+    "final_hop_digest",
+    "final_output_digest",
+    "hops",
+    "local_bytes_received",
+    "pipeline_id",
+    "receipt_digest",
+    "schema",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("PathComputeReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.path-compute-receipt.v1") {
+    throw new AuditError("Invalid PathComputeReceipt schema");
+  }
+  if (typeof bundle.pipeline_id !== "string" || !bundle.pipeline_id.trim()) {
+    throw new AuditError("PathComputeReceipt pipeline_id must be non-empty string");
+  }
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const declFhdg = requireSha256HexJs(bundle.final_hop_digest, "final_hop_digest");
+  const declFodg = requireSha256HexJs(bundle.final_output_digest, "final_output_digest");
+
+  const reqInt = (val, label, lo = null, hi = null) => {
+    if (typeof val !== "number" || !Number.isInteger(val) || !Number.isSafeInteger(val)) {
+      throw new AuditError(`${label} must be safe integer`);
+    }
+    if (lo !== null && val < lo) throw new AuditError(`${label} must be >= ${lo}`);
+    if (hi !== null && val > hi) throw new AuditError(`${label} must be <= ${hi}`);
+    return val;
+  };
+  const declExt = reqInt(bundle.external_bytes_total, "external_bytes_total", 0);
+  const declRx = reqInt(bundle.local_bytes_received, "local_bytes_received", 0);
+
+  if (!Array.isArray(bundle.hops) || bundle.hops.length === 0) {
+    throw new AuditError("PathComputeReceipt hops must be non-empty array");
+  }
+  const hopKeys = [
+    "delta_ttl",
+    "emitted_bytes",
+    "external_bytes_scanned",
+    "hop_digest",
+    "hop_id",
+    "hop_index",
+    "input_digest",
+    "op",
+    "output_digest",
+    "prev_hop_digest",
+    "role",
+  ];
+  let prevHopDg = GENESIS_DIGEST;
+  let prevOutDg = null;
+  let sumExt = 0;
+
+  for (let i = 0; i < bundle.hops.length; i++) {
+    const hop = bundle.hops[i];
+    if (!hasExactKeysJs(hop, hopKeys)) throw new AuditError(`PathComputeReceipt hop ${i} invalid keys`);
+    const hidx = reqInt(hop.hop_index, `hops[${i}].hop_index`, 0);
+    if (hidx !== i) throw new AuditError(`Hop ${i} non-sequential hop_index`);
+    if (typeof hop.hop_id !== "string" || !hop.hop_id.trim()) throw new AuditError(`Hop ${i} invalid hop_id`);
+    if (typeof hop.op !== "string" || !hop.op.trim()) throw new AuditError(`Hop ${i} invalid op`);
+    if (typeof hop.role !== "string" || !PATH_HOP_ROLES.has(hop.role)) {
+      throw new AuditError(`Hop ${i} invalid role ${hop.role}`);
+    }
+    let dTtl = hop.delta_ttl;
+    if (dTtl !== null) dTtl = reqInt(dTtl, `hops[${i}].delta_ttl`, -255, 255);
+    if (hop.role === "l2_carrier" && dTtl !== 0) {
+      throw new AuditError(`Hop ${i} role='l2_carrier' requires delta_ttl === 0`);
+    }
+    if (hop.role === "l3_transform" && (dTtl === null || dTtl >= 0)) {
+      throw new AuditError(`Hop ${i} role='l3_transform' requires delta_ttl < 0`);
+    }
+    if (hop.role === "relay_compute" && dTtl !== null && dTtl > 0) {
+      throw new AuditError(`Hop ${i} role='relay_compute' forbids positive delta_ttl`);
+    }
+    const extB = reqInt(hop.external_bytes_scanned, `hops[${i}].external_bytes_scanned`, 0);
+    reqInt(hop.emitted_bytes, `hops[${i}].emitted_bytes`, 0);
+    const inDg = requireSha256HexJs(hop.input_digest, `hops[${i}].input_digest`);
+    const outDg = requireSha256HexJs(hop.output_digest, `hops[${i}].output_digest`);
+    const pDg = requireSha256HexJs(hop.prev_hop_digest, `hops[${i}].prev_hop_digest`);
+    const hDg = requireSha256HexJs(hop.hop_digest, `hops[${i}].hop_digest`);
+    if (pDg !== prevHopDg) throw new AuditError(`Hop ${i} prev_hop_digest chain broken`);
+    if (prevOutDg !== null && inDg !== prevOutDg) {
+      throw new AuditError(`Hop ${i} input_digest disagrees with previous hop output_digest`);
+    }
+    const hBody = { ...hop };
+    delete hBody.hop_digest;
+    const expHdg = domainDigest("vl.path-hop.v1", hBody);
+    if (hDg !== expHdg) throw new AuditError(`Hop ${i} hop_digest mismatch`);
+    sumExt += extB;
+    prevHopDg = expHdg;
+    prevOutDg = outDg;
+  }
+
+  if (sumExt !== declExt) throw new AuditError("external_bytes_total mismatch");
+  if (bundle.hops[bundle.hops.length - 1].emitted_bytes !== declRx) {
+    throw new AuditError("local_bytes_received mismatch");
+  }
+  if (declFhdg !== prevHopDg || declFodg !== prevOutDg) {
+    throw new AuditError("final_hop_digest or final_output_digest mismatch");
+  }
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.path-compute-receipt.v1", body);
+  if (declRdg !== expRdg) throw new AuditError("PathComputeReceipt receipt_digest mismatch");
+  return {
+    external_bytes_total: sumExt,
+    hops_verified: bundle.hops.length,
+    local_bytes_received: declRx,
+    pipeline_id: bundle.pipeline_id,
+    receipt_digest: expRdg,
+    status: "PASS",
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -2360,6 +2523,8 @@ export function auditAnyBundle(bundle) {
       return auditProceduralModelGenome(bundle);
     case "vl.key-state-capsule.v1":
       return auditKeyStateCapsule(bundle);
+    case "vl.path-compute-receipt.v1":
+      return auditPathComputeReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

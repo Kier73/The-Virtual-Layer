@@ -400,3 +400,106 @@ def run_netns_tc_netem_udp_probe(payload: bytes = b"VL-NETNS-TC-NETEM-OK", *, de
     if bytes.fromhex(struct_json["delivered_hex"]) != payload:
         raise LinuxNetRefusedError("Corrupted payload in netns tc netem UDP probe.")
     return out
+
+
+def run_unprivileged_l3_router_ttl_hop(
+    sent_ttl: int = 47, *, payload: bytes = b"VL-L3-ROUTER-HOP"
+) -> dict[str, Any]:
+    r"""Execute a real 3-namespace (`ns_tx -> ns_router(ip_forward=1) -> ns_rx`) IPv4 UDP
+    packet traversal inside unprivileged `unshare -U -n -r` on Linux/WSL2, proving genuine
+    kernel L3 TTL decrement ($\Delta\text{TTL} = -1$) via `IP_RECVTTL` ancillary `cmsg`.
+    """
+    if sys.platform != "linux":
+        raise LinuxNetRefusedError("Multi-hop Linux network-namespace L3 router requires Linux.")
+    if not (2 <= sent_ttl <= 255):
+        raise ValueError("sent_ttl must be in 2..255 for an L3 forwarding hop.")
+    unshare_bin = shutil.which("unshare")
+    nsenter_bin = shutil.which("nsenter")
+    ip_bin = shutil.which("ip")
+    if not unshare_bin or not nsenter_bin or not ip_bin:
+        raise LinuxNetRefusedError("unshare, nsenter, or ip binary missing.")
+
+    import json as _json
+
+    rx_py = (
+        "import json, socket, sys\n"
+        "rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "rx.setsockopt(socket.IPPROTO_IP, 12, 1)\n"
+        "rx.bind(('10.73.2.2', 19731))\n"
+        "rx.settimeout(3.0)\n"
+        "data, anc, _, _ = rx.recvmsg(1024, socket.CMSG_SPACE(16))\n"
+        "ttl = None\n"
+        "for lv, ct, cd in anc:\n"
+        "    if lv == socket.IPPROTO_IP and ct in (socket.IP_TTL, 12):\n"
+        "        ttl = int.from_bytes(cd[:4], sys.byteorder) if len(cd) >= 4 else cd[0]\n"
+        "rx.close()\n"
+        "print(json.dumps({'delivered_hex': data.hex(), 'observed_ttl': ttl}))\n"
+    )
+    tx_py = (
+        "import socket\n"
+        "tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        f"tx.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, {int(sent_ttl)})\n"
+        f"tx.sendto(bytes.fromhex({payload.hex()!r}), ('10.73.2.2', 19731))\n"
+        "tx.close()\n"
+    )
+
+    script = (
+        "set -euo pipefail\n"
+        "unshare -n sleep 10 &\n"
+        "PID_R=$!\n"
+        "unshare -n sleep 10 &\n"
+        "PID_RX=$!\n"
+        "trap 'kill $PID_R $PID_RX 2>/dev/null || true' EXIT\n"
+        "sleep 0.12\n"
+        "ip link add v_tx type veth peer name v_r0\n"
+        "ip link add v_r1 type veth peer name v_rx\n"
+        "ip link set v_r0 netns $PID_R\n"
+        "ip link set v_r1 netns $PID_R\n"
+        "ip link set v_rx netns $PID_RX\n"
+        "ip link set lo up\n"
+        "ip link set v_tx up\n"
+        "ip addr add 10.73.1.2/24 dev v_tx\n"
+        "ip route add default via 10.73.1.1\n"
+        "nsenter -t $PID_R -n bash -c '"
+        "ip link set lo up && ip link set v_r0 up && ip link set v_r1 up && "
+        "ip addr add 10.73.1.1/24 dev v_r0 && ip addr add 10.73.2.1/24 dev v_r1 && "
+        "sysctl -q -w net.ipv4.ip_forward=1'\n"
+        "nsenter -t $PID_RX -n bash -c '"
+        "ip link set lo up && ip link set v_rx up && "
+        "ip addr add 10.73.2.2/24 dev v_rx && ip route add default via 10.73.2.1'\n"
+        f"nsenter -t $PID_RX -n {sys.executable} - <<'VL_RX_PY' &\n{rx_py}VL_RX_PY\n"
+        "PID_PY=$!\n"
+        "sleep 0.15\n"
+        f"{sys.executable} - <<'VL_TX_PY'\n{tx_py}VL_TX_PY\n"
+        "wait $PID_PY\n"
+    )
+    proc = subprocess.run(
+        [unshare_bin, "-U", "-n", "-r", "bash", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise LinuxNetRefusedError(
+            f"L3 router netns probe failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    res = _json.loads(proc.stdout.strip().splitlines()[-1])
+    if bytes.fromhex(res["delivered_hex"]) != payload:
+        raise LinuxNetRefusedError("L3 router netns payload corrupted.")
+    obs_ttl = int(res["observed_ttl"])
+    ev = verify_ttl_stage_role(
+        sent_ttl=sent_ttl,
+        observed_ttl=obs_ttl,
+        claimed_role="transform",
+        expected_hops=1,
+    )
+    return {
+        "claimed_role": ev.stage_claim,
+        "delta_ttl": ev.delta_ttl,
+        "evidence_digest": ev.evidence_digest,
+        "observed_ttl": ev.observed_ttl,
+        "payload_bytes": len(payload),
+        "sent_ttl": ev.sent_ttl,
+        "topology": "ns_tx(10.73.1.2)->ns_router(ip_forward=1)->ns_rx(10.73.2.2)",
+    }

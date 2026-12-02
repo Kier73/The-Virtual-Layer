@@ -16,6 +16,7 @@ where $\mathcal{A}(Q)$ automatically probes incoming streams, programs, sequence
 from __future__ import annotations
 
 from array import array
+import base64
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from typing import Any
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, EffectLedger, PageSpace, ReceiverHypervisor
 from vl.canonical import domain_digest, sha256_hex
+from vl.capsule import CapsuleError, KeyStateCapsule
 from vl.causal_kernel import (
     RhoOrbitAtlas,
     build_ckn_nonlinear_vm_map,
@@ -39,6 +41,11 @@ from vl.causal_kernel import (
     rule90_navigate,
 )
 from vl.data_ground import DataGroundRefused, admit_byte_window
+from vl.external_bus import (
+    ActivePathComputeFabric,
+    ExternalBusError,
+    ExternalMemoryBus,
+)
 from vl.ground import NavigationCostVector, StructuralMemory
 from vl.law import (
     CertifiedLaw,
@@ -47,6 +54,7 @@ from vl.law import (
     find_coordinate_lcg,
 )
 from vl.store import DiskPageSpace, PersistentStructuralMemory
+from vl.stream_vision import NativeStreamingVisionObserver, StreamVisionError
 from vl.symplectic import SymplecticTransferGround, verify_symplectic_receipt
 from vl.triad import EpistemicStatus
 
@@ -209,6 +217,8 @@ class VLRouter:
         structural_memory: StructuralMemory | None = None,
         hypervisor: ReceiverHypervisor | None = None,
         effect_ledger: EffectLedger | None = None,
+        external_bus: ExternalMemoryBus | None = None,
+        path_fabric: ActivePathComputeFabric | None = None,
         max_cache_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
     ) -> None:
         self.page_space: PageSpace = page_space if page_space is not None else PageSpace()
@@ -228,6 +238,12 @@ class VLRouter:
             )
         )
         self.effect_ledger = effect_ledger
+        self.external_bus: ExternalMemoryBus = (
+            external_bus if external_bus is not None else ExternalMemoryBus(max_local_bytes=262_144)
+        )
+        self.path_fabric: ActivePathComputeFabric = (
+            path_fabric if path_fabric is not None else ActivePathComputeFabric(self.external_bus)
+        )
         self._cache_lock = threading.RLock()
         self._max_cache_entries = max(1, int(max_cache_entries))
         self._rho_cache: OrderedDict[str, RhoOrbitAtlas] = OrderedDict()
@@ -333,6 +349,14 @@ class VLRouter:
             return "tensor_op"
         if "wasm_op" in payload:
             return "wasm_eval"
+        if "capsule" in payload and "delta_steps" in payload:
+            return "capsule_navigate"
+        if "hops" in payload or "path_op" in payload:
+            return "path_compute"
+        if "stream_id" in payload or ("window_size" in payload and ("data_b64" in payload or "text" in payload or "space_id" in payload)):
+            return "stream_vision"
+        if "space_id" in payload and "offset" in payload and "length" in payload:
+            return "external_window"
         if "data_hex" in payload or "utf8" in payload:
             return "data_ground"
         raise VLRouterError(
@@ -357,6 +381,10 @@ class VLRouter:
             "tensor_op": self._route_tensor_op,
             "wasm_eval": self._route_wasm,
             "data_ground": self._route_data_ground,
+            "capsule_navigate": self._route_capsule_navigate,
+            "stream_vision": self._route_stream_vision,
+            "external_window": self._route_external_window,
+            "path_compute": self._route_path_compute,
         }
         handler = dispatch.get(resolved)
         if handler is None:
@@ -1367,4 +1395,212 @@ class VLRouter:
                 "page_digests": page_digests,
                 "raw_sha256": env.raw_sha256,
             },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 11: M9.1 Universal Shareable Key State Capsule Navigation
+    # ------------------------------------------------------------------
+    def _route_capsule_navigate(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        try:
+            cap = KeyStateCapsule.from_dict(p["capsule"])
+            delta_steps = int(p["delta_steps"])
+            interp = str(p.get("interpreter", "auto"))
+            nxt, nav = cap.navigate(delta_steps, interpreter=interp)
+        except (CapsuleError, KeyError, TypeError, ValueError) as exc:
+            raise VLRouterError(f"capsule_navigate failed: {exc}") from exc
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, abs(delta_steps).bit_length())),
+            bytes_moved=float(nav["wire_bytes"]),
+        )
+        dec = self._require_certified_allow(
+            hv, task=task, ground_fingerprint=nxt.capsule_digest, cost=cost, label="capsule_navigate"
+        )
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"capsule:{cap.substrate}.{nav['interpreter_used']}",
+            backend_used=str(nav["interpreter_used"]),
+            lift_applied=True,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision=dec,
+            ground_fingerprint=nxt.capsule_digest,
+            cost_vector=cost.to_dict(),
+            result={"capsule": nxt.to_dict(), "navigation": nav},
+        )
+
+    # ------------------------------------------------------------------
+    # Route 12: M9.2 Real-Time Native Rust Streaming Structural Vision
+    # ------------------------------------------------------------------
+    def _route_stream_vision(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        stream_id = str(p.get("stream_id", "ir.stream"))
+        dim = int(p.get("dimension", 64))
+        win_sz = int(p.get("window_size", 512))
+        max_local = int(p.get("max_local_bytes", self.external_bus.max_local_bytes))
+        force_py = bool(p.get("force_python", False))
+        try:
+            obs = NativeStreamingVisionObserver(
+                stream_id=stream_id,
+                dimension=dim,
+                window_size=win_sz,
+                max_local_bytes=max_local,
+                force_python=force_py,
+            )
+            if "space_id" in p:
+                sid = str(p["space_id"])
+                mount = self.external_bus.get_mount(sid)
+                off = int(p.get("offset", 0))
+                length = int(p.get("length", mount.total_bytes - off))
+                chunk_sz = min(self.external_bus.max_local_bytes, max(win_sz, int(p.get("chunk_bytes", 16_384))))
+                pos = off
+                end = off + length
+                last_rep = None
+                while pos < end:
+                    take = min(chunk_sz, end - pos)
+                    raw, _ = self.external_bus.read_window(sid, pos, take)
+                    last_rep = obs.ingest_chunk(raw, flush_partial=(pos + take >= end))
+                    pos += take
+                rep_dict = last_rep.to_dict() if last_rep is not None else obs.summary()
+                backend = str(rep_dict.get("backend_used", "rust-vl-core"))
+            else:
+                if "data_b64" in p and p["data_b64"] is not None:
+                    raw = base64.b64decode(str(p["data_b64"]).encode("ascii"), validate=True)
+                elif "text" in p and p["text"] is not None:
+                    raw = str(p["text"]).encode("utf-8")
+                else:
+                    raise VLRouterError("stream_vision requires 'space_id', 'data_b64', or 'text'.")
+                rep = obs.ingest_chunk(raw)
+                rep_dict = rep.to_dict()
+                backend = rep.backend_used
+            cap = obs.to_capsule()
+        except (StreamVisionError, ExternalBusError, ValueError) as exc:
+            raise VLRouterError(f"stream_vision failed: {exc}") from exc
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, obs.total_bytes_seen)),
+            bytes_moved=float(obs.resident_bytes),
+        )
+        self._require_within_ceiling(hv, cost, "stream_vision")
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"vision:native_stream.{backend}",
+            backend_used=backend,
+            lift_applied=int(obs._meta[7]) > 0,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.OBSERVED.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=cap.capsule_digest,
+            cost_vector=cost.to_dict(),
+            result={"batch": rep_dict, "capsule": cap.to_dict(), "summary": obs.summary()},
+        )
+
+    # ------------------------------------------------------------------
+    # Route 13: M9.3 Bounded-RAM Universal External Window Read
+    # ------------------------------------------------------------------
+    def _route_external_window(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        try:
+            sid = str(p["space_id"])
+            offset = int(p["offset"])
+            length = int(p["length"])
+            raw, rcpt = self.external_bus.read_window(sid, offset, length)
+            cap = rcpt.to_capsule()
+        except ExternalBusError as exc:
+            raise VLRouterError(f"external_window failed: {exc}") from exc
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, length)),
+            bytes_moved=float(length),
+        )
+        self._require_within_ceiling(hv, cost, "external_window")
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen="ext:bounded_window",
+            backend_used="external-memory-bus",
+            lift_applied=False,
+            cache_hit=rcpt.cache_hit,
+            epistemic_status=EpistemicStatus.OBSERVED.value,
+            hypervisor_decision="ALLOW",
+            ground_fingerprint=cap.capsule_digest,
+            cost_vector=cost.to_dict(),
+            result={
+                "capsule": cap.to_dict(),
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+                "window_receipt": rcpt.to_dict(),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Route 14: M9.3 Active Path-Compute Dispatch (`E-CPU` + `VL-K`)
+    # ------------------------------------------------------------------
+    def _route_path_compute(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        p = task.payload
+        pipeline_id = str(p.get("pipeline_id", f"ir-path:{task.task_id}"))
+        if "hops" in p:
+            hops = list(p["hops"])
+        elif "path_op" in p:
+            stage = {k: v for k, v in p.items() if k not in ("pipeline_id", "initial_input")}
+            stage["op"] = str(p["path_op"])
+            hops = [{"hop_id": "hop-0", "stage": stage}]
+        else:
+            raise VLRouterError("path_compute requires 'hops' or 'path_op'.")
+
+        try:
+            out = self.path_fabric.execute_pipeline(
+                hops,
+                pipeline_id=pipeline_id,
+                initial_input=p.get("initial_input"),
+            )
+        except ExternalBusError as exc:
+            raise VLRouterError(f"path_compute failed: {exc}") from exc
+
+        ver = out["verification"]
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, ver["hops_verified"])),
+            bytes_moved=float(ver["local_bytes_received"]),
+        )
+        dec = self._require_certified_allow(
+            hv,
+            task=task,
+            ground_fingerprint=str(ver["receipt_digest"]),
+            cost=cost,
+            label="path_compute",
+        )
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"path:active_hops[{ver['hops_verified']}]",
+            backend_used="active-path-fabric",
+            lift_applied=ver["local_byte_ratio"] < 0.5,
+            cache_hit=False,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision=dec,
+            ground_fingerprint=str(ver["receipt_digest"]),
+            cost_vector=cost.to_dict(),
+            result=out,
         )
