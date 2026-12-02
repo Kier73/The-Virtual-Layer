@@ -19,6 +19,10 @@ Subcommands:
 - `inspect-model`    — Classify any HuggingFace model along 5 orthogonal axes (`Container x WireQuant x TokenMixer x Residual x FFN`) & 8 GB RTX VRAM budget (`--fast` for config-only probe).
 - `synthesize-model` — Synthesize & audit a zero-download hybrid `ProceduralModelGenome` (`vl.procedural-model-genome.v1`) and run pure Virtual Layer generation.
 - `navigate-raw`     — Execute receiver-governed `AutopoieticRawNavigator` over raw payloads or allowlisted HTTP URLs with `EffectLedger` WAL.
+- `capsule`          — Navigate a universal `vl.key-state-capsule.v1` across Rust, Python, and zero-import `vl_wasm.wasm` (`0` imports) with bit-identical parity.
+- `stream-bench`     — Benchmark native Rust `vl-core` real-time Streaming Structural Vision vs Python reference under bounded local RAM.
+- `path-compute`     — Execute active path computation (multi-hop relays or Linux kernel cBPF/UDP/L3-netns) emitting `vl.path-compute-receipt.v1`.
+- `pure-vl-demo`     — Run the Stage 9 M9.4 Simultaneous Live Lifting Showcase (OS/RV32 + live HTTP app + external model + path relays + 100% cross-language audit).
 """
 
 from __future__ import annotations
@@ -182,6 +186,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_nav.add_argument("--allow-host", action="append", default=None)
     p_nav.add_argument("--max-steps", type=int, default=4)
     p_nav.add_argument("--data-dir", type=str, default=default_data_dir)
+
+    p_cap = sub.add_parser("capsule", help="Navigate a universal vl.key-state-capsule.v1 across Rust, Python, and zero-import WASM.")
+    p_cap.add_argument("--substrate", choices=["lcg_mod", "cubic_shear_u32"], default="lcg_mod")
+    p_cap.add_argument("--steps", type=int, default=1_000_000)
+    p_cap.add_argument("--no-wasm", action="store_true")
+
+    p_sb = sub.add_parser("stream-bench", help="Benchmark native Rust Streaming Structural Vision under bounded RAM.")
+    p_sb.add_argument("--mb", type=float, default=16.0)
+    p_sb.add_argument("--window", type=int, default=512)
+    p_sb.add_argument("--max-local-bytes", type=int, default=65_536)
+
+    p_pc = sub.add_parser("path-compute", help="Execute active path computation (kernel cBPF/UDP/L3-netns on Linux, or 2-hop VMM/Flash relay).")
+    p_pc.add_argument("--kernel", action="store_true", help="Dispatch Linux kernel cBPF + UDP decimation + 3-netns L3 router hops.")
+
+    p_pvl = sub.add_parser("pure-vl-demo", help="Run Stage 9 M9.4 Simultaneous Multi-Substrate Pure Virtual Layer Showcase.")
+    p_pvl.add_argument("--max-local-bytes", type=int, default=32_768)
+    p_pvl.add_argument("--bench-mb", type=float, default=4.0)
+    p_pvl.add_argument("--no-wasm", action="store_true")
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -532,6 +554,74 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise SystemExit("vl navigate-raw requires --url, --file, or --text.")
         res = rt.navigate_raw(req)
+        _print_json(res)
+        return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "capsule":
+        from vl.capsule import KeyStateCapsule, verify_cross_interpreter_parity
+
+        if ns.substrate == "lcg_mod":
+            cap = KeyStateCapsule.from_lcg(
+                capsule_id="cli.lcg",
+                a=1103515245,
+                c=12345,
+                modulus=1 << 31,
+                x0=42,
+                origin=100,
+                stride=2,
+                tick=140,
+            )
+        else:
+            cap = KeyStateCapsule.from_cubic_shear(
+                capsule_id="cli.shear", x0=0x12345678, k=0x00070000
+            )
+        res = verify_cross_interpreter_parity(cap, ns.steps, include_wasm=not ns.no_wasm)
+        _print_json(res)
+        return 0 if res["bit_identical"] else 1
+
+    if cmd == "stream-bench":
+        from vl.stream_vision import benchmark_streaming_vision
+
+        res = benchmark_streaming_vision(
+            total_mb=ns.mb, window_size=ns.window, max_local_bytes=ns.max_local_bytes
+        )
+        _print_json(res)
+        return 0 if res["parity_exact"] else 1
+
+    if cmd == "path-compute":
+        _ensure_workspace_root()
+        from vl.ir import VLRouter
+
+        router = VLRouter()
+        if ns.kernel:
+            hops = [
+                {"hop_id": "kernel-cbpf", "stage": {"op": "kernel_cbpf_byte_add", "a": 137, "b": 89}},
+                {"hop_id": "kernel-udp", "stage": {"op": "kernel_udp_decimation", "a": 5, "c": 7, "modulus": 97, "x0": 3}},
+                {"hop_id": "kernel-l3-netns", "stage": {"op": "kernel_l3_ttl_hop", "sent_ttl": 47}},
+            ]
+        else:
+            hops = [
+                {
+                    "hop_id": "hop-flash-0",
+                    "stage": {"op": "flash_stream_reduce", "scores": [1.0, 2.0], "values": [[1.0, 0.0], [0.0, 2.0]]},
+                },
+                {
+                    "hop_id": "hop-flash-1",
+                    "stage": {"op": "flash_stream_reduce", "scores": [3.0], "values": [[4.0, 4.0]]},
+                },
+            ]
+        rcpt = router.route({"kind": "path_compute", "payload": {"hops": hops, "pipeline_id": "cli.path-compute"}})
+        _print_json(rcpt.to_dict())
+        return 0 if rcpt.hypervisor_decision == "ALLOW" else 1
+
+    if cmd == "pure-vl-demo":
+        from vl.pure_vl import run_pure_vl_multi_substrate_showcase
+
+        res = run_pure_vl_multi_substrate_showcase(
+            max_local_bytes=ns.max_local_bytes,
+            include_wasm=not ns.no_wasm,
+            stream_bench_mb=ns.bench_mb,
+        )
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
 

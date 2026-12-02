@@ -79,6 +79,7 @@ from vl.continuous import (
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.ir import VLRouteReceipt, VLRouter, VLRouterError, VLTask
 from vl.mcp_server import MCP_PROTOCOL_VERSION, MCP_RESOURCES, MCP_TOOLS, VLMcpServer
+from vl.pure_vl import PureVirtualLayerEngine, run_pure_vl_multi_substrate_showcase
 from vl.perception import (
     ActiveStreamObserver,
     ActiveStreamStep,
@@ -461,4 +462,6 @@ __all__ = [
     "ProceduralExternalSpaceMount",
     "execute_local_path_stage",
     "verify_path_compute_receipt",
+    "PureVirtualLayerEngine",
+    "run_pure_vl_multi_substrate_showcase",
 ]

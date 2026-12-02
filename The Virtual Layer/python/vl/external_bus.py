@@ -42,7 +42,7 @@ import urllib.request
 from vl.authority import AuthorityRefusedError
 from vl.canonical import GENESIS_DIGEST, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
-from vl.sheaf import CellularSheaf, SheafEdge
+from vl.sheaf import CellularSheaf
 from vl.stream_vision import NativeStreamingVisionObserver
 from vl.transit import OnlineFlashStreamState, VirtualMemoryMovementView
 
@@ -750,19 +750,23 @@ def execute_local_path_stage(
         }
 
     elif op == "flash_stream_reduce":
+        import numpy as np
+
         scores = [float(v) for v in stage.get("scores", [])]
         values = [[float(x) for x in row] for row in stage.get("values", [])]
         if len(scores) != len(values):
             raise ExternalBusError("flash_stream_reduce requires len(scores) == len(values).")
-        local_st = OnlineFlashStreamState.from_chunk(scores, values) if scores else None
+        local_st = (
+            OnlineFlashStreamState.from_scores_and_values([scores], values) if scores else None
+        )
         ext_bytes_scanned = 8 * len(scores) + 8 * sum(len(r) for r in values)
         prev_st = None
         if incoming_payload and incoming_payload.get("kind") == "flash_stream_state":
             m_prev = -math.inf if incoming_payload["m"] is None else float(incoming_payload["m"])
             prev_st = OnlineFlashStreamState(
-                m=m_prev,
-                l=float(incoming_payload["l"]),
-                o=tuple(float(v) for v in incoming_payload["o"]),
+                np.asarray([m_prev], dtype=np.float64),
+                np.asarray([float(incoming_payload["l"])], dtype=np.float64),
+                np.asarray([list(incoming_payload["o"])], dtype=np.float64),
             )
         if prev_st is not None and local_st is not None:
             merged = prev_st.merge(local_st)
@@ -772,30 +776,36 @@ def execute_local_path_stage(
             merged = prev_st
         else:
             raise ExternalBusError("flash_stream_reduce received empty state and empty chunk.")
+        m0 = float(merged.m[0])
+        l0 = float(merged.l[0])
+        o0 = [float(v) for v in merged.o[0]]
+        norm0 = [float(v) for v in merged.normalize()[0]]
         out = {
             "kind": "flash_stream_state",
-            "l": merged.l,
-            "m": None if math.isinf(merged.m) else merged.m,
-            "normalized": list(merged.normalized()),
-            "o": list(merged.o),
+            "l": l0,
+            "m": None if math.isinf(m0) else m0,
+            "normalized": norm0,
+            "o": o0,
         }
 
     elif op == "vmm_pullback":
         backing = [int(v) for v in stage["backing"]]
         indices = [int(i) for i in stage["indices"]]
-        view = VirtualMemoryMovementView.from_backing(backing)
+        view = VirtualMemoryMovementView.wrap(backing)
         for step in stage.get("transforms", []):
             tk = str(step["kind"])
             if tk == "slice":
-                view = view.slice_view(int(step.get("start", 0)), int(step.get("stop", view.length)), int(step.get("step", 1)))
+                view = view.slice_step(
+                    int(step.get("start", 0)),
+                    (None if step.get("stop") is None else int(step["stop"])),
+                    int(step.get("step", 1)),
+                )
             elif tk == "reverse":
-                view = view.reverse_view()
-            elif tk == "shift":
-                view = view.cyclic_shift_view(int(step["shift"]))
+                view = view.reverse()
             else:
                 raise ExternalBusError(f"Unsupported vmm_pullback transform {tk!r}.")
         ext_bytes_scanned = 8 * len(backing)
-        vals = [view[i] for i in indices]
+        vals = [view.read_at(i) for i in indices]
         out = {
             "descriptor_bytes": view.descriptor_bytes,
             "indices": indices,
@@ -807,26 +817,34 @@ def execute_local_path_stage(
     elif op == "sheaf_vote_aggregate":
         nodes = [str(n) for n in stage["nodes"]]
         edges_raw = stage["edges"]
-        sheaf = CellularSheaf(nodes)
-        for e in edges_raw:
-            sheaf.add_edge(
-                SheafEdge(
-                    src=str(e["src"]),
-                    dst=str(e["dst"]),
-                    r_src=Fraction(str(e.get("r_src", "1"))),
-                    r_dst=Fraction(str(e.get("r_dst", "1"))),
-                    offset=Fraction(str(e.get("offset", "0"))),
+        weighted_edges: list[tuple[str, str, str, Fraction, Fraction]] = []
+        discrepancies: dict[str, Fraction] = {}
+        for idx, e in enumerate(edges_raw):
+            eid = str(e.get("edge_id", f"e{idx}"))
+            weighted_edges.append(
+                (
+                    eid,
+                    str(e["src"]),
+                    str(e["dst"]),
+                    Fraction(str(e.get("r_src", "1"))),
+                    Fraction(str(e.get("r_dst", "1"))),
                 )
             )
-        res = sheaf.resolve()
+            discrepancies[eid] = Fraction(str(e.get("offset", "0")))
+        sheaf = CellularSheaf.scalar_graph(nodes, weighted_edges)
+        res = sheaf.resolve(discrepancies)
         ext_bytes_scanned = len(canonical_bytes(stage))
         out = {
             "consistent": res.consistent,
             "global_section": (
-                {k: str(v) for k, v in sorted(res.global_section.items())}
+                {
+                    st_name: str(res.global_section[i])
+                    for i, st_name in enumerate(sheaf.stalk_order)
+                }
                 if res.global_section is not None
                 else None
             ),
+            "inconsistent_edge_ids": list(res.inconsistent_edge_ids),
             "kind": "sheaf_vote_aggregate",
         }
 
