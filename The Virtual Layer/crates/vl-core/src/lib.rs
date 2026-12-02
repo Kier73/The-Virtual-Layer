@@ -2510,6 +2510,9 @@ pub fn capsule_step_binary(
     if (flags & !1u16) != 0 {
         return -2;
     }
+    if (flags & 1u16) != 0 && kind != VLKC_KIND_AFFINE_Z32 && kind != VLKC_KIND_GF2_AFFINE {
+        return -2;
+    }
     let origin = read_i64_le(input, 8);
     let stride = read_u64_le(input, 16);
     let tick = read_i64_le(input, 24);
@@ -2774,6 +2777,74 @@ fn validate_stream_cfg(cfg: &[f64; 12]) -> bool {
         && set_r > 0.0
         && set_r < ins_r
         && ins_r < nov_r
+        && nov_r > 1.0
+}
+
+#[inline]
+fn det_ln_poly(s: f64) -> f64 {
+    // Pure IEEE-754 binary64 arithmetic Horner evaluation of 2*s*sum_{k=0}^9 s^{2k}/(2k+1).
+    // Bit-identical across Windows MSVC, Linux glibc, and Python (zero OS libm calls).
+    let z = s * s;
+    let mut p = f64::from_bits(0x3faa_f286_bca1_af28); // 1/19
+    p = p * z + f64::from_bits(0x3fae_1e1e_1e1e_1e1e); // 1/17
+    p = p * z + f64::from_bits(0x3fb1_1111_1111_1111); // 1/15
+    p = p * z + f64::from_bits(0x3fb3_b13b_13b1_3b14); // 1/13
+    p = p * z + f64::from_bits(0x3fb7_45d1_745d_1746); // 1/11
+    p = p * z + f64::from_bits(0x3fbc_71c7_1c71_c71c); // 1/9
+    p = p * z + f64::from_bits(0x3fc2_4924_9249_2492); // 1/7
+    p = p * z + f64::from_bits(0x3fc9_9999_9999_999a); // 1/5
+    p = p * z + f64::from_bits(0x3fd5_5555_5555_5555); // 1/3
+    (2.0 * s) * (p * z + 1.0)
+}
+
+#[inline]
+fn det_split_f64(mut x: f64) -> (i32, f64) {
+    let mut bits = x.to_bits();
+    let mut exp_bits = ((bits >> 52) & 0x7FF) as i32;
+    let mut e_adj = 0i32;
+    if exp_bits == 0 {
+        x *= 18_014_398_509_481_984.0; // 2^54
+        bits = x.to_bits();
+        exp_bits = ((bits >> 52) & 0x7FF) as i32;
+        e_adj = -54;
+    }
+    let mut e = (exp_bits - 1023) + e_adj;
+    let mut m = f64::from_bits(0x3FF0_0000_0000_0000u64 | (bits & 0x000F_FFFF_FFFF_FFFFu64));
+    if m >= f64::from_bits(0x3FF6_A09E_667F_3BCDu64) {
+        m *= 0.5;
+        e += 1;
+    }
+    (e, m)
+}
+
+#[inline]
+fn det_ln_f64(x: f64) -> f64 {
+    let (e, m) = det_split_f64(x);
+    let s = (m - 1.0) / (m + 1.0);
+    let ln_m = det_ln_poly(s);
+    let ef = e as f64;
+    ef * f64::from_bits(0x3FE6_2E42_FEE0_0000u64)
+        + (ef * f64::from_bits(0x3DEA_39EF_3579_3C76u64) + ln_m)
+}
+
+#[inline]
+fn det_log2_f64(x: f64) -> f64 {
+    let (e, m) = det_split_f64(x);
+    let s = (m - 1.0) / (m + 1.0);
+    let ln_m = det_ln_poly(s);
+    (e as f64) + ln_m * f64::from_bits(0x3FF7_1547_652B_82FEu64)
+}
+
+#[inline]
+fn det_ln1p_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 0.4 {
+        let u = x / (2.0 + x);
+        return det_ln_poly(u);
+    }
+    det_ln_f64(1.0 + x)
 }
 
 fn classify_and_extract_window(
@@ -2825,7 +2896,7 @@ fn classify_and_extract_window(
         }
         unique_bytes += 1;
         let p = (cnt as f64) * inv_n;
-        entropy -= p * p.log2();
+        entropy -= p * det_log2_f64(p);
         match byte_val {
             0..=8 | 14..=31 | 127 => ctrl_bad += cnt,
             9 | 10 | 11 | 12 | 13 | 32 => {
@@ -2980,7 +3051,7 @@ fn classify_and_extract_window(
     let std = var.sqrt();
 
     // Features 0..24: rich structural statistics
-    feats_out[0] = (n as f64).ln_1p();
+    feats_out[0] = det_ln1p_f64(n as f64);
     feats_out[1] = entropy / 8.0;
     feats_out[2] = (unique_bytes as f64) / 256.0;
     feats_out[3] = mean / 255.0;
@@ -3048,7 +3119,7 @@ fn project_features_to_latent(
         if raw == 0.0 {
             continue;
         }
-        let scaled = raw.abs().ln_1p().copysign(raw);
+        let scaled = det_ln1p_f64(raw.abs()).copysign(raw);
         let h = splitmix64((idx as u64).wrapping_add(0x564C_5356_0001));
         let slot = (h as usize) % dim;
         let sign = if ((h >> 32) & 1) == 0 { 1.0 } else { -1.0 };
@@ -4001,5 +4072,68 @@ mod tests {
             )
         };
         assert_eq!(rc_bad, -2);
+    }
+
+    #[test]
+    fn test_stage9_hardening_flags_novelty_and_det_log() {
+        // 1. VLKC flags bit 0 (RV32 origin) MUST be refused on Kind 1 (lcg_mod) and Kind 2 (cubic_shear)
+        let mut cap_lcg = [0u8; 96];
+        cap_lcg[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_lcg[4] = VLKC_VERSION;
+        cap_lcg[5] = VLKC_KIND_LCG_MOD;
+        cap_lcg[6..8].copy_from_slice(&1u16.to_le_bytes());
+        cap_lcg[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_lcg[80..88].copy_from_slice(&97u64.to_le_bytes());
+        let mut out = [0u8; 96];
+        let mut dg = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap_lcg, 1, &mut out, &mut dg), -2);
+
+        let mut cap_sh = [0u8; 72];
+        cap_sh[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_sh[4] = VLKC_VERSION;
+        cap_sh[5] = VLKC_KIND_CUBIC_SHEAR_U32;
+        cap_sh[6..8].copy_from_slice(&1u16.to_le_bytes());
+        cap_sh[16..24].copy_from_slice(&1u64.to_le_bytes());
+        let mut out_sh = [0u8; 72];
+        assert_eq!(capsule_step_binary(&cap_sh, 1, &mut out_sh, &mut dg), -2);
+
+        // 2. novelty_ratio <= 1.0 MUST be refused in validate_stream_cfg / vl_active_observer_batch_f64
+        let mut bad_cfg = [
+            0.8, 0.35, 0.02, 0.60, 0.95, 0.20, 0.05, 1e-3, 0.5, 1.0, 0.2, 1e-3,
+        ];
+        assert!(!validate_stream_cfg(&bad_cfg));
+        bad_cfg[9] = 0.8;
+        assert!(!validate_stream_cfg(&bad_cfg));
+        let vecs = [0.0f64, 0.0, 1e-3, 1e-3];
+        let mut b_fast = [0.0f64; 2];
+        let mut b_slow = [0.0f64; 2];
+        let mut b_meta = [0u64; 2];
+        let mut b_routes = [0u8; 2];
+        let mut b_res = [0.0f64; 2];
+        let mut b_surp = [0.0f64; 2];
+        bad_cfg[9] = 1.0;
+        let rc_nov = unsafe {
+            vl_active_observer_batch_f64(
+                vecs.as_ptr(),
+                2,
+                2,
+                b_fast.as_mut_ptr(),
+                b_slow.as_mut_ptr(),
+                bad_cfg.as_mut_ptr(),
+                b_meta.as_mut_ptr(),
+                b_routes.as_mut_ptr(),
+                b_res.as_mut_ptr(),
+                b_surp.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_nov, -2);
+
+        // 3. Deterministic pure-IEEE-754 det_log2_f64 & det_ln1p_f64 accuracy (< 2e-15)
+        for &p in &[1e-310_f64, 1e-9, 1.0 / 512.0, 0.125, 0.5, 0.75, 1.0] {
+            assert!((det_log2_f64(p) - p.log2()).abs() < 2e-15);
+        }
+        for &x in &[0.0_f64, 1e-15, 1e-6, 0.1, 0.3999, 0.4, 1.0, 512.0, 1e6] {
+            assert!((det_ln1p_f64(x) - x.ln_1p()).abs() < 2e-15);
+        }
     }
 }

@@ -865,6 +865,8 @@ class NativeCoreBridge:
         flags = struct.unpack_from("<H", raw, 6)[0]
         if (flags & ~1) != 0:
             raise ValueError("Invalid VLKC flags.")
+        if (flags & 1) != 0 and kind not in (3, 4):
+            raise ValueError("VLKC flags bit 0 (RV32 block) is only valid on kinds 3 and 4.")
         origin, stride, tick = struct.unpack_from("<qQq", raw, 8)
         if stride == 0 or (tick - origin) % stride != 0:
             raise ValueError("VLKC Observable Time coordinate violates explicit (origin, stride) frame.")
@@ -1124,6 +1126,115 @@ class NativeCoreBridge:
             mv, window_size, dim, fast_state, slow_state, cfg_state, meta_state
         )
 
+    _DET_SQRT2: float = struct.unpack("<d", struct.pack("<Q", 0x3FF6_A09E_667F_3BCD))[0]
+    _DET_LN2_HI: float = struct.unpack("<d", struct.pack("<Q", 0x3FE6_2E42_FEE0_0000))[0]
+    _DET_LN2_LO: float = struct.unpack("<d", struct.pack("<Q", 0x3DEA_39EF_3579_3C76))[0]
+    _DET_INV_LN2: float = struct.unpack("<d", struct.pack("<Q", 0x3FF7_1547_652B_82FE))[0]
+    _DET_LN_C: tuple[float, ...] = tuple(
+        struct.unpack("<d", struct.pack("<Q", h))[0]
+        for h in (
+            0x3FD5_5555_5555_5555,  # 1/3
+            0x3FC9_9999_9999_999A,  # 1/5
+            0x3FC2_4924_9249_2492,  # 1/7
+            0x3FBC_71C7_1C71_C71C,  # 1/9
+            0x3FB7_45D1_745D_1746,  # 1/11
+            0x3FB3_B13B_13B1_3B14,  # 1/13
+            0x3FB1_1111_1111_1111,  # 1/15
+            0x3FAE_1E1E_1E1E_1E1E,  # 1/17
+            0x3FAA_F286_BCA1_AF28,  # 1/19
+        )
+    )
+
+    @classmethod
+    def _det_ln_poly(cls, s: float) -> float:
+        c = cls._DET_LN_C
+        z = s * s
+        p = c[8]
+        p = p * z + c[7]
+        p = p * z + c[6]
+        p = p * z + c[5]
+        p = p * z + c[4]
+        p = p * z + c[3]
+        p = p * z + c[2]
+        p = p * z + c[1]
+        p = p * z + c[0]
+        return (2.0 * s) * (p * z + 1.0)
+
+    @classmethod
+    def _det_split_f64(cls, x: float) -> tuple[int, float]:
+        bits = struct.unpack("<Q", struct.pack("<d", x))[0]
+        exp_bits = (bits >> 52) & 0x7FF
+        e_adj = 0
+        if exp_bits == 0:
+            x = x * 18_014_398_509_481_984.0
+            bits = struct.unpack("<Q", struct.pack("<d", x))[0]
+            exp_bits = (bits >> 52) & 0x7FF
+            e_adj = -54
+        e = (exp_bits - 1023) + e_adj
+        m = struct.unpack(
+            "<d",
+            struct.pack("<Q", 0x3FF0_0000_0000_0000 | (bits & 0x000F_FFFF_FFFF_FFFF)),
+        )[0]
+        if m >= cls._DET_SQRT2:
+            m = m * 0.5
+            e += 1
+        return e, m
+
+    @classmethod
+    def _det_ln_f64(cls, x: float) -> float:
+        e, m = cls._det_split_f64(x)
+        s = (m - 1.0) / (m + 1.0)
+        ln_m = cls._det_ln_poly(s)
+        ef = float(e)
+        return ef * cls._DET_LN2_HI + (ef * cls._DET_LN2_LO + ln_m)
+
+    @classmethod
+    def _det_log2_f64(cls, x: float) -> float:
+        e, m = cls._det_split_f64(x)
+        s = (m - 1.0) / (m + 1.0)
+        ln_m = cls._det_ln_poly(s)
+        return float(e) + ln_m * cls._DET_INV_LN2
+
+    @classmethod
+    def _det_ln1p_f64(cls, x: float) -> float:
+        if x == 0.0:
+            return 0.0
+        if x < 0.4:
+            u = x / (2.0 + x)
+            return cls._det_ln_poly(u)
+        return cls._det_ln_f64(1.0 + x)
+
+    @staticmethod
+    def _validate_stream_cfg_py(
+        cfg_state: array, fast_state: array, slow_state: array, seq: int
+    ) -> tuple[float, ...]:
+        vals = tuple(float(cfg_state[i]) for i in range(12))
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("Non-finite float in observer cfg_state.")
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = vals
+        if not (
+            0.0 <= fw <= 1.0
+            and 0.0 <= fa <= 1.0
+            and 0.0 <= sa <= 1.0
+            and 0.0 <= gain <= 1.0
+            and 0.0 <= max_fa <= 1.0
+            and 0.0 <= max_sa <= 1.0
+            and 0.0 <= err_a <= 1.0
+            and fa <= max_fa
+            and sa <= max_sa
+            and min_scale > 0.0
+            and cur_scale >= 0.0
+            and 0.0 < set_r < ins_r < nov_r
+            and nov_r > 1.0
+        ):
+            raise ValueError("Invalid observer cfg_state thresholds.")
+        if seq > 0 and (
+            any(not math.isfinite(v) for v in fast_state)
+            or any(not math.isfinite(v) for v in slow_state)
+        ):
+            raise ValueError("Non-finite float in fast_state or slow_state.")
+        return vals
+
     @staticmethod
     def _splitmix64(x: int) -> int:
         mask = 0xFFFF_FFFF_FFFF_FFFF
@@ -1153,10 +1264,10 @@ class NativeCoreBridge:
         out_res = array("d", [0.0]) * n_win
         out_surp = array("d", [0.0]) * n_win
 
-        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
-            float(cfg_state[i]) for i in range(12)
-        )
         seq = int(meta_state[0])
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
+            cls._validate_stream_cfg_py(cfg_state, fast_state, slow_state, seq)
+        )
         stable_steps = int(meta_state[1])
         total_bytes = int(meta_state[2])
         routine_cnt = int(meta_state[3])
@@ -1205,7 +1316,7 @@ class NativeCoreBridge:
                     continue
                 unique_b += 1
                 p = cnt * inv_n
-                entropy -= p * math.log2(p)
+                entropy -= p * cls._det_log2_f64(p)
                 if bv <= 8 or (14 <= bv <= 31) or bv == 127:
                     ctrl_bad += cnt
                 elif bv in (9, 10, 11, 12, 13, 32):
@@ -1289,7 +1400,7 @@ class NativeCoreBridge:
             mean = sum_b * inv_n
             std = math.sqrt(max(0.0, sum_sq * inv_n - mean * mean))
             feats = [0.0] * 48
-            feats[0] = math.log1p(n)
+            feats[0] = cls._det_ln1p_f64(float(n))
             feats[1] = entropy / 8.0
             feats[2] = unique_b / 256.0
             feats[3] = mean / 255.0
@@ -1321,9 +1432,12 @@ class NativeCoreBridge:
             latent = [0.0] * dim
             for idx, raw_v in enumerate(feats):
                 if raw_v != 0.0:
-                    sc = math.copysign(math.log1p(abs(raw_v)), raw_v)
+                    sc = math.copysign(cls._det_ln1p_f64(abs(raw_v)), raw_v)
                     latent[slots[idx]] += signs[idx] * sc
-            norm = math.sqrt(sum(v * v for v in latent))
+            norm_sq = 0.0
+            for v in latent:
+                norm_sq += v * v
+            norm = math.sqrt(norm_sq)
             if norm > 0.0:
                 inv_norm = 1.0 / norm
                 latent = [v * inv_norm for v in latent]
@@ -1359,7 +1473,10 @@ class NativeCoreBridge:
                 for j in range(dim):
                     fast_state[j] += fa_u * (latent[j] - fast_state[j])
                     slow_state[j] += sa_u * (latent[j] - slow_state[j])
-                cur_scale = max(min_scale, math.sqrt((1.0 - err_a) * cur_scale * cur_scale + err_a * residual * residual))
+                cur_scale = max(
+                    min_scale,
+                    math.sqrt((1.0 - err_a) * (cur_scale * cur_scale) + err_a * (residual * residual)),
+                )
                 stable_steps = (stable_steps + 1) if ratio <= set_r else 0
                 seq += 1
 
@@ -1477,10 +1594,10 @@ class NativeCoreBridge:
                 raise ValueError(f"vl_active_observer_batch_f64 failed (rc={rc}).")
             return out_routes, out_res, out_surp
 
-        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
-            float(cfg_state[i]) for i in range(12)
-        )
         seq = int(meta_state[0])
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
+            self._validate_stream_cfg_py(cfg_state, fast_state, slow_state, seq)
+        )
         stable = int(meta_state[1])
         rows = [flat[i * dim : (i + 1) * dim] for i in range(n_steps)] if isinstance(flat, array) else flat
         for i in range(n_steps):
@@ -1513,7 +1630,10 @@ class NativeCoreBridge:
                 for j in range(dim):
                     fast_state[j] += fa_u * (row[j] - fast_state[j])
                     slow_state[j] += sa_u * (row[j] - slow_state[j])
-                cur_scale = max(min_scale, math.sqrt((1.0 - err_a) * cur_scale * cur_scale + err_a * res * res))
+                cur_scale = max(
+                    min_scale,
+                    math.sqrt((1.0 - err_a) * (cur_scale * cur_scale) + err_a * (res * res)),
+                )
                 stable = (stable + 1) if rat <= set_r else 0
                 seq += 1
                 out_routes[i] = rt

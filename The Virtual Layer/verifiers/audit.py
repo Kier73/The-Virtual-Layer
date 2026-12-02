@@ -1712,6 +1712,10 @@ def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
 _CAPSULE_ANCHOR_SCOPES: frozenset[str] = frozenset(
     {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
 )
+_CAPSULE_STREAM_MODALITIES: frozenset[str] = frozenset(
+    {"bytes", "text", "json", "html", "table", "http", "rv32_code"}
+)
+_CAPSULE_STREAM_ROUTES: frozenset[str] = frozenset({"WARMUP", "ROUTINE", "INSPECT", "NOVEL"})
 _CAPSULE_JUMPABLE: frozenset[str] = frozenset(
     {"lcg_mod", "cubic_shear_u32", "affine_z32", "gf2_affine", "rv32_block_z32", "rv32_block_gf2"}
 )
@@ -1856,14 +1860,20 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
             for mv in row:
                 _req_i(mv, "law.matrix[][]", 0, 0xFFFF_FFFF)
         if substrate == "rv32_block_z32":
+            if dim < 2:
+                raise AuditError("rv32_block_z32 requires dim >= 2.")
             _req_i(st["cnt_reg"], "state.cnt_reg", 1, 31)
             _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
             _req_i(st["trips_remaining"], "state.trips_remaining", 0)
             rids = st["reg_ids"]
             if not isinstance(rids, list) or len(rids) != dim - 1:
                 raise AuditError("rv32_block_z32 reg_ids length mismatch.")
+            seen_rids: set[int] = set()
             for r in rids:
-                _req_i(r, "state.reg_ids[]", 1, 31)
+                ir = _req_i(r, "state.reg_ids[]", 1, 31)
+                if ir in seen_rids:
+                    raise AuditError("rv32_block_z32 duplicate reg_id.")
+                seen_rids.add(ir)
             if vals[-1] != 1:
                 raise AuditError("rv32_block_z32 homogeneous coordinate must be 1.")
     elif substrate in ("gf2_affine", "rv32_block_gf2"):
@@ -1894,24 +1904,46 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
             rids = st["reg_ids"]
             if not isinstance(rids, list) or not (1 <= len(rids) <= 4):
                 raise AuditError("rv32_block_gf2 reg_ids invalid.")
+            if len(rids) * 32 > 64 * nw:
+                raise AuditError("rv32_block_gf2 reg_ids exceed 64 * n_words bits.")
+            seen_rids_gf2: set[int] = set()
             for r in rids:
-                _req_i(r, "state.reg_ids[]", 1, 31)
+                ir = _req_i(r, "state.reg_ids[]", 1, 31)
+                if ir in seen_rids_gf2:
+                    raise AuditError("rv32_block_gf2 duplicate reg_id.")
+                seen_rids_gf2.add(ir)
     elif substrate == "stream_observer":
         req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
         req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
         if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, req_l):
             raise AuditError("Malformed stream_observer capsule state/law.")
         _req_i(st["byte_offset"], "state.byte_offset", 0)
-        _req_i(st["sequence"], "state.sequence", 0)
+        seq = _req_i(st["sequence"], "state.sequence", 0)
+        if type(st["last_modality"]) is not str or st["last_modality"] not in _CAPSULE_STREAM_MODALITIES:
+            raise AuditError("Invalid stream_observer last_modality.")
+        if type(st["last_route"]) is not str or st["last_route"] not in _CAPSULE_STREAM_ROUTES:
+            raise AuditError("Invalid stream_observer last_route.")
         _require_sha256_hex(st["state_digest"], "state.state_digest")
         _require_sha256_hex(st["window_digest"], "state.window_digest")
-        _req_i(law["dimension"], "law.dimension", 1)
+        if type(law["stream_id"]) is not str or not law["stream_id"].strip():
+            raise AuditError("Invalid stream_observer stream_id.")
+        _req_i(law["dimension"], "law.dimension", 1, 1024)
         _req_i(law["window_size"], "law.window_size", 1)
+        ins_c = _req_i(law["inspect_count"], "law.inspect_count", 0)
+        law_h = _req_i(law["law_hits"], "law.law_hits", 0)
+        nov_c = _req_i(law["novel_count"], "law.novel_count", 0)
+        rou_c = _req_i(law["routine_count"], "law.routine_count", 0)
+        if rou_c + ins_c + nov_c > seq or law_h > seq:
+            raise AuditError("stream_observer counters exceed sequence.")
     elif substrate == "external_window":
         if not _has_exact_keys(st, {"length", "offset", "space_id", "window_sha256"}) or not _has_exact_keys(
             law, {"locator", "total_external_bytes"}
         ):
             raise AuditError("Malformed external_window capsule state/law.")
+        if type(st["space_id"]) is not str or not st["space_id"].strip():
+            raise AuditError("Invalid external_window space_id.")
+        if type(law["locator"]) is not str or not law["locator"].strip():
+            raise AuditError("Invalid external_window locator.")
         off = _req_i(st["offset"], "state.offset", 0)
         ln = _req_i(st["length"], "state.length", 0)
         tot = _req_i(law["total_external_bytes"], "law.total_external_bytes", 0)
@@ -1930,6 +1962,10 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
         if not _has_exact_keys(st, {"position", "state_digest"}) or not _has_exact_keys(law, req_l):
             raise AuditError("Malformed procedural_operator capsule state/law.")
         _req_i(st["position"], "state.position", 0)
+        if type(law["model_id"]) is not str or not law["model_id"].strip():
+            raise AuditError("Invalid procedural_operator model_id.")
+        if type(law["synthesis_mode"]) is not str or not law["synthesis_mode"].strip():
+            raise AuditError("Invalid procedural_operator synthesis_mode.")
         _require_sha256_hex(st["state_digest"], "state.state_digest")
         _require_sha256_hex(law["genome_digest"], "law.genome_digest")
         _req_i(law["compression_ratio_num"], "law.compression_ratio_num", 1)
@@ -2282,12 +2318,42 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     cap_ok = {**cap_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", cap_body)}
     assert audit_key_state_capsule(cap_ok)["status"] == "PASS"
     stage9_checks += 1
+    bad_so_body: dict[str, Any] = {
+        "capsule_id": "selftest-bad-so",
+        "epistemic_status": "observed",
+        "external_anchors": [],
+        "intention_scope": "stream:selftest",
+        "law": {
+            "dimension": 64,
+            "inspect_count": "HACKED",
+            "law_hits": 0,
+            "novel_count": 0,
+            "routine_count": 0,
+            "stream_id": "s",
+            "window_size": 512,
+        },
+        "local_memory_budget": {"max_local_bytes": 4096, "resident_bytes": 128},
+        "observable_time": {"clock_id": "obs.s", "origin": 0, "stride": 1, "tick": 0},
+        "parent_capsule_digest": None,
+        "schema": "vl.key-state-capsule.v1",
+        "state": {
+            "byte_offset": 0,
+            "last_modality": "bytes",
+            "last_route": "WARMUP",
+            "sequence": 0,
+            "state_digest": "a" * 64,
+            "window_digest": "b" * 64,
+        },
+        "substrate": "stream_observer",
+    }
+    bad_so = {**bad_so_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", bad_so_body)}
     for bad_cap in (
         {**cap_ok, "capsule_digest": "0" * 64},
         {**cap_ok, "epistemic_status": "fitted"},
         {**cap_ok, "observable_time": {"clock_id": "obs.selftest", "origin": 100, "stride": 2, "tick": 141}},
         {**cap_ok, "local_memory_budget": {"max_local_bytes": 64, "resident_bytes": 96}},
         {**cap_ok, "state": {"x_dec": "2147483648"}},
+        bad_so,
     ):
         try:
             audit_key_state_capsule(bad_cap)

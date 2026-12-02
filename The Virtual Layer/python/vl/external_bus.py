@@ -30,6 +30,7 @@ import http.client
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import sys
 import threading
@@ -40,7 +41,7 @@ import urllib.parse
 import urllib.request
 
 from vl.authority import AuthorityRefusedError
-from vl.canonical import GENESIS_DIGEST, canonical_bytes, domain_digest, sha256_hex
+from vl.canonical import GENESIS_DIGEST, MAX_SAFE_INTEGER, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
 from vl.sheaf import CellularSheaf
 from vl.stream_vision import NativeStreamingVisionObserver
@@ -50,10 +51,61 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 PATH_RECEIPT_SCHEMA: str = "vl.path-compute-receipt.v1"
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _VALID_HOP_ROLES: frozenset[str] = frozenset({"l2_carrier", "l3_transform", "relay_compute"})
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+|\*)\Z")
 
 
 class ExternalBusError(ValueError):
     """Raised on invalid mount bounds, unsupported path stage ops, or malformed peer responses."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed HTTP handler refusing all 3xx redirects to prevent open-redirect SSRF."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise AuthorityRefusedError(
+            f"Refused HTTP {code} redirect on external bus request to {newurl!r}."
+        )
+
+
+_STRICT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _req_non_bool_int(val: Any, label: str, *, lo: int | None = None, hi: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ExternalBusError(f"{label} must be an integer (not bool).")
+    if lo is not None and val < lo:
+        raise ExternalBusError(f"{label} must be >= {lo}.")
+    if hi is not None and val > hi:
+        raise ExternalBusError(f"{label} must be <= {hi}.")
+    return val
+
+
+def _req_auth_safe_int(val: Any, label: str, *, lo: int | None = None, hi: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or abs(val) > MAX_SAFE_INTEGER:
+        raise AuthorityRefusedError(f"{label} must be a safe integer (not bool).")
+    if lo is not None and val < lo:
+        raise AuthorityRefusedError(f"{label} must be >= {lo}.")
+    if hi is not None and val > hi:
+        raise AuthorityRefusedError(f"{label} must be <= {hi}.")
+    return val
+
+
+def _req_auth_hex64(val: Any, label: str) -> str:
+    if type(val) is not str or _HEX64_RE.fullmatch(val) is None:
+        raise AuthorityRefusedError(f"{label} must be a 64-character lowercase hex SHA-256 digest.")
+    return val
 
 
 def _ensure_workspace_root() -> None:
@@ -287,15 +339,21 @@ class HttpRangeSpaceMount:
         self._url = url
         self._timeout = float(timeout_seconds)
         self._headers = dict(headers or {})
-        self._total_bytes = int(total_bytes) if total_bytes is not None else self._probe_length()
+        self._total_bytes = (
+            _req_non_bool_int(total_bytes, "HttpRangeSpaceMount.total_bytes", lo=0)
+            if total_bytes is not None
+            else self._probe_length()
+        )
 
     def _probe_length(self) -> int:
         req = urllib.request.Request(self._url, headers=self._headers, method="HEAD")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
                 cl = resp.headers.get("Content-Length")
                 if cl is not None and cl.strip().isdigit():
                     return int(cl.strip())
+        except AuthorityRefusedError:
+            raise
         except urllib.error.HTTPError as exc:
             if exc.code not in (405, 501):
                 raise ExternalBusError(f"HEAD probe failed for {self._url}: HTTP {exc.code}") from exc
@@ -303,15 +361,20 @@ class HttpRangeSpaceMount:
         hdrs = dict(self._headers)
         hdrs["Range"] = "bytes=0-0"
         req2 = urllib.request.Request(self._url, headers=hdrs, method="GET")
-        with urllib.request.urlopen(req2, timeout=self._timeout) as resp:
-            cr = resp.headers.get("Content-Range", "")
-            if "/" in cr:
-                tail = cr.rsplit("/", 1)[1].strip()
-                if tail.isdigit():
-                    return int(tail)
-            cl = resp.headers.get("Content-Length")
-            if cl is not None and cl.strip().isdigit():
-                return int(cl.strip())
+        try:
+            with _STRICT_HTTP_OPENER.open(req2, timeout=self._timeout) as resp:
+                cr = resp.headers.get("Content-Range", "")
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[1].strip()
+                    if tail.isdigit():
+                        return int(tail)
+                cl = resp.headers.get("Content-Length")
+                if cl is not None and cl.strip().isdigit():
+                    return int(cl.strip())
+        except AuthorityRefusedError:
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            raise ExternalBusError(f"Range length probe failed for {self._url}: {exc}") from exc
         raise ExternalBusError(f"Could not determine total_bytes for {self._url}.")
 
     @property
@@ -334,11 +397,29 @@ class HttpRangeSpaceMount:
         if length == 0:
             return b""
         hdrs = dict(self._headers)
-        hdrs["Range"] = f"bytes={offset}-{offset + length - 1}"
+        end_inclusive = offset + length - 1
+        hdrs["Range"] = f"bytes={offset}-{end_inclusive}"
         req = urllib.request.Request(self._url, headers=hdrs, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
                 if resp.status == 206:
+                    cr_raw = (resp.headers.get("Content-Range") or "").strip()
+                    m = _CONTENT_RANGE_RE.fullmatch(cr_raw)
+                    if m is None:
+                        raise AuthorityRefusedError(
+                            f"Remote endpoint {self._url} returned HTTP 206 with missing/malformed Content-Range {cr_raw!r}."
+                        )
+                    r_start = int(m.group(1), 10)
+                    r_end = int(m.group(2), 10)
+                    r_tot = m.group(3)
+                    if r_start != offset or r_end != end_inclusive:
+                        raise AuthorityRefusedError(
+                            f"HTTP 206 Content-Range mismatch for {self._url}: requested {offset}-{end_inclusive}, got {r_start}-{r_end}."
+                        )
+                    if r_tot != "*" and int(r_tot, 10) != self._total_bytes:
+                        raise AuthorityRefusedError(
+                            f"HTTP 206 Content-Range total mismatch for {self._url}: expected {self._total_bytes}, got {r_tot}."
+                        )
                     data = resp.read(length + 1)
                 elif resp.status == 200 and offset == 0 and length == self._total_bytes:
                     data = resp.read(length + 1)
@@ -346,6 +427,8 @@ class HttpRangeSpaceMount:
                     raise AuthorityRefusedError(
                         f"Remote endpoint {self._url} did not honor HTTP 206 Range request (status={resp.status})."
                     )
+        except AuthorityRefusedError:
+            raise
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             raise ExternalBusError(f"HTTP Range fetch failed for {self._url}: {exc}") from exc
         if len(data) != length:
@@ -381,7 +464,7 @@ class PeerDaemonSpaceMount:
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
         req = urllib.request.Request(f"{self._base_url}{path}", headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+        with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _probe_remote_size(self) -> int:
@@ -487,6 +570,8 @@ class ExternalMemoryBus:
         self.max_local_bytes = int(max_local_bytes)
         self._lock = threading.RLock()
         self._mounts: dict[str, ExternalSpaceMount] = {}
+        self._mount_gen: dict[str, int] = {}
+        self._next_gen: int = 1
         self._cache: OrderedDict[tuple[str, int, int], tuple[bytes, str]] = OrderedDict()
         self._resident_bytes: int = 0
         self._peak_resident_bytes: int = 0
@@ -510,6 +595,8 @@ class ExternalMemoryBus:
                     raw, _ = self._cache.pop(k)
                     self._resident_bytes -= len(raw)
             self._mounts[sid] = space
+            self._mount_gen[sid] = self._next_gen
+            self._next_gen += 1
             return {
                 "locator": space.locator,
                 "space_id": sid,
@@ -519,6 +606,7 @@ class ExternalMemoryBus:
     def unmount(self, space_id: str) -> None:
         with self._lock:
             self._mounts.pop(space_id, None)
+            self._mount_gen.pop(space_id, None)
             stale = [k for k in self._cache if k[0] == space_id]
             for k in stale:
                 raw, _ = self._cache.pop(k)
@@ -570,6 +658,7 @@ class ExternalMemoryBus:
             )
         with self._lock:
             mount = self.get_mount(space_id)
+            mount_gen = self._mount_gen.get(space_id)
             if offset + length > mount.total_bytes:
                 raise ExternalBusError(
                     f"Window [{offset}, {offset + length}) exceeds space {space_id!r} ({mount.total_bytes} B)."
@@ -603,18 +692,29 @@ class ExternalMemoryBus:
         dg = sha256_hex(raw)
 
         with self._lock:
-            # Evict LRU entries strictly BEFORE inserting to guarantee peak_resident <= max_local_bytes
-            if key in self._cache:
-                old_raw, _ = self._cache.pop(key)
-                self._resident_bytes -= len(old_raw)
-            while self._cache and (self._resident_bytes + length > self.max_local_bytes):
-                _, (ev_raw, _) = self._cache.popitem(last=False)
-                self._resident_bytes -= len(ev_raw)
-                self._evictions += 1
-            if length > 0:
-                self._cache[key] = (raw, dg)
-                self._resident_bytes += length
-                self._peak_resident_bytes = max(self._peak_resident_bytes, self._resident_bytes)
+            still_current = (
+                self._mounts.get(space_id) is mount
+                and self._mount_gen.get(space_id) == mount_gen
+            )
+            if not bypass_cache and still_current:
+                # Evict LRU entries strictly BEFORE inserting to guarantee peak_resident <= max_local_bytes
+                if key in self._cache:
+                    old_raw, _ = self._cache.pop(key)
+                    self._resident_bytes -= len(old_raw)
+                while self._cache and (self._resident_bytes + length > self.max_local_bytes):
+                    _, (ev_raw, _) = self._cache.popitem(last=False)
+                    self._resident_bytes -= len(ev_raw)
+                    self._evictions += 1
+                if length > 0:
+                    self._cache[key] = (raw, dg)
+                    self._resident_bytes += length
+                    self._peak_resident_bytes = max(self._peak_resident_bytes, self._resident_bytes)
+            elif bypass_cache and length > 0:
+                while self._cache and (self._resident_bytes + length > self.max_local_bytes):
+                    _, (ev_raw, _) = self._cache.popitem(last=False)
+                    self._resident_bytes -= len(ev_raw)
+                    self._evictions += 1
+                self._peak_resident_bytes = max(self._peak_resident_bytes, self._resident_bytes + length)
             self._external_reads += 1
             self._external_bytes_fetched += length
             self._observable_tick += length
@@ -683,12 +783,19 @@ def execute_local_path_stage(
 
     if op == "stream_vision_reduce":
         space_id = str(stage["space_id"])
-        offset = int(stage.get("offset", 0))
+        offset = _req_non_bool_int(stage.get("offset", 0), "stream_vision_reduce.offset", lo=0)
         mount = external_bus.get_mount(space_id)
-        length = int(stage.get("length", mount.total_bytes - offset))
-        win_sz = int(stage.get("window_size", 512))
-        dim = int(stage.get("dimension", 64))
-        chunk_sz = min(external_bus.max_local_bytes, max(win_sz, int(stage.get("chunk_bytes", 16_384))))
+        length = _req_non_bool_int(
+            stage.get("length", mount.total_bytes - offset), "stream_vision_reduce.length", lo=0
+        )
+        if offset + length > mount.total_bytes:
+            raise ExternalBusError(
+                f"stream_vision_reduce range [{offset}, {offset + length}) exceeds space {space_id!r} ({mount.total_bytes} B)."
+            )
+        win_sz = _req_non_bool_int(stage.get("window_size", 512), "stream_vision_reduce.window_size", lo=1)
+        dim = _req_non_bool_int(stage.get("dimension", 64), "stream_vision_reduce.dimension", lo=1, hi=1024)
+        req_chunk = _req_non_bool_int(stage.get("chunk_bytes", 16_384), "stream_vision_reduce.chunk_bytes", lo=1)
+        chunk_sz = min(external_bus.max_local_bytes, max(win_sz, req_chunk))
         obs = NativeStreamingVisionObserver(
             stream_id=f"{hop_id}:{space_id}",
             dimension=dim,
@@ -708,40 +815,72 @@ def execute_local_path_stage(
         if incoming_payload and incoming_payload.get("kind") == "stream_vision_summary":
             summ["total_bytes_seen"] = int(summ["total_bytes_seen"]) + int(incoming_payload["total_bytes_seen"])
             summ["sequence"] = int(summ["sequence"]) + int(incoming_payload["sequence"])
+            summ["warmup_count"] = int(summ["warmup_count"]) + int(incoming_payload.get("warmup_count", 0))
             summ["routine_count"] = int(summ["routine_count"]) + int(incoming_payload["routine_count"])
             summ["inspect_count"] = int(summ["inspect_count"]) + int(incoming_payload["inspect_count"])
             summ["novel_count"] = int(summ["novel_count"]) + int(incoming_payload["novel_count"])
             summ["law_hits"] = int(summ["law_hits"]) + int(incoming_payload["law_hits"])
             summ["merged_hops"] = int(incoming_payload.get("merged_hops", 1)) + 1
+            summ["state_digest"] = domain_digest(
+                "vl.stream-vision-merge.v1",
+                {
+                    "local_state_digest": str(summ["state_digest"]),
+                    "prev_state_digest": str(incoming_payload.get("state_digest", "")),
+                },
+            )
+            summ["summary_digest"] = domain_digest(
+                "vl.stream-vision-summary.v1",
+                {
+                    "sequence": summ["sequence"],
+                    "state_digest": summ["state_digest"],
+                    "stream_id": summ["stream_id"],
+                    "total_bytes_seen": summ["total_bytes_seen"],
+                },
+            )
         else:
             summ["merged_hops"] = 1
         out = {"kind": "stream_vision_summary", **summ}
 
     elif op == "word_xor_checksum":
         space_id = str(stage["space_id"])
-        offset = int(stage.get("offset", 0))
+        offset = _req_non_bool_int(stage.get("offset", 0), "word_xor_checksum.offset", lo=0)
         mount = external_bus.get_mount(space_id)
-        length = int(stage.get("length", mount.total_bytes - offset))
-        chunk_sz = min(external_bus.max_local_bytes, max(64, int(stage.get("chunk_bytes", 16_384))))
+        length = _req_non_bool_int(
+            stage.get("length", mount.total_bytes - offset), "word_xor_checksum.length", lo=0
+        )
+        if offset + length > mount.total_bytes:
+            raise ExternalBusError(
+                f"word_xor_checksum range [{offset}, {offset + length}) exceeds space {space_id!r} ({mount.total_bytes} B)."
+            )
+        req_chunk = _req_non_bool_int(stage.get("chunk_bytes", 16_384), "word_xor_checksum.chunk_bytes", lo=1)
+        chunk_sz = min(external_bus.max_local_bytes, max(64, req_chunk))
         xor_acc = int(incoming_payload.get("xor_u64", 0)) if incoming_payload else 0
         byte_sum = int(incoming_payload.get("byte_sum_mod64", 0)) if incoming_payload else 0
         total_scanned = int(incoming_payload.get("bytes_folded", 0)) if incoming_payload else 0
         pos = offset
         end = offset + length
         mask64 = 0xFFFF_FFFF_FFFF_FFFF
+        carry = bytearray()
         while pos < end:
             take = min(chunk_sz, end - pos)
             raw, _ = external_bus.read_window(space_id, pos, take)
-            n_full = (len(raw) // 8) * 8
-            for off8 in range(0, n_full, 8):
-                xor_acc ^= struct.unpack_from("<Q", raw, off8)[0]
-            if n_full < len(raw):
-                tail = raw[n_full:] + b"\x00" * (8 - (len(raw) - n_full))
-                xor_acc ^= struct.unpack("<Q", tail)[0]
             byte_sum = (byte_sum + sum(raw)) & mask64
+            if carry:
+                work = bytes(carry) + raw
+                carry.clear()
+            else:
+                work = raw
+            n_full = (len(work) // 8) * 8
+            for off8 in range(0, n_full, 8):
+                xor_acc ^= struct.unpack_from("<Q", work, off8)[0]
+            if n_full < len(work):
+                carry.extend(work[n_full:])
             ext_bytes_scanned += take
             total_scanned += take
             pos += take
+        if carry:
+            tail = bytes(carry) + b"\x00" * (8 - len(carry))
+            xor_acc ^= struct.unpack("<Q", tail)[0]
         out = {
             "bytes_folded": total_scanned,
             "byte_sum_mod64": byte_sum,
@@ -920,22 +1059,26 @@ def execute_local_path_stage(
     }
 
 
-def _verify_hop_role_ttl(role: str, delta_ttl: int | None) -> None:
+def _verify_hop_role_ttl(role: Any, delta_ttl: Any) -> int | None:
+    if type(role) is not str or role not in _VALID_HOP_ROLES:
+        raise AuthorityRefusedError(f"Unknown path hop role {role!r}.")
+    d_ttl: int | None = None
+    if delta_ttl is not None:
+        d_ttl = _req_auth_safe_int(delta_ttl, "delta_ttl", lo=-255, hi=255)
     if role == "l2_carrier":
-        if delta_ttl != 0:
+        if d_ttl != 0:
             raise AuthorityRefusedError(
                 f"Hop claiming role='l2_carrier' MUST have delta_ttl == 0, got {delta_ttl!r}."
             )
     elif role == "l3_transform":
-        if delta_ttl is None or delta_ttl >= 0:
+        if d_ttl is None or d_ttl >= 0:
             raise AuthorityRefusedError(
                 f"Hop claiming role='l3_transform' MUST have delta_ttl < 0, got {delta_ttl!r}!"
             )
     elif role == "relay_compute":
-        if delta_ttl is not None and delta_ttl > 0:
-            raise AuthorityRefusedError(f"Invalid positive delta_ttl={delta_ttl} on relay_compute hop.")
-    else:
-        raise AuthorityRefusedError(f"Unknown path hop role {role!r}.")
+        if d_ttl is not None and d_ttl > 0:
+            raise AuthorityRefusedError(f"Invalid positive delta_ttl={d_ttl} on relay_compute hop.")
+    return d_ttl
 
 
 def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -954,6 +1097,15 @@ def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
         raise AuthorityRefusedError("Malformed vl.path-compute-receipt.v1 top-level keys.")
     if receipt["schema"] != PATH_RECEIPT_SCHEMA:
         raise AuthorityRefusedError(f"Invalid path receipt schema {receipt['schema']!r}.")
+    pid = receipt["pipeline_id"]
+    if type(pid) is not str or not pid.strip():
+        raise AuthorityRefusedError("Path compute receipt pipeline_id must be a non-empty string.")
+    decl_rdg = _req_auth_hex64(receipt["receipt_digest"], "receipt_digest")
+    decl_fhdg = _req_auth_hex64(receipt["final_hop_digest"], "final_hop_digest")
+    decl_fodg = _req_auth_hex64(receipt["final_output_digest"], "final_output_digest")
+    decl_ext = _req_auth_safe_int(receipt["external_bytes_total"], "external_bytes_total", lo=0)
+    decl_rx = _req_auth_safe_int(receipt["local_bytes_received"], "local_bytes_received", lo=0)
+
     hops = receipt["hops"]
     if not isinstance(hops, list) or not hops:
         raise AuthorityRefusedError("Path compute receipt must contain >= 1 hop.")
@@ -979,36 +1131,47 @@ def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
         }
         if set(hop.keys()) != req_hk:
             raise AuthorityRefusedError(f"Hop {idx} missing or unexpected keys.")
-        if hop["hop_index"] != idx:
-            raise AuthorityRefusedError(f"Hop {idx} non-sequential hop_index={hop['hop_index']}.")
-        if hop["prev_hop_digest"] != prev_hop_dg:
+        hidx = _req_auth_safe_int(hop["hop_index"], f"hops[{idx}].hop_index", lo=0)
+        if hidx != idx:
+            raise AuthorityRefusedError(f"Hop {idx} non-sequential hop_index={hidx}.")
+        if type(hop["hop_id"]) is not str or not hop["hop_id"].strip():
+            raise AuthorityRefusedError(f"Hop {idx} hop_id must be a non-empty string.")
+        if type(hop["op"]) is not str or not hop["op"].strip():
+            raise AuthorityRefusedError(f"Hop {idx} op must be a non-empty string.")
+        _verify_hop_role_ttl(hop["role"], hop["delta_ttl"])
+        ext_b = _req_auth_safe_int(hop["external_bytes_scanned"], f"hops[{idx}].external_bytes_scanned", lo=0)
+        _req_auth_safe_int(hop["emitted_bytes"], f"hops[{idx}].emitted_bytes", lo=0)
+        in_dg = _req_auth_hex64(hop["input_digest"], f"hops[{idx}].input_digest")
+        out_dg = _req_auth_hex64(hop["output_digest"], f"hops[{idx}].output_digest")
+        p_dg = _req_auth_hex64(hop["prev_hop_digest"], f"hops[{idx}].prev_hop_digest")
+        h_dg = _req_auth_hex64(hop["hop_digest"], f"hops[{idx}].hop_digest")
+        if p_dg != prev_hop_dg:
             raise AuthorityRefusedError(f"Hop {idx} broken prev_hop_digest chain!")
-        if prev_out_dg is not None and hop["input_digest"] != prev_out_dg:
+        if prev_out_dg is not None and in_dg != prev_out_dg:
             raise AuthorityRefusedError(f"Hop {idx} input_digest does not match predecessor output_digest!")
-        _verify_hop_role_ttl(str(hop["role"]), hop["delta_ttl"])
         hop_body = {k: v for k, v in hop.items() if k != "hop_digest"}
         exp_hdg = _compute_hop_digest(hop_body)
-        if hop["hop_digest"] != exp_hdg:
+        if h_dg != exp_hdg:
             raise AuthorityRefusedError(f"Hop {idx} tampered hop_digest!")
-        sum_ext += int(hop["external_bytes_scanned"])
+        sum_ext += ext_b
         prev_hop_dg = exp_hdg
-        prev_out_dg = str(hop["output_digest"])
+        prev_out_dg = out_dg
 
-    if int(receipt["external_bytes_total"]) != sum_ext:
+    if decl_ext != sum_ext:
         raise AuthorityRefusedError("external_bytes_total mismatch against hop sum.")
-    if int(receipt["local_bytes_received"]) != int(hops[-1]["emitted_bytes"]):
+    if decl_rx != int(hops[-1]["emitted_bytes"]):
         raise AuthorityRefusedError("local_bytes_received mismatch against final hop emitted_bytes.")
-    if receipt["final_hop_digest"] != prev_hop_dg or receipt["final_output_digest"] != prev_out_dg:
+    if decl_fhdg != prev_hop_dg or decl_fodg != prev_out_dg:
         raise AuthorityRefusedError("Final hop/output digest mismatch.")
     body = {k: v for k, v in receipt.items() if k != "receipt_digest"}
     exp_rdg = domain_digest(PATH_RECEIPT_SCHEMA, body)
-    if receipt["receipt_digest"] != exp_rdg:
+    if decl_rdg != exp_rdg:
         raise AuthorityRefusedError("Path compute receipt_digest mismatch!")
     return {
         "external_bytes_total": sum_ext,
         "hops_verified": len(hops),
-        "local_bytes_received": int(receipt["local_bytes_received"]),
-        "local_byte_ratio": round(int(receipt["local_bytes_received"]) / max(1, sum_ext), 6),
+        "local_bytes_received": decl_rx,
+        "local_byte_ratio": round(decl_rx / max(1, sum_ext), 6),
         "receipt_digest": exp_rdg,
         "status": "PASS",
     }
@@ -1053,8 +1216,10 @@ class ActivePathComputeFabric:
             headers["Authorization"] = f"Bearer {auth_token}"
         req = urllib.request.Request(f"{base}/v1/path/execute", data=raw, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with _STRICT_HTTP_OPENER.open(req, timeout=self.timeout_seconds) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except AuthorityRefusedError:
+            raise
         except urllib.error.HTTPError as exc:
             err_txt = exc.read().decode("utf-8", errors="replace")
             if exc.code in (401, 403):
@@ -1083,6 +1248,15 @@ class ActivePathComputeFabric:
             peer_url = spec.get("peer_url")
             auth_tok = spec.get("auth_token")
             stage = spec.get("stage", spec)
+            expected_op = str(stage.get("op", "")).strip()
+            if not expected_op:
+                raise ExternalBusError(f"Hop {hop_id!r} missing stage.op.")
+            if expected_op == "kernel_l3_ttl_hop":
+                expected_role = "l3_transform"
+            elif expected_op in ("kernel_cbpf_byte_add", "kernel_udp_decimation"):
+                expected_role = "l2_carrier"
+            else:
+                expected_role = str(stage.get("role", "relay_compute")).strip()
             if peer_url:
                 res = self._call_remote_hop(
                     str(peer_url), stage, cur_payload, hop_id, auth_token=(str(auth_tok) if auth_tok else None)
@@ -1095,18 +1269,32 @@ class ActivePathComputeFabric:
                     hop_id=hop_id,
                 )
 
+            if not isinstance(res, Mapping) or "output" not in res or "op" not in res or "role" not in res:
+                raise AuthorityRefusedError(f"Hop {hop_id!r} returned malformed stage response.")
+            resp_op = res["op"]
+            if type(resp_op) is not str or resp_op != expected_op:
+                raise AuthorityRefusedError(
+                    f"Hop {hop_id!r} spoofed op {resp_op!r} (requested {expected_op!r})."
+                )
             out_obj = res["output"]
             out_dg = domain_digest("vl.path-payload.v1", out_obj)
             # Fail closed if a peer returns a declared output_digest disagreeing with actual output bytes!
             if "output_digest" in res and str(res["output_digest"]) != out_dg:
                 raise AuthorityRefusedError(f"Hop {hop_id!r} tampered output_digest detected by receiver!")
-            role = str(res["role"])
-            d_ttl = res.get("delta_ttl")
-            _verify_hop_role_ttl(role, d_ttl)
-            ext_scanned = int(res["external_bytes_scanned"])
+            role = res["role"]
+            if type(role) is not str or role != expected_role:
+                raise AuthorityRefusedError(
+                    f"Hop {hop_id!r} spoofed role {role!r} (expected {expected_role!r} for op {expected_op!r})."
+                )
+            d_ttl = _verify_hop_role_ttl(role, res.get("delta_ttl"))
+            ext_scanned = _req_auth_safe_int(
+                res.get("external_bytes_scanned"), f"hop[{hop_id}].external_bytes_scanned", lo=0
+            )
             emitted = len(canonical_bytes(out_obj))
-            if "emitted_bytes" in res and int(res["emitted_bytes"]) != emitted:
-                raise AuthorityRefusedError(f"Hop {hop_id!r} forged emitted_bytes count!")
+            if "emitted_bytes" in res:
+                decl_emit = _req_auth_safe_int(res["emitted_bytes"], f"hop[{hop_id}].emitted_bytes", lo=0)
+                if decl_emit != emitted:
+                    raise AuthorityRefusedError(f"Hop {hop_id!r} forged emitted_bytes count!")
 
             hop_body = {
                 "delta_ttl": d_ttl,
@@ -1115,7 +1303,7 @@ class ActivePathComputeFabric:
                 "hop_id": hop_id,
                 "hop_index": idx,
                 "input_digest": cur_input_dg,
-                "op": str(res["op"]),
+                "op": resp_op,
                 "output_digest": out_dg,
                 "prev_hop_digest": prev_hop_dg,
                 "role": role,

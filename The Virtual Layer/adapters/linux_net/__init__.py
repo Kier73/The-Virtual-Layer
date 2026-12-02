@@ -411,8 +411,10 @@ def run_unprivileged_l3_router_ttl_hop(
     """
     if sys.platform != "linux":
         raise LinuxNetRefusedError("Multi-hop Linux network-namespace L3 router requires Linux.")
-    if not (2 <= sent_ttl <= 255):
-        raise ValueError("sent_ttl must be in 2..255 for an L3 forwarding hop.")
+    if isinstance(sent_ttl, bool) or not isinstance(sent_ttl, int) or not (2 <= sent_ttl <= 255):
+        raise ValueError("sent_ttl must be an integer in 2..255 for an L3 forwarding hop.")
+    if not isinstance(payload, (bytes, bytearray)) or not (1 <= len(payload) <= 1024):
+        raise ValueError("payload must be 1..1024 bytes.")
     unshare_bin = shutil.which("unshare")
     nsenter_bin = shutil.which("nsenter")
     ip_bin = shutil.which("ip")

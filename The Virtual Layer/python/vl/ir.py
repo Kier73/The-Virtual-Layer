@@ -1405,7 +1405,10 @@ class VLRouter:
         p = task.payload
         try:
             cap = KeyStateCapsule.from_dict(p["capsule"])
-            delta_steps = int(p["delta_steps"])
+            raw_delta = p["delta_steps"]
+            if isinstance(raw_delta, bool) or not isinstance(raw_delta, int):
+                raise VLRouterError("capsule_navigate 'delta_steps' must be an integer (not bool).")
+            delta_steps = raw_delta
             interp = str(p.get("interpreter", "auto"))
             nxt, nav = cap.navigate(delta_steps, interpreter=interp)
         except (CapsuleError, KeyError, TypeError, ValueError) as exc:
@@ -1443,9 +1446,22 @@ class VLRouter:
         t0 = time.perf_counter()
         p = task.payload
         stream_id = str(p.get("stream_id", "ir.stream"))
-        dim = int(p.get("dimension", 64))
-        win_sz = int(p.get("window_size", 512))
-        max_local = int(p.get("max_local_bytes", self.external_bus.max_local_bytes))
+
+        def _req_i(val: Any, label: str, lo: int | None = None) -> int:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise VLRouterError(f"stream_vision {label!r} must be an integer (not bool).")
+            if lo is not None and val < lo:
+                raise VLRouterError(f"stream_vision {label!r} must be >= {lo}.")
+            return val
+
+        dim = _req_i(p.get("dimension", 64), "dimension", lo=1)
+        win_sz = _req_i(p.get("window_size", 512), "window_size", lo=1)
+        max_local = _req_i(p.get("max_local_bytes", self.external_bus.max_local_bytes), "max_local_bytes", lo=1)
+        if max_local > self.external_bus.max_local_bytes:
+            raise AuthorityRefusedError(
+                f"stream_vision requested max_local_bytes={max_local} exceeds router/daemon ceiling "
+                f"{self.external_bus.max_local_bytes}."
+            )
         force_py = bool(p.get("force_python", False))
         try:
             obs = NativeStreamingVisionObserver(
@@ -1458,9 +1474,14 @@ class VLRouter:
             if "space_id" in p:
                 sid = str(p["space_id"])
                 mount = self.external_bus.get_mount(sid)
-                off = int(p.get("offset", 0))
-                length = int(p.get("length", mount.total_bytes - off))
-                chunk_sz = min(self.external_bus.max_local_bytes, max(win_sz, int(p.get("chunk_bytes", 16_384))))
+                off = _req_i(p.get("offset", 0), "offset", lo=0)
+                length = _req_i(p.get("length", mount.total_bytes - off), "length", lo=0)
+                if off + length > mount.total_bytes:
+                    raise VLRouterError(
+                        f"stream_vision range [{off}, {off + length}) exceeds space {sid!r} ({mount.total_bytes} B)."
+                    )
+                req_chunk = _req_i(p.get("chunk_bytes", 16_384), "chunk_bytes", lo=1)
+                chunk_sz = min(self.external_bus.max_local_bytes, max(win_sz, req_chunk))
                 pos = off
                 end = off + length
                 last_rep = None
@@ -1516,11 +1537,17 @@ class VLRouter:
         p = task.payload
         try:
             sid = str(p["space_id"])
-            offset = int(p["offset"])
-            length = int(p["length"])
+            raw_off = p["offset"]
+            raw_len = p["length"]
+            if isinstance(raw_off, bool) or not isinstance(raw_off, int):
+                raise VLRouterError("external_window 'offset' must be an integer (not bool).")
+            if isinstance(raw_len, bool) or not isinstance(raw_len, int):
+                raise VLRouterError("external_window 'length' must be an integer (not bool).")
+            offset = raw_off
+            length = raw_len
             raw, rcpt = self.external_bus.read_window(sid, offset, length)
             cap = rcpt.to_capsule()
-        except ExternalBusError as exc:
+        except (ExternalBusError, KeyError, TypeError, ValueError) as exc:
             raise VLRouterError(f"external_window failed: {exc}") from exc
 
         elapsed_ms = (time.perf_counter() - t0) * 1e3

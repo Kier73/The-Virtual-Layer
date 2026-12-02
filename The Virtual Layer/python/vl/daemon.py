@@ -13,7 +13,7 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -97,10 +97,14 @@ class VLDaemonRuntime:
         *,
         cost_ceiling: NavigationCostVector | None = None,
         max_external_local_bytes: int = 262_144,
+        allowed_external_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = time.time()
+        self.allowed_external_hosts: tuple[str, ...] = tuple(
+            h.strip().lower() for h in allowed_external_hosts if isinstance(h, str) and h.strip()
+        )
 
         self.page_space = DiskPageSpace(self.data_dir / "pagespace")
         self.memory = PersistentStructuralMemory(self.data_dir / "memory", page_space=self.page_space)
@@ -121,7 +125,9 @@ class VLDaemonRuntime:
             )
         )
         self.external_bus = ExternalMemoryBus(max_local_bytes=max_external_local_bytes)
-        self.path_fabric = ActivePathComputeFabric(self.external_bus)
+        self.path_fabric = ActivePathComputeFabric(
+            self.external_bus, allowed_peer_hosts=self.allowed_external_hosts
+        )
         self.router = VLRouter(
             page_space=self.page_space,
             structural_memory=self.memory,
@@ -582,28 +588,58 @@ class VLDaemonRuntime:
 
     def mount_external_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         kind = str(payload.get("kind", "")).strip().lower()
-        space_id = str(payload["space_id"])
+        space_id = payload.get("space_id")
+        if type(space_id) is not str or not space_id.strip():
+            raise VLRouterError("mount_external_space requires a non-empty string 'space_id'.")
+
+        def _req_i(val: Any, label: str) -> int:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise VLRouterError(f"mount_external_space {label!r} must be an integer (not bool).")
+            return val
+
         if kind == "procedural":
             tile_b64 = payload.get("tile_b64")
             tile = base64.b64decode(str(tile_b64).encode("ascii"), validate=True) if tile_b64 else None
             mount = ProceduralExternalSpaceMount(
                 space_id=space_id,
-                total_bytes=int(payload["total_bytes"]),
+                total_bytes=_req_i(payload["total_bytes"], "total_bytes"),
                 tile=tile,
                 stride_header=bool(payload.get("stride_header", False)),
-                stride_step=int(payload.get("stride_step", 37)),
-                block_size=int(payload.get("block_size", 512)),
+                stride_step=_req_i(payload.get("stride_step", 37), "stride_step"),
+                block_size=_req_i(payload.get("block_size", 512), "block_size"),
             )
         elif kind == "http":
-            allow = tuple(str(h) for h in payload.get("allowed_hosts", DEFAULT_ALLOWED_HOSTS))
+            server_allow = set(self.allowed_external_hosts)
+            raw_allow = payload.get("allowed_hosts")
+            if raw_allow is not None:
+                if (
+                    isinstance(raw_allow, (str, bytes))
+                    or not isinstance(raw_allow, list)
+                    or any(type(h) is not str or not h.strip() for h in raw_allow)
+                ):
+                    raise VLRouterError("mount_external_space 'allowed_hosts' must be a list of non-empty hostnames.")
+                req_hosts = tuple(h.strip().lower() for h in raw_allow)
+                unauthorized = [h for h in req_hosts if h not in server_allow]
+                if unauthorized:
+                    raise AuthorityRefusedError(
+                        f"Refused caller attempt to widen daemon allowed_external_hosts with {unauthorized!r} "
+                        f"(daemon allows only {sorted(server_allow)})."
+                    )
+                effective_allow: tuple[str, ...] = req_hosts
+            else:
+                effective_allow = self.allowed_external_hosts
+            raw_tb = payload.get("total_bytes")
             mount = HttpRangeSpaceMount(
                 space_id=space_id,
                 url=str(payload["url"]),
-                allowed_hosts=allow,
-                total_bytes=(None if payload.get("total_bytes") is None else int(payload["total_bytes"])),
+                allowed_hosts=effective_allow,
+                total_bytes=(None if raw_tb is None else _req_i(raw_tb, "total_bytes")),
             )
         elif kind == "bytes":
-            raw = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
+            raw_b64 = payload.get("data_b64")
+            if type(raw_b64) is not str:
+                raise VLRouterError("mount_external_space kind='bytes' requires string 'data_b64'.")
+            raw = base64.b64decode(raw_b64.encode("ascii"), validate=True)
             mount = MemoryMapSpaceMount.from_buffer(space_id, raw)
         else:
             raise VLRouterError(f"Unsupported HTTP external mount kind {kind!r} (use procedural, http, or bytes).")

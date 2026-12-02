@@ -1547,8 +1547,11 @@ class ActiveStreamObserver:
             and math.isfinite(inspect_ratio)
             and math.isfinite(novelty_ratio)
             and 0.0 < settle_ratio < inspect_ratio < novelty_ratio
+            and novelty_ratio > 1.0
         ):
-            raise PerceptionError("Ratios must satisfy 0 < settle_ratio < inspect_ratio < novelty_ratio.")
+            raise PerceptionError(
+                "Ratios must satisfy 0 < settle_ratio < inspect_ratio < novelty_ratio and novelty_ratio > 1.0."
+            )
         if (
             isinstance(settle_after, bool)
             or not isinstance(settle_after, int)

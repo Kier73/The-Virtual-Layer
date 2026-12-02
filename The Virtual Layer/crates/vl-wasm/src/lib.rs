@@ -436,6 +436,9 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
     if (flags & !1u16) != 0 {
         return -2;
     }
+    if (flags & 1u16) != 0 && kind != 3 && kind != 4 {
+        return -2;
+    }
     let origin = read_i64_le(input, 8);
     let stride = read_u64_le(input, 16);
     let tick = read_i64_le(input, 24);

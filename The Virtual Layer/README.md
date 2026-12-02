@@ -63,7 +63,7 @@ $$\text{External Motion } \Delta b_t \xrightarrow{\text{Real-Time Lens / Structu
     - `__init__.py` — `Qwen3`/`Qwen3-MoE`/`Llama`/`Qwen2`/`GLM4`/`DeepSeek-V4.1`/`GLM-5.3` realizers, partial-rotation `apply_rotary_emb`, `SHAPE-007/009/010`, zero-training `compile_fsm_to_neural` + bit-exact `widen_block_dyadic` / `insert_identity_depth`, M1 `LoRAMorphism`, and `HostedModelSubagent`.
   - `cuda/` — Optional `nvcc` CUDA 12.4 GPU kernels (`vl_cuda_kernels.cu`: 4-stream concurrent arena pool, 2D/1D grid-stride tiled SGEMM, FP64-accumulated parallel RMSNorm, arbitrary-$D$ causal Online Flash-Stream Monoid, VRAM-resident FP32, per-row INT8, vectorized group-128 INT4, and native FP4 `E2M1` (`NVFP4`/`MXFP4`) warp-reduced GEMV + tiled GEMM kernels, and thread-safe atomic-replace byte-budgeted LRU `VramResidentPool`).
 - `verifiers/` — Standalone zero-import cross-language verifiers (`audit.py` and `audit.mjs`, **14** bundle schemas).
-- `tests/` — Phase 0–12 verification suites (`82` Windows / `81` WSL2 Linux passed, `10` Rust tests on both OSes, C11 RV32IM + QEMU Multiboot suite).
+- `tests/` — Phase 0–12 verification suites (`83` Windows / `82` WSL2 Linux passed, `11` Rust tests on both OSes, C11 RV32IM + QEMU Multiboot suite).
 
 ## Build, CLI Workbench & Verification Commands
 
@@ -99,9 +99,9 @@ PYTHONPATH="python:." python -m vl observe --text "<html><body><a href='https://
 PYTHONPATH="python:." python -m vl inspect-model --repo Qwen/Qwen3.8-Flash-Next-FP8 --fast
 PYTHONPATH="python:." python -m vl synthesize-model --layers 3 --hidden-size 32 --rank 4 --mhc
 PYTHONPATH="python:." python -m vl navigate-raw --intent "extract pricing" --text '{"pricing":{"pro_tier":49}}'
-PYTHONPATH="python:." python -m vl capsule --kind lcg_mod --target-tick 1000000 --verify-all
-PYTHONPATH="python:." python -m vl stream-bench --mb 16.0 --window 512 --max-local-kb 64
-PYTHONPATH="python:." python -m vl path-compute --stage word_xor_checksum --size-kb 1024
+PYTHONPATH="python:." python -m vl capsule --substrate lcg_mod --steps 1000000
+PYTHONPATH="python:." python -m vl stream-bench --mb 16.0 --window 512 --max-local-bytes 65536
+PYTHONPATH="python:." python -m vl path-compute
 PYTHONPATH="python:." python -m vl pure-vl-demo --bench-mb 4.0
 
 # 4. Run complete Phases 0-12 verification suite (zero warnings)

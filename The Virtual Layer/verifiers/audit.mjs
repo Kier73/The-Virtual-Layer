@@ -755,10 +755,13 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
   if (crypto.createHash("sha256").update(resLcg.out).digest("hex") !== resLcg.dg) {
     throw new AuditError("WASM VLKC Kind-1 wire SHA-256 mismatch");
   }
-  // Negative control: off-stride tick must be refused
+  // Negative controls: off-stride tick and RV32 flag on non-RV32 kind must be refused
   const badLcg = Buffer.from(capLcg);
   badLcg.writeBigInt64LE(141n, 24);
   if (runVlkc(badLcg, 1).rc >= 0) throw new AuditError("WASM VLKC failed to refuse off-stride tick");
+  const badFlagLcg = Buffer.from(capLcg);
+  badFlagLcg.writeUInt16LE(1, 6);
+  if (runVlkc(badFlagLcg, 1).rc >= 0) throw new AuditError("WASM VLKC failed to refuse RV32 flag on Kind-1 lcg_mod");
 
   // Kind 2: cubic_shear_u32 forward + exact inverse round-trip
   const capSh = Buffer.alloc(72);
@@ -1046,12 +1049,42 @@ export function runSelftest(vectorsPath = null) {
   const capOk = { ...capBody, capsule_digest: domainDigest("vl.key-state-capsule.v1", capBody) };
   if (auditKeyStateCapsule(capOk).status !== "PASS") throw new AuditError("Selftest key-state capsule failed");
   stage9Checks++;
+  const badSoBody = {
+    capsule_id: "selftest-bad-so",
+    epistemic_status: "observed",
+    external_anchors: [],
+    intention_scope: "stream:selftest",
+    law: {
+      dimension: 64,
+      inspect_count: "HACKED",
+      law_hits: 0,
+      novel_count: 0,
+      routine_count: 0,
+      stream_id: "s",
+      window_size: 512,
+    },
+    local_memory_budget: { max_local_bytes: 4096, resident_bytes: 128 },
+    observable_time: { clock_id: "obs.s", origin: 0, stride: 1, tick: 0 },
+    parent_capsule_digest: null,
+    schema: "vl.key-state-capsule.v1",
+    state: {
+      byte_offset: 0,
+      last_modality: "bytes",
+      last_route: "WARMUP",
+      sequence: 0,
+      state_digest: "a".repeat(64),
+      window_digest: "b".repeat(64),
+    },
+    substrate: "stream_observer",
+  };
+  const badSo = { ...badSoBody, capsule_digest: domainDigest("vl.key-state-capsule.v1", badSoBody) };
   for (const badCap of [
     { ...capOk, capsule_digest: "0".repeat(64) },
     { ...capOk, epistemic_status: "fitted" },
     { ...capOk, observable_time: { clock_id: "obs.selftest", origin: 100, stride: 2, tick: 141 } },
     { ...capOk, local_memory_budget: { max_local_bytes: 64, resident_bytes: 96 } },
     { ...capOk, state: { x_dec: "2147483648" } },
+    badSo,
   ]) {
     let rejected = false;
     try {
@@ -2130,6 +2163,16 @@ const CAPSULE_ANCHOR_SCOPES = new Set([
   "VERIFIED_RANGE",
   "SYNTHETIC",
 ]);
+const CAPSULE_STREAM_MODALITIES = new Set([
+  "bytes",
+  "text",
+  "json",
+  "html",
+  "table",
+  "http",
+  "rv32_code",
+]);
+const CAPSULE_STREAM_ROUTES = new Set(["WARMUP", "ROUTINE", "INSPECT", "NOVEL"]);
 const CAPSULE_JUMPABLE = new Set([
   "lcg_mod",
   "cubic_shear_u32",
@@ -2285,11 +2328,17 @@ export function auditKeyStateCapsule(bundle) {
       for (const mv of row) reqInt(mv, "law.matrix[][]", 0, 0xffffffff);
     }
     if (sub === "rv32_block_z32") {
+      if (dim < 2) throw new AuditError("rv32_block_z32 requires dim >= 2");
       reqInt(st.cnt_reg, "state.cnt_reg", 1, 31);
       reqInt(st.loop_pc, "state.loop_pc", 0, 0xffffffff);
       reqInt(st.trips_remaining, "state.trips_remaining", 0);
       if (!Array.isArray(st.reg_ids) || st.reg_ids.length !== dim - 1) throw new AuditError("rv32_block_z32 reg_ids mismatch");
-      for (const r of st.reg_ids) reqInt(r, "state.reg_ids[]", 1, 31);
+      const seenR = new Set();
+      for (const r of st.reg_ids) {
+        const ir = reqInt(r, "state.reg_ids[]", 1, 31);
+        if (seenR.has(ir)) throw new AuditError("rv32_block_z32 duplicate reg_id");
+        seenR.add(ir);
+      }
       if (st.values[dim - 1] !== 1) throw new AuditError("rv32_block_z32 homogeneous coordinate must be 1");
     }
   } else if (sub === "gf2_affine" || sub === "rv32_block_gf2") {
@@ -2314,7 +2363,15 @@ export function auditKeyStateCapsule(bundle) {
       if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 4) {
         throw new AuditError("rv32_block_gf2 reg_ids invalid");
       }
-      for (const r of st.reg_ids) reqInt(r, "state.reg_ids[]", 1, 31);
+      if (st.reg_ids.length * 32 > 64 * nw) {
+        throw new AuditError("rv32_block_gf2 reg_ids exceed 64 * n_words bits");
+      }
+      const seenRg = new Set();
+      for (const r of st.reg_ids) {
+        const ir = reqInt(r, "state.reg_ids[]", 1, 31);
+        if (seenRg.has(ir)) throw new AuditError("rv32_block_gf2 duplicate reg_id");
+        seenRg.add(ir);
+      }
     }
   } else if (sub === "stream_observer") {
     if (
@@ -2324,17 +2381,39 @@ export function auditKeyStateCapsule(bundle) {
       throw new AuditError("Malformed stream_observer capsule state/law");
     }
     reqInt(st.byte_offset, "state.byte_offset", 0);
-    reqInt(st.sequence, "state.sequence", 0);
+    const seq = reqInt(st.sequence, "state.sequence", 0);
+    if (typeof st.last_modality !== "string" || !CAPSULE_STREAM_MODALITIES.has(st.last_modality)) {
+      throw new AuditError("Invalid stream_observer last_modality");
+    }
+    if (typeof st.last_route !== "string" || !CAPSULE_STREAM_ROUTES.has(st.last_route)) {
+      throw new AuditError("Invalid stream_observer last_route");
+    }
     requireSha256HexJs(st.state_digest, "state.state_digest");
     requireSha256HexJs(st.window_digest, "state.window_digest");
-    reqInt(law.dimension, "law.dimension", 1);
+    if (typeof law.stream_id !== "string" || !law.stream_id.trim()) {
+      throw new AuditError("Invalid stream_observer stream_id");
+    }
+    reqInt(law.dimension, "law.dimension", 1, 1024);
     reqInt(law.window_size, "law.window_size", 1);
+    const insC = reqInt(law.inspect_count, "law.inspect_count", 0);
+    const lawH = reqInt(law.law_hits, "law.law_hits", 0);
+    const novC = reqInt(law.novel_count, "law.novel_count", 0);
+    const rouC = reqInt(law.routine_count, "law.routine_count", 0);
+    if (rouC + insC + novC > seq || lawH > seq) {
+      throw new AuditError("stream_observer counters exceed sequence");
+    }
   } else if (sub === "external_window") {
     if (
       !hasExactKeysJs(st, ["length", "offset", "space_id", "window_sha256"]) ||
       !hasExactKeysJs(law, ["locator", "total_external_bytes"])
     ) {
       throw new AuditError("Malformed external_window capsule state/law");
+    }
+    if (typeof st.space_id !== "string" || !st.space_id.trim()) {
+      throw new AuditError("Invalid external_window space_id");
+    }
+    if (typeof law.locator !== "string" || !law.locator.trim()) {
+      throw new AuditError("Invalid external_window locator");
     }
     const off = reqInt(st.offset, "state.offset", 0);
     const ln = reqInt(st.length, "state.length", 0);
@@ -2356,6 +2435,12 @@ export function auditKeyStateCapsule(bundle) {
       throw new AuditError("Malformed procedural_operator capsule state/law");
     }
     reqInt(st.position, "state.position", 0);
+    if (typeof law.model_id !== "string" || !law.model_id.trim()) {
+      throw new AuditError("Invalid procedural_operator model_id");
+    }
+    if (typeof law.synthesis_mode !== "string" || !law.synthesis_mode.trim()) {
+      throw new AuditError("Invalid procedural_operator synthesis_mode");
+    }
     requireSha256HexJs(st.state_digest, "state.state_digest");
     requireSha256HexJs(law.genome_digest, "law.genome_digest");
     reqInt(law.compression_ratio_num, "law.compression_ratio_num", 1);

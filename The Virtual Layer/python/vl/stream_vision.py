@@ -145,8 +145,11 @@ class NativeStreamingVisionObserver:
             and math.isfinite(inspect_ratio)
             and math.isfinite(novelty_ratio)
             and 0.0 < settle_ratio < inspect_ratio < novelty_ratio
+            and novelty_ratio > 1.0
         ):
-            raise StreamVisionError("Invalid observer thresholds.")
+            raise StreamVisionError(
+                "Invalid observer thresholds (require 0 < settle_ratio < inspect_ratio < novelty_ratio and novelty_ratio > 1.0)."
+            )
 
         self.stream_id = stream_id
         self.dimension = dimension
@@ -495,12 +498,14 @@ def benchmark_streaming_vision(
         (abs(a - b) for a, b in zip(obs_rs_p._fast, obs_py_p._fast)),
         default=0.0,
     )
+    state_dg_match = obs_rs_p.state_digest == obs_py_p.state_digest
     parity_ok = (
         rep_rs_p.route_counts == rep_py_p.route_counts
         and rep_rs_p.modality_counts == rep_py_p.modality_counts
         and rep_rs_p.law_counts == rep_py_p.law_counts
         and rep_rs_p.last_window_sha256 == rep_py_p.last_window_sha256
-        and max_state_diff < 1e-12
+        and max_state_diff == 0.0
+        and state_dg_match
     )
 
     # 2. Full Rust throughput timing over `payload`
@@ -529,5 +534,7 @@ def benchmark_streaming_vision(
         "rust_elapsed_ms": round(rep_rs.elapsed_ms, 3),
         "rust_throughput_mb_s": round(rep_rs.throughput_mb_s, 3),
         "speedup_vs_python": round(speedup, 2),
+        "state_digest": obs_rs_p.state_digest,
+        "state_digest_bit_identical": state_dg_match,
         "windows_scanned": rep_rs.windows_scanned,
     }

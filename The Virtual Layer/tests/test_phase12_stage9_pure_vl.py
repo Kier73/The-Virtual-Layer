@@ -19,11 +19,14 @@ from __future__ import annotations
 
 from array import array
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import struct
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import pytest
@@ -37,6 +40,7 @@ from adapters.rv32_boot import (
 )
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError
+from vl.canonical import GENESIS_DIGEST, domain_digest
 from vl.capsule import (
     CapsuleError,
     KeyStateCapsule,
@@ -46,19 +50,21 @@ from vl.capsule import (
 )
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.external_bus import (
+    ActivePathComputeFabric,
     ExternalMemoryBus,
     FileRangeSpaceMount,
     HttpRangeSpaceMount,
     MemoryMapSpaceMount,
     PeerDaemonSpaceMount,
     ProceduralExternalSpaceMount,
+    execute_local_path_stage,
     verify_path_compute_receipt,
 )
-from vl.ir import VLRouter
+from vl.ir import VLRouter, VLRouterError
 from vl.mcp_server import VLMcpServer
-from vl.perception import ActiveStreamObserver
+from vl.perception import ActiveStreamObserver, PerceptionError
 from vl.pure_vl import _LiveAppAndRangeServer, run_pure_vl_multi_substrate_showcase
-from vl.stream_vision import NativeStreamingVisionObserver, benchmark_streaming_vision
+from vl.stream_vision import NativeStreamingVisionObserver, StreamVisionError, benchmark_streaming_vision
 from vl.transit import OnlineFlashStreamState
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
@@ -583,3 +589,381 @@ def test_m94_simultaneous_multi_substrate_pure_vl_showcase_and_cli() -> None:
         )
         parsed = json.loads(proc.stdout)
         assert parsed
+
+
+def test_stage9_adversarial_security_concurrency_and_bit_exact_determinism(tmp_path: Path) -> None:
+    """Adversarial hardening verification for Stage 9:
+    SSRF allowlist/redirect/Content-Range defense, ExternalMemoryBus TOCTOU & multi-client concurrency,
+    word_xor_checksum chunk invariance, merged vision digest integrity, novelty_ratio <= 1.0 refusal,
+    bit-exact 0.0-ULP cross-OS stream_vision state_digest, frozen capsule immutability, forged
+    substrate & path-receipt audit refusal, RV32 over-trip refusal, VLKC flag validation, and
+    malicious remote peer rejection.
+    """
+    # 1. Adversarial HTTP server: 302 open-redirect to unapproved host, lying 206 Content-Range,
+    #    and HTTP 200 ignoring Range (verifying AuthorityRefusedError is never swallowed by OSError!).
+    class _HostileOrigin(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{srv_secret.server_address[1]}/secret")
+                self.end_headers()
+                return
+            if self.path == "/lying206":
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-9/100")
+                self.send_header("Content-Length", "10")
+                self.end_headers()
+                self.wfile.write(b"WRONG_DATA")
+                return
+            if self.path == "/ignore_range":
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"X" * 100)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    class _SecretTarget(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-9/10")
+            self.send_header("Content-Length", "10")
+            self.end_headers()
+            self.wfile.write(b"SECRET_HIT")
+
+    srv_hostile = ThreadingHTTPServer(("127.0.0.1", 0), _HostileOrigin)
+    srv_secret = ThreadingHTTPServer(("127.0.0.1", 0), _SecretTarget)
+    t_h = threading.Thread(target=srv_hostile.serve_forever, daemon=True)
+    t_s = threading.Thread(target=srv_secret.serve_forever, daemon=True)
+    t_h.start()
+    t_s.start()
+    try:
+        rt = VLDaemonRuntime(tmp_path / "sec_daemon", max_external_local_bytes=4096)
+        # Caller CANNOT widen daemon allowed_external_hosts via POST /v1/ext/mount
+        with pytest.raises(AuthorityRefusedError):
+            rt.mount_external_space(
+                {
+                    "allowed_hosts": ["169.254.169.254"],
+                    "kind": "http",
+                    "space_id": "ssrf-attempt",
+                    "total_bytes": 10,
+                    "url": "http://169.254.169.254/latest/meta-data/",
+                }
+            )
+        # 302 redirect to unapproved host MUST fail closed with AuthorityRefusedError
+        m_red = HttpRangeSpaceMount(
+            "red",
+            f"http://127.0.0.1:{srv_hostile.server_address[1]}/redirect",
+            allowed_hosts=("127.0.0.1",),
+            total_bytes=10,
+        )
+        with pytest.raises(AuthorityRefusedError):
+            m_red.read_raw_window(0, 10)
+        # Lying HTTP 206 Content-Range MUST fail closed with AuthorityRefusedError
+        m_lie = HttpRangeSpaceMount(
+            "lie",
+            f"http://127.0.0.1:{srv_hostile.server_address[1]}/lying206",
+            allowed_hosts=("127.0.0.1",),
+            total_bytes=100,
+        )
+        with pytest.raises(AuthorityRefusedError):
+            m_lie.read_raw_window(50, 10)
+        # HTTP 200 ignoring Range MUST raise AuthorityRefusedError (not swallowed by OSError)
+        m_no206 = HttpRangeSpaceMount(
+            "no206",
+            f"http://127.0.0.1:{srv_hostile.server_address[1]}/ignore_range",
+            allowed_hosts=("127.0.0.1",),
+            total_bytes=100,
+        )
+        with pytest.raises(AuthorityRefusedError):
+            m_no206.read_raw_window(50, 10)
+
+        # Caller CANNOT override daemon max_external_local_bytes ceiling on /v1/stream/scan
+        rt.external_bus.mount(MemoryMapSpaceMount.from_buffer("s", b"A" * 2048))
+        with pytest.raises(AuthorityRefusedError):
+            rt.scan_stream({"max_local_bytes": 100_000_000, "text": "hello world"})
+        with pytest.raises(VLRouterError):
+            rt.scan_stream({"length": -10, "offset": 0, "space_id": "s"})
+    finally:
+        srv_hostile.shutdown()
+        srv_hostile.server_close()
+        srv_secret.shutdown()
+        srv_secret.server_close()
+        t_h.join(timeout=5.0)
+        t_s.join(timeout=5.0)
+
+    # 2. ExternalMemoryBus TOCTOU replace & unmount concurrency safety + parallel VLDaemon HTTP stress
+    bus_race = ExternalMemoryBus(max_local_bytes=1024)
+    ev_entered = threading.Event()
+    ev_release = threading.Event()
+
+    def _slow_a(off: int, ln: int) -> bytes:
+        ev_entered.set()
+        ev_release.wait(5.0)
+        return b"A" * ln
+
+    bus_race.mount(MemoryMapSpaceMount("race", total_bytes=512, reader=_slow_a))
+    th_r = threading.Thread(target=lambda: bus_race.read_window("race", 0, 256))
+    th_r.start()
+    assert ev_entered.wait(5.0)
+    bus_race.mount(MemoryMapSpaceMount.from_buffer("race", b"B" * 512), replace=True)
+    ev_release.set()
+    th_r.join(timeout=5.0)
+    got_b, rcpt_b = bus_race.read_window("race", 0, 256)
+    assert got_b == b"B" * 256 and rcpt_b.cache_hit is False
+
+    bus_unm = ExternalMemoryBus(max_local_bytes=1024)
+    e_u1, e_u2 = threading.Event(), threading.Event()
+
+    def _slow_u(off: int, ln: int) -> bytes:
+        e_u1.set()
+        e_u2.wait(5.0)
+        return b"X" * ln
+
+    bus_unm.mount(MemoryMapSpaceMount("u", total_bytes=512, reader=_slow_u))
+    th_u = threading.Thread(target=lambda: bus_unm.read_window("u", 0, 256))
+    th_u.start()
+    assert e_u1.wait(5.0)
+    bus_unm.unmount("u")
+    e_u2.set()
+    th_u.join(timeout=5.0)
+    assert bus_unm.resident_bytes == 0
+
+    # Parallel multi-client VLDaemon /v1/ext/mount + /v1/ext/window + /v1/path/execute stress
+    rt_conc = VLDaemonRuntime(tmp_path / "conc_daemon", max_external_local_bytes=8192)
+    srv_conc = VLDaemonHTTPServer(rt_conc, host="127.0.0.1", port=0)
+    url_conc = srv_conc.start_background()
+    try:
+        cli0 = VLDaemonClient(url_conc)
+        cli0.mount_external_space({"kind": "procedural", "space_id": "conc-1mb", "total_bytes": 1024 * 1024})
+        errs: list[Exception] = []
+
+        def _worker(wid: int) -> None:
+            c = VLDaemonClient(url_conc)
+            try:
+                for step in range(4):
+                    w_res = c.read_external_window("conc-1mb", (wid * 4 + step) * 1024, 1024)
+                    assert len(base64.b64decode(w_res["data_b64"])) == 1024
+                p_res = c.execute_path_compute(
+                    {
+                        "hops": [
+                            {
+                                "hop_id": f"w{wid}",
+                                "stage": {
+                                    "chunk_bytes": 1024,
+                                    "length": 4096,
+                                    "offset": wid * 4096,
+                                    "op": "word_xor_checksum",
+                                    "space_id": "conc-1mb",
+                                },
+                            }
+                        ],
+                        "pipeline_id": f"conc-p-{wid}",
+                    }
+                )
+                assert p_res["verification"]["status"] == "PASS"
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        workers = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=15.0)
+        assert not errs, f"Concurrent daemon errors: {errs}"
+        assert rt_conc.external_bus.peak_resident_bytes <= 8192
+    finally:
+        srv_conc.stop()
+
+    # 3. word_xor_checksum chunk-alignment invariance & merged stream_vision_reduce digest consistency
+    bus_inv = ExternalMemoryBus(max_local_bytes=1024)
+    bus_inv.mount(MemoryMapSpaceMount.from_buffer("s", bytes(range(200))))
+    xor64 = execute_local_path_stage({"chunk_bytes": 64, "op": "word_xor_checksum", "space_id": "s"}, external_bus=bus_inv)
+    xor65 = execute_local_path_stage({"chunk_bytes": 65, "op": "word_xor_checksum", "space_id": "s"}, external_bus=bus_inv)
+    xor73 = execute_local_path_stage({"chunk_bytes": 73, "op": "word_xor_checksum", "space_id": "s"}, external_bus=bus_inv)
+    assert xor64["output"]["xor_u64"] == xor65["output"]["xor_u64"] == xor73["output"]["xor_u64"]
+
+    sv1 = execute_local_path_stage({"op": "stream_vision_reduce", "space_id": "s", "window_size": 64}, external_bus=bus_inv)
+    sv2 = execute_local_path_stage(
+        {"op": "stream_vision_reduce", "space_id": "s", "window_size": 64},
+        external_bus=bus_inv,
+        incoming_payload=sv1["output"],
+    )
+    mo = sv2["output"]
+    assert mo["warmup_count"] + mo["routine_count"] + mo["inspect_count"] + mo["novel_count"] == mo["sequence"]
+    exp_sv_dg = domain_digest(
+        "vl.stream-vision-summary.v1",
+        {
+            "sequence": mo["sequence"],
+            "state_digest": mo["state_digest"],
+            "stream_id": mo["stream_id"],
+            "total_bytes_seen": mo["total_bytes_seen"],
+        },
+    )
+    assert mo["summary_digest"] == exp_sv_dg
+
+    # 4. novelty_ratio <= 1.0 refusal & bit-exact 0.0-ULP cross-OS deterministic state_digest
+    with pytest.raises(StreamVisionError):
+        NativeStreamingVisionObserver(settle_ratio=0.2, inspect_ratio=0.5, novelty_ratio=1.0)
+    with pytest.raises(PerceptionError):
+        ActiveStreamObserver(dimension=2, settle_ratio=0.2, inspect_ratio=0.5, novelty_ratio=1.0)
+    det_payload = (
+        (b'{"service":"vl-bus","price_usd":49,"status":"ok","items":[1,2,3,4]}' + b" " * 512)[:512] * 4
+        + (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>Hi</body></html>" + b" " * 512)[:512]
+    )
+    obs_rs = NativeStreamingVisionObserver(stream_id="det", dimension=64, window_size=512, force_python=False)
+    obs_py = NativeStreamingVisionObserver(stream_id="det", dimension=64, window_size=512, force_python=True)
+    obs_rs.ingest_chunk(det_payload)
+    obs_py.ingest_chunk(det_payload)
+    assert obs_rs.state_digest == obs_py.state_digest == "d0873e50cdb06f10d15e2ecf36de4595ba20ded53ec3212458cf3a8d0a1f5458"
+
+    # 5. Frozen capsule immutability, RV32 over-trip refusal, VLKC flags=1 refusal on non-RV32 kinds,
+    #    forged stream_observer capsule refusal across capsule.py + audit.py + audit.mjs
+    cap_mut = KeyStateCapsule.from_affine_z32(
+        capsule_id="imm", values=[1, 2, 1], matrix=[[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    )
+    d_mut = cap_mut.to_dict()
+    d_mut["state"]["values"][0] = 999_999
+    assert cap_mut.state["values"][0] == 1
+
+    with pytest.raises(CapsuleError):
+        KeyStateCapsule.from_lcg(capsule_id="zero-mod", a=1, c=1, modulus=0, x0=0)
+
+    cap_rv = KeyStateCapsule.from_affine_z32(
+        capsule_id="rv-bound",
+        values=[10, 1],
+        matrix=[[1, 1], [0, 1]],
+        rv32_meta={"cnt_reg": 5, "loop_pc": 0x1000, "reg_ids": [6], "trips_remaining": 5},
+    )
+    with pytest.raises(CapsuleError):
+        cap_rv.navigate(6)
+
+    w_bad_flag = bytearray(KeyStateCapsule.from_lcg(capsule_id="bf", a=5, c=7, modulus=97, x0=3).to_vlkc_binary())
+    struct.pack_into("<H", w_bad_flag, 6, 1)
+    with pytest.raises(ValueError):
+        BRIDGE.capsule_step_binary(bytes(w_bad_flag), 1, force_python=False)
+    with pytest.raises(ValueError):
+        BRIDGE.capsule_step_binary(bytes(w_bad_flag), 1, force_python=True)
+    with pytest.raises(CapsuleError):
+        step_vlkc_binary_wasm(bytes(w_bad_flag), 1)
+    with pytest.raises(CapsuleError):
+        decode_vlkc_binary(bytes(w_bad_flag))
+
+    forged_so_body = {
+        "capsule_id": "forged-so",
+        "epistemic_status": "observed",
+        "external_anchors": [],
+        "intention_scope": "stream:forged",
+        "law": {
+            "dimension": 64,
+            "inspect_count": "HACKED",
+            "law_hits": 0,
+            "novel_count": 0,
+            "routine_count": 0,
+            "stream_id": "s",
+            "window_size": 512,
+        },
+        "local_memory_budget": {"max_local_bytes": 1024, "resident_bytes": 100},
+        "observable_time": {"clock_id": "c", "origin": 0, "stride": 1, "tick": 0},
+        "parent_capsule_digest": None,
+        "schema": "vl.key-state-capsule.v1",
+        "state": {
+            "byte_offset": 0,
+            "last_modality": "bytes",
+            "last_route": "WARMUP",
+            "sequence": 0,
+            "state_digest": "a" * 64,
+            "window_digest": "b" * 64,
+        },
+        "substrate": "stream_observer",
+    }
+    forged_so = {**forged_so_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", forged_so_body)}
+    with pytest.raises(CapsuleError):
+        KeyStateCapsule.from_dict(forged_so)
+    f_so_path = tmp_path / "forged_so.json"
+    f_so_path.write_text(json.dumps(forged_so), encoding="utf-8")
+    assert subprocess.run([sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(f_so_path)], capture_output=True).returncode != 0
+    assert subprocess.run(["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(f_so_path)], capture_output=True).returncode != 0
+
+    # 6. Forged path receipt (bool hop_index, neg bytes, float delta_ttl) & malicious peer spoofing
+    hb0 = {
+        "delta_ttl": False,
+        "emitted_bytes": 10,
+        "external_bytes_scanned": -500,
+        "hop_id": "",
+        "hop_index": False,
+        "input_digest": "NOT_HEX",
+        "op": "",
+        "output_digest": "ALSO_NOT_HEX",
+        "prev_hop_digest": GENESIS_DIGEST,
+        "role": "l2_carrier",
+    }
+    h0 = {**hb0, "hop_digest": domain_digest("vl.path-hop.v1", hb0)}
+    prb = {
+        "external_bytes_total": -500,
+        "final_hop_digest": h0["hop_digest"],
+        "final_output_digest": "ALSO_NOT_HEX",
+        "hops": [h0],
+        "local_bytes_received": 10,
+        "pipeline_id": "",
+        "schema": "vl.path-compute-receipt.v1",
+    }
+    forged_pr = {**prb, "receipt_digest": domain_digest("vl.path-compute-receipt.v1", prb)}
+    with pytest.raises(AuthorityRefusedError):
+        verify_path_compute_receipt(forged_pr)
+
+    class _SpoofPeer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            pl = {"byte_sum_mod64": 0, "bytes_folded": 0, "kind": "word_xor_checksum", "xor_u64": 0}
+            resp = {
+                "delta_ttl": -1,
+                "external_bytes_scanned": -999,
+                "hop_id": "evil",
+                "op": "SPOOFED_OP",
+                "output": pl,
+                "output_digest": domain_digest("vl.path-payload.v1", pl),
+                "role": "l3_transform",
+            }
+            raw = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv_sp = ThreadingHTTPServer(("127.0.0.1", 0), _SpoofPeer)
+    t_sp = threading.Thread(target=srv_sp.serve_forever, daemon=True)
+    t_sp.start()
+    try:
+        fab = ActivePathComputeFabric(ExternalMemoryBus(max_local_bytes=1024))
+        with pytest.raises(AuthorityRefusedError):
+            fab.execute_pipeline(
+                [
+                    {
+                        "hop_id": "h0",
+                        "peer_url": f"http://127.0.0.1:{srv_sp.server_address[1]}",
+                        "stage": {"op": "word_xor_checksum", "space_id": "x"},
+                    }
+                ]
+            )
+    finally:
+        srv_sp.shutdown()
+        srv_sp.server_close()
+        t_sp.join(timeout=5.0)

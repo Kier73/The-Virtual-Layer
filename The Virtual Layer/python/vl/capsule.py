@@ -16,6 +16,7 @@ native Rust (`vl-core`), pure Python, C11 (`rv32_boot`), and zero-import WebAsse
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -45,6 +46,10 @@ _UINT_DEC_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,20})\Z")
 _VALID_ANCHOR_SCOPES: frozenset[str] = frozenset(
     {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
 )
+_VALID_STREAM_MODALITIES: frozenset[str] = frozenset(
+    {"bytes", "text", "json", "html", "table", "http", "rv32_code"}
+)
+_VALID_STREAM_ROUTES: frozenset[str] = frozenset({"WARMUP", "ROUTINE", "INSPECT", "NOVEL"})
 _JUMPABLE_SUBSTRATES: frozenset[str] = frozenset(
     {
         "lcg_mod",
@@ -239,18 +244,22 @@ def _validate_substrate_state_law(
                 if not (0 <= imv <= _MASK32):
                     raise CapsuleError("affine_z32 matrix entries must be uint32.")
         if substrate == "rv32_block_z32":
+            if dim < 2:
+                raise CapsuleError("rv32_block_z32 requires dim >= 2 (at least one register plus homogeneous 1).")
             cnt_reg = _req_non_bool_int(state["cnt_reg"], "state.cnt_reg")
             loop_pc = _req_non_bool_int(state["loop_pc"], "state.loop_pc")
-            trips = _req_non_bool_int(state["trips_remaining"], "state.trips_remaining")
+            trips = _req_safe_int(state["trips_remaining"], "state.trips_remaining")
             reg_ids = state["reg_ids"]
             if not (1 <= cnt_reg <= 31) or not (0 <= loop_pc <= _MASK32) or trips < 0:
                 raise CapsuleError("Invalid rv32_block_z32 metadata.")
             if not isinstance(reg_ids, list) or len(reg_ids) != dim - 1:
                 raise CapsuleError("rv32_block_z32 reg_ids must have length dim - 1.")
+            seen_rids: set[int] = set()
             for rid in reg_ids:
                 irid = _req_non_bool_int(rid, "reg_ids[]")
-                if not (1 <= irid <= 31):
-                    raise CapsuleError("Invalid RV32 register id.")
+                if not (1 <= irid <= 31) or irid in seen_rids:
+                    raise CapsuleError("Invalid or duplicate RV32 register id.")
+                seen_rids.add(irid)
             if vals[-1] != 1:
                 raise CapsuleError("rv32_block_z32 homogeneous coordinate values[-1] must equal 1.")
     elif substrate in ("gf2_affine", "rv32_block_gf2"):
@@ -283,39 +292,63 @@ def _validate_substrate_state_law(
         if substrate == "rv32_block_gf2":
             cnt_reg = _req_non_bool_int(state["cnt_reg"], "state.cnt_reg")
             loop_pc = _req_non_bool_int(state["loop_pc"], "state.loop_pc")
-            trips = _req_non_bool_int(state["trips_remaining"], "state.trips_remaining")
+            trips = _req_safe_int(state["trips_remaining"], "state.trips_remaining")
             reg_ids = state["reg_ids"]
             if not (1 <= cnt_reg <= 31) or not (0 <= loop_pc <= _MASK32) or trips < 0:
                 raise CapsuleError("Invalid rv32_block_gf2 metadata.")
             if not isinstance(reg_ids, list) or not (1 <= len(reg_ids) <= 4):
                 raise CapsuleError("rv32_block_gf2 reg_ids must have 1..4 entries.")
+            if len(reg_ids) * 32 > 64 * n_words:
+                raise CapsuleError("rv32_block_gf2 reg_ids bit-width exceeds 64 * n_words.")
+            seen_rids_gf2: set[int] = set()
             for rid in reg_ids:
                 irid = _req_non_bool_int(rid, "reg_ids[]")
-                if not (1 <= irid <= 31):
-                    raise CapsuleError("Invalid RV32 register id.")
+                if not (1 <= irid <= 31) or irid in seen_rids_gf2:
+                    raise CapsuleError("Invalid or duplicate RV32 register id.")
+                seen_rids_gf2.add(irid)
     elif substrate == "stream_observer":
         req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
         req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
         if set(state.keys()) != req_s or set(law.keys()) != req_l:
             raise CapsuleError("Malformed stream_observer state or law keys.")
-        _req_safe_int(state["byte_offset"], "state.byte_offset")
-        _req_safe_int(state["sequence"], "state.sequence")
+        boff = _req_safe_int(state["byte_offset"], "state.byte_offset")
+        seq = _req_safe_int(state["sequence"], "state.sequence")
+        if boff < 0 or seq < 0:
+            raise CapsuleError("stream_observer byte_offset and sequence must be >= 0.")
+        if type(state["last_modality"]) is not str or state["last_modality"] not in _VALID_STREAM_MODALITIES:
+            raise CapsuleError(f"Unsupported stream_observer last_modality {state['last_modality']!r}.")
+        if type(state["last_route"]) is not str or state["last_route"] not in _VALID_STREAM_ROUTES:
+            raise CapsuleError(f"Unsupported stream_observer last_route {state['last_route']!r}.")
         _req_hex64(state["state_digest"], "state.state_digest")
         _req_hex64(state["window_digest"], "state.window_digest")
+        if type(law["stream_id"]) is not str or not law["stream_id"].strip():
+            raise CapsuleError("stream_observer law.stream_id must be a non-empty string.")
         dim = _req_safe_int(law["dimension"], "law.dimension")
         wsz = _req_safe_int(law["window_size"], "law.window_size")
-        if dim < 1 or wsz < 1:
-            raise CapsuleError("stream_observer dimension and window_size must be >= 1.")
+        if not (1 <= dim <= 1024) or wsz < 1:
+            raise CapsuleError("stream_observer requires 1 <= dimension <= 1024 and window_size >= 1.")
+        ins_c = _req_safe_int(law["inspect_count"], "law.inspect_count")
+        law_h = _req_safe_int(law["law_hits"], "law.law_hits")
+        nov_c = _req_safe_int(law["novel_count"], "law.novel_count")
+        rou_c = _req_safe_int(law["routine_count"], "law.routine_count")
+        if ins_c < 0 or law_h < 0 or nov_c < 0 or rou_c < 0:
+            raise CapsuleError("stream_observer counters must be >= 0.")
+        if rou_c + ins_c + nov_c > seq or law_h > seq:
+            raise CapsuleError("stream_observer counters cannot exceed sequence.")
     elif substrate == "external_window":
         req_s = {"length", "offset", "space_id", "window_sha256"}
         req_l = {"locator", "total_external_bytes"}
         if set(state.keys()) != req_s or set(law.keys()) != req_l:
             raise CapsuleError("Malformed external_window state or law keys.")
+        if type(state["space_id"]) is not str or not state["space_id"].strip():
+            raise CapsuleError("external_window state.space_id must be a non-empty string.")
+        if type(law["locator"]) is not str or not law["locator"].strip():
+            raise CapsuleError("external_window law.locator must be a non-empty string.")
         off = _req_safe_int(state["offset"], "state.offset")
         ln = _req_safe_int(state["length"], "state.length")
         tot = _req_safe_int(law["total_external_bytes"], "law.total_external_bytes")
         _req_hex64(state["window_sha256"], "state.window_sha256")
-        if off < 0 or ln < 0 or off + ln > tot:
+        if off < 0 or ln < 0 or tot < 0 or off + ln > tot:
             raise CapsuleError("external_window bounds exceed total_external_bytes.")
     elif substrate == "procedural_operator":
         req_s = {"position", "state_digest"}
@@ -332,6 +365,10 @@ def _validate_substrate_state_law(
         pos = _req_safe_int(state["position"], "state.position")
         if pos < 0:
             raise CapsuleError("procedural_operator position must be >= 0.")
+        if type(law["model_id"]) is not str or not law["model_id"].strip():
+            raise CapsuleError("procedural_operator law.model_id must be a non-empty string.")
+        if type(law["synthesis_mode"]) is not str or not law["synthesis_mode"].strip():
+            raise CapsuleError("procedural_operator law.synthesis_mode must be a non-empty string.")
         _req_hex64(state["state_digest"], "state.state_digest")
         _req_hex64(law["genome_digest"], "law.genome_digest")
         num = _req_safe_int(law["compression_ratio_num"], "law.compression_ratio_num")
@@ -383,8 +420,8 @@ class KeyStateCapsule:
         ot_clean = _validate_observable_time(self.observable_time)
         if not isinstance(self.state, Mapping) or not isinstance(self.law, Mapping):
             raise CapsuleError("state and law must be JSON objects.")
-        st_clean = dict(self.state)
-        law_clean = dict(self.law)
+        st_clean = copy.deepcopy(dict(self.state))
+        law_clean = copy.deepcopy(dict(self.law))
         _validate_substrate_state_law(self.substrate, self.epistemic_status, st_clean, law_clean)
         anchors_clean = tuple(self.external_anchors)
         for anc in anchors_clean:
@@ -414,12 +451,12 @@ class KeyStateCapsule:
             "epistemic_status": self.epistemic_status,
             "external_anchors": [a.to_dict() for a in self.external_anchors],
             "intention_scope": self.intention_scope,
-            "law": dict(self.law),
+            "law": copy.deepcopy(dict(self.law)),
             "local_memory_budget": self.local_memory_budget.to_dict(),
             "observable_time": dict(self.observable_time),
             "parent_capsule_digest": self.parent_capsule_digest,
             "schema": CAPSULE_SCHEMA,
-            "state": dict(self.state),
+            "state": copy.deepcopy(dict(self.state)),
             "substrate": self.substrate,
         }
 
@@ -495,6 +532,12 @@ class KeyStateCapsule:
             raise CapsuleError(
                 f"Substrate {self.substrate!r} is an observation/anchor capsule and cannot execute algebraic jumps directly."
             )
+        if self.substrate in ("rv32_block_z32", "rv32_block_gf2"):
+            rem_trips = int(self.state["trips_remaining"])
+            if delta < 0 or delta > rem_trips:
+                raise CapsuleError(
+                    f"RV32 loop capsule step delta_steps={delta} exceeds valid [0, trips_remaining={rem_trips}] exit bound."
+                )
         interp = interpreter.strip().lower()
         if interp not in ("auto", "rust", "python", "wasm"):
             raise CapsuleError(f"Unsupported interpreter {interpreter!r}.")
@@ -582,17 +625,23 @@ class KeyStateCapsule:
         external_anchors: Sequence[ExternalSpaceAnchor] = (),
         max_local_bytes: int = 4096,
     ) -> KeyStateCapsule:
+        a_i = _req_non_bool_int(a, "a")
+        c_i = _req_non_bool_int(c, "c")
+        m_i = _req_non_bool_int(modulus, "modulus")
+        x_i = _req_non_bool_int(x0, "x0")
+        if not (2 <= m_i <= _U64_MAX):
+            raise CapsuleError("lcg_mod requires 2 <= modulus <= 2^64 - 1.")
         return cls(
             capsule_id=capsule_id,
             substrate="lcg_mod",
             epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
             observable_time={"clock_id": clock_id, "origin": origin, "stride": stride, "tick": tick},
             intention_scope=intention_scope,
-            state={"x_dec": str(int(x0) % int(modulus))},
+            state={"x_dec": str(x_i % m_i)},
             law={
-                "a_dec": str(int(a) % int(modulus)),
-                "c_dec": str(int(c) % int(modulus)),
-                "modulus_dec": str(int(modulus)),
+                "a_dec": str(a_i % m_i),
+                "c_dec": str(c_i % m_i),
+                "modulus_dec": str(m_i),
             },
             external_anchors=tuple(external_anchors),
             local_memory_budget=LocalMemoryBudget(max_local_bytes=max_local_bytes, resident_bytes=96),
@@ -881,6 +930,8 @@ def decode_vlkc_binary(raw: bytes | bytearray) -> dict[str, Any]:
         raise CapsuleError("Invalid VLKC magic or version.")
     if (flags & ~1) != 0:
         raise CapsuleError(f"Invalid VLKC flags {flags}.")
+    if (flags & 1) != 0 and kind not in (VLKC_KIND_AFFINE_Z32, VLKC_KIND_GF2_AFFINE):
+        raise CapsuleError("VLKC flags bit 0 (RV32 block) is only valid on kinds 3 and 4.")
     if stride == 0 or (tick - origin) % stride != 0:
         raise CapsuleError("VLKC Observable Time header violates (origin, stride) frame.")
 
