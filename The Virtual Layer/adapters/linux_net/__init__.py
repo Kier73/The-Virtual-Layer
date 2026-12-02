@@ -11,6 +11,7 @@ r"""Linux Kernel Network-Path Computation Substrates (`adapters/linux_net`):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import ExitStack
 import ctypes
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ import socket
 import struct
 import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any
 
 from vl.canonical import domain_digest
 from vl.law import CertifiedLaw, certify_sequence_law
@@ -70,7 +71,10 @@ def compile_truth_table_cbpf(values: tuple[int, ...], width: int) -> tuple[list[
     if any(type(v) is not int or not (0 <= v < (1 << width)) for v in values):
         raise ValueError("Truth table output outside [0, 2^width).")
     packed = sum(v << (i * width) for i, v in enumerate(values))
-    net_u32 = lambda off: (_SKF_NET_OFF + off) & 0xFFFF_FFFF
+
+    def net_u32(off: int) -> int:
+        return (_SKF_NET_OFF + off) & 0xFFFF_FFFF
+
     selector = [
         (0x30, 0, 0, net_u32(19)),         # ld [net + 19] (low byte of dest IPv4 127.18.0.x)
         (0x24, 0, 0, width),               # mul #width
@@ -135,7 +139,7 @@ class KernelTruthTable:
             self._stack.close()
             raise
 
-    def __enter__(self) -> "KernelTruthTable":
+    def __enter__(self) -> KernelTruthTable:
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -182,7 +186,10 @@ def synthesize_full_adder_from_kernel_nand() -> tuple[int, ...]:
     """Derive 3-input full adder truth table `(sum | (carry << 1))` from 72 live Linux kernel NAND UDP probes."""
     with KernelTruthTable((1, 1, 1, 0), width=1) as nand:
         nand.verify_kernel_refusal_controls()
-        g = lambda a, b: nand.observe((a & 1) | ((b & 1) << 1))
+
+        def g(a: int, b: int) -> int:
+            return nand.observe((a & 1) | ((b & 1) << 1))
+
         table: list[int] = []
         for x in range(8):
             a, b, cin = x & 1, (x >> 1) & 1, (x >> 2) & 1
@@ -330,13 +337,13 @@ def probe_linux_net_capabilities() -> dict[str, Any]:
     try:
         with KernelTruthTable((1, 0), width=1) as kt:
             cbpf_ok = kt.observe(0) == 1 and kt.observe(1) == 0
-    except Exception:
+    except (OSError, LinuxNetRefusedError, ValueError):
         cbpf_ok = False
 
     ttl_ok = False
     try:
         ttl_ok = observe_loopback_ip_ttl(47) == 47
-    except Exception:
+    except (OSError, LinuxNetRefusedError, ValueError):
         ttl_ok = False
 
     netns_ok = False
