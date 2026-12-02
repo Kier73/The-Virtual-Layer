@@ -111,6 +111,15 @@ from vl.perception import (
     select_attention_targets,
 )
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
+from vl.stream_vision import (
+    LAW_FLAG_NAMES,
+    MODALITY_NAMES,
+    ROUTE_NAMES,
+    NativeStreamingVisionObserver,
+    StreamVisionBatchReport,
+    StreamVisionError,
+    benchmark_streaming_vision,
+)
 from vl.vi_protocol import (
     CenteredGramRelationalSketch,
     CognitiveSubstrate,
@@ -417,4 +426,11 @@ __all__ = [
     "step_vlkc_binary_wasm",
     "verify_cross_interpreter_parity",
     "verify_key_state_capsule",
+    "LAW_FLAG_NAMES",
+    "MODALITY_NAMES",
+    "NativeStreamingVisionObserver",
+    "ROUTE_NAMES",
+    "StreamVisionBatchReport",
+    "StreamVisionError",
+    "benchmark_streaming_vision",
 ]
