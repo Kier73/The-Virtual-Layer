@@ -29,10 +29,13 @@ from fractions import Fraction
 import http.client
 import json
 import math
+import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -568,6 +571,332 @@ class PeerDaemonSpaceMount:
         if len(raw) != length or sha256_hex(raw) != str(doc["sha256"]):
             raise AuthorityRefusedError("PeerDaemonSpaceMount SHA-256 or length verification failed!")
         return raw
+
+
+class LiveStreamSpaceMount:
+    r"""Bounded circular-ring `ExternalSpaceMount` over a live non-seekable byte stream
+    (OS subprocess `stdout`, IPC pipe, or live TCP socket).
+
+    Bounded-RAM Invariant:
+    $$\tau(t) = \texttt{total\_bytes}(t) = \sum_{k=1}^{t} |\Delta b_k|, \qquad
+      \texttt{retained\_bytes}(t) \le \texttt{ring\_capacity\_bytes} \ll \tau(t).$$
+    Reads inside the live tail $[\tau(t) - \texttt{retained\_bytes}(t),\, \tau(t))$ succeed in
+    $O(\text{length})$; reads of evicted historical bytes fail closed with `ExternalBusError`.
+    """
+
+    def __init__(
+        self,
+        space_id: str,
+        reader: Callable[[int], bytes | None],
+        *,
+        ring_capacity_bytes: int = 16_384,
+        locator: str | None = None,
+        closer: Callable[[], None] | None = None,
+    ) -> None:
+        if not isinstance(space_id, str) or not space_id.strip():
+            raise ExternalBusError("LiveStreamSpaceMount space_id must be a non-empty string.")
+        cap = _req_non_bool_int(ring_capacity_bytes, "ring_capacity_bytes", lo=64)
+        self._space_id = space_id
+        self._reader = reader
+        self._closer = closer
+        self._locator = locator or f"stream://{space_id}"
+        self._cap = cap
+        self._ring = bytearray(cap)
+        self._write_pos: int = 0
+        self._retained: int = 0
+        self._peak_retained: int = 0
+        self._total_bytes: int = 0
+        self._chunks_pumped: int = 0
+        self._eof: bool = False
+        self._closed: bool = False
+        self._lock = threading.RLock()
+
+    @property
+    def space_id(self) -> str:
+        return self._space_id
+
+    @property
+    def locator(self) -> str:
+        return self._locator
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    @property
+    def ring_capacity_bytes(self) -> int:
+        return self._cap
+
+    @property
+    def retained_bytes(self) -> int:
+        with self._lock:
+            return self._retained
+
+    @property
+    def peak_retained_bytes(self) -> int:
+        with self._lock:
+            return self._peak_retained
+
+    @property
+    def ring_start_offset(self) -> int:
+        with self._lock:
+            return self._total_bytes - self._retained
+
+    @property
+    def eof(self) -> bool:
+        with self._lock:
+            return self._eof
+
+    def _append_bytes_locked(self, data: bytes | bytearray | memoryview) -> int:
+        mv = memoryview(data)
+        n = len(mv)
+        if n == 0:
+            return self._total_bytes
+        start_off = self._total_bytes
+        cap = self._cap
+        if n >= cap:
+            self._ring[:] = mv[n - cap :]
+            self._write_pos = 0
+            self._retained = cap
+        else:
+            first = min(n, cap - self._write_pos)
+            self._ring[self._write_pos : self._write_pos + first] = mv[:first]
+            rem = n - first
+            if rem > 0:
+                self._ring[:rem] = mv[first:]
+            self._write_pos = (self._write_pos + n) % cap
+            self._retained = min(cap, self._retained + n)
+        self._peak_retained = max(self._peak_retained, self._retained)
+        self._total_bytes += n
+        self._chunks_pumped += 1
+        return start_off
+
+    def push_chunk(self, chunk: bytes | bytearray | memoryview) -> tuple[int, int]:
+        """Manually push externally-received live bytes into the bounded ring."""
+        with self._lock:
+            raw = bytes(chunk)
+            start_off = self._append_bytes_locked(raw)
+            return start_off, len(raw)
+
+    def pump_once(self, max_bytes: int = 4096) -> tuple[int, bytes]:
+        """Pull ONE bounded chunk from the live stream source into the circular ring.
+
+        A reader return of `None` signals a temporary poll timeout (stream still open);
+        `b""` signals clean EOF.
+        """
+        req = _req_non_bool_int(max_bytes, "max_bytes", lo=1)
+        with self._lock:
+            if self._eof or self._closed:
+                return self._total_bytes, b""
+        raw = self._reader(req)
+        if raw is None:
+            with self._lock:
+                return self._total_bytes, b""
+        chunk = bytes(raw)
+        with self._lock:
+            if not chunk:
+                self._eof = True
+                return self._total_bytes, b""
+            start_off = self._append_bytes_locked(chunk)
+            return start_off, chunk
+
+    def read_raw_window(self, offset: int, length: int) -> bytes:
+        with self._lock:
+            if offset < 0 or length < 0:
+                raise ExternalBusError("LiveStreamSpaceMount offset and length must be >= 0.")
+            if offset + length > self._total_bytes:
+                raise ExternalBusError(
+                    f"Requested live stream range [{offset}, {offset + length}) exceeds head {self._total_bytes}."
+                )
+            if length == 0:
+                return b""
+            ring_start = self._total_bytes - self._retained
+            if offset < ring_start:
+                raise ExternalBusError(
+                    f"Requested offset {offset} was evicted from bounded live ring "
+                    f"[{ring_start}, {self._total_bytes}) (capacity={self._cap} B)."
+                )
+            cap = self._cap
+            oldest_pos = (self._write_pos - self._retained) % cap
+            rel = offset - ring_start
+            start_pos = (oldest_pos + rel) % cap
+            first = min(length, cap - start_pos)
+            if first == length:
+                return bytes(self._ring[start_pos : start_pos + first])
+            rem = length - first
+            return bytes(self._ring[start_pos:]) + bytes(self._ring[:rem])
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._eof = True
+            closer = self._closer
+        if closer is not None:
+            closer()
+
+    def __enter__(self) -> LiveStreamSpaceMount:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class SubprocessStreamSpaceMount(LiveStreamSpaceMount):
+    """Mount a live OS/application child process `stdout` byte stream under bounded local RAM (`shell=False`)."""
+
+    def __init__(
+        self,
+        space_id: str,
+        args: Sequence[str],
+        *,
+        ring_capacity_bytes: int = 16_384,
+        cwd: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        cmd = [str(a) for a in args]
+        if not cmd or not cmd[0].strip():
+            raise ExternalBusError("SubprocessStreamSpaceMount requires a non-empty command list.")
+        self._cmd = tuple(cmd)
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            cwd=(str(cwd) if cwd is not None else None),
+            env=(dict(env) if env is not None else None),
+            bufsize=0,
+            shell=False,
+        )
+        assert self._proc.stdout is not None
+        self._stdout = self._proc.stdout
+        self._returncode: int | None = None
+
+        def _read_pipe(n: int) -> bytes:
+            try:
+                if os.name == "posix":
+                    return os.read(self._stdout.fileno(), n)
+                read1 = getattr(self._stdout, "read1", None)
+                if callable(read1):
+                    return bytes(read1(n))
+                return bytes(self._stdout.read(n))
+            except ValueError:
+                return b""
+
+        def _close_proc() -> None:
+            try:
+                self._stdout.close()
+            except OSError:
+                pass
+            if self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+                except OSError:
+                    pass
+            self._returncode = self._proc.poll()
+
+        super().__init__(
+            space_id=space_id,
+            reader=_read_pipe,
+            ring_capacity_bytes=ring_capacity_bytes,
+            locator=f"proc://{Path(cmd[0]).name}#pid={self._proc.pid}",
+            closer=_close_proc,
+        )
+
+    @property
+    def pid(self) -> int:
+        return int(self._proc.pid)
+
+    @property
+    def returncode(self) -> int | None:
+        rc = self._proc.poll()
+        if rc is not None:
+            self._returncode = rc
+        return self._returncode
+
+
+class SocketStreamSpaceMount(LiveStreamSpaceMount):
+    """Mount a live TCP/IPC stream socket under bounded local RAM with post-DNS IP-pinning SSRF guard."""
+
+    def __init__(
+        self,
+        space_id: str,
+        sock: socket.socket,
+        *,
+        ring_capacity_bytes: int = 16_384,
+        locator: str | None = None,
+        timeout_seconds: float = 5.0,
+        close_socket: bool = True,
+    ) -> None:
+        self._sock = sock
+        self._sock.settimeout(float(timeout_seconds))
+
+        def _read_sock(n: int) -> bytes | None:
+            try:
+                return self._sock.recv(n)
+            except TimeoutError:
+                return None
+            except OSError:
+                return b""
+
+        def _close_sock() -> None:
+            if not close_socket:
+                return
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+        super().__init__(
+            space_id=space_id,
+            reader=_read_sock,
+            ring_capacity_bytes=ring_capacity_bytes,
+            locator=locator or f"tcp://{space_id}",
+            closer=_close_sock,
+        )
+
+    @classmethod
+    def connect(
+        cls,
+        space_id: str,
+        host: str,
+        port: int,
+        *,
+        allowed_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
+        ring_capacity_bytes: int = 16_384,
+        timeout_seconds: float = 5.0,
+        resolver: Callable[..., list[Any]] | None = None,
+        allow_private_dns_ips: bool = False,
+    ) -> SocketStreamSpaceMount:
+        """Connect to a live TCP byte stream through zero-TOCTOU post-DNS IP-pinning."""
+        host_s = str(host).strip()
+        port_i = _req_non_bool_int(port, "port", lo=1, hi=65535)
+        host_fmt = f"[{host_s}]" if ":" in host_s else host_s
+        pin = resolve_and_pin_url(
+            f"http://{host_fmt}:{port_i}/",
+            allowed_hosts=allowed_hosts,
+            resolver=resolver,
+            allow_private_dns_ips=allow_private_dns_ips,
+        )
+        sock = socket.create_connection((pin.pinned_ip, pin.port), timeout=float(timeout_seconds))
+        return cls(
+            space_id=space_id,
+            sock=sock,
+            ring_capacity_bytes=ring_capacity_bytes,
+            locator=f"tcp://{pin.host_header}",
+            timeout_seconds=timeout_seconds,
+            close_socket=True,
+        )
 
 
 # ============================================================================

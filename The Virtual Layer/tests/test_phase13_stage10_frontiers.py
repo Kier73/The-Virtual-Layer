@@ -13,8 +13,10 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import pytest
@@ -25,12 +27,16 @@ from vl.capsule import ExternalSpaceAnchor, KeyStateCapsule, verify_cross_interp
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.external_bus import (
     ActivePathComputeFabric,
+    ExternalBusError,
     ExternalMemoryBus,
     HttpRangeSpaceMount,
     PeerDaemonSpaceMount,
     ProceduralExternalSpaceMount,
+    SocketStreamSpaceMount,
+    SubprocessStreamSpaceMount,
 )
 from vl.net_guard import pinned_http_request, resolve_and_pin_url
+from vl.stream_vision import LiveStreamCapsuleLifter, NativeStreamingVisionObserver
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -793,4 +799,183 @@ def test_m102_browser_executable_zero_import_wasm_and_auditor(tmp_path: Path) ->
                 browser.close()
     finally:
         srv.stop()
+
+
+def test_m103_live_subprocess_and_socket_stream_mounting_with_realtime_capsule_lifting(tmp_path: Path) -> None:
+    """Verify real OS subprocess `stdout` + live TCP socket mounting under strict bounded RAM
+    and real-time lifting + honest regime-shift falsification into `vl.key-state-capsule.v1`."""
+    # 1. Real OS subprocess streaming > 1 MiB of NDJSON telemetry across TWO distinct algebraic regimes
+    #    plus an adversarial oversized (>2 KiB) non-JSON line testing bounded framer RAM safety!
+    child_code = (
+        "import sys\n"
+        "w = sys.stdout.buffer.write\n"
+        "x = 1337\n"
+        "buf = []\n"
+        "for i in range(15000):\n"
+        "    buf.append(f'{{\"svc\":\"os-mon\",\"state\":{x},\"pad\":\"0123456789abcdef0123456789abcdef\"}}\\n'.encode())\n"
+        "    x = (1664525 * x + 1013904223) & 0xFFFFFFFF\n"
+        "    if len(buf) >= 256:\n"
+        "        w(b''.join(buf)); buf.clear()\n"
+        "if buf:\n"
+        "    w(b''.join(buf)); buf.clear()\n"
+        "# Adversarial oversized line (> 2048 B) must be discarded cleanly without breaching local RAM cap\n"
+        "w(b'{\"junk\":\"' + b'Z' * 3000 + b'\"}\\n')\n"
+        "# Abrupt regime shift to pure stride +7919 mod 2^32 (must falsify LCG ground and re-lift!)\n"
+        "y = 900001\n"
+        "for i in range(5000):\n"
+        "    buf.append(f'{{\"svc\":\"os-mon\",\"state\":{y},\"pad\":\"0123456789abcdef0123456789abcdef\"}}\\n'.encode())\n"
+        "    y = (y + 7919) & 0xFFFFFFFF\n"
+        "    if len(buf) >= 256:\n"
+        "        w(b''.join(buf)); buf.clear()\n"
+        "if buf:\n"
+        "    w(b''.join(buf))\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    bus = ExternalMemoryBus(max_local_bytes=16_384)
+    obs = NativeStreamingVisionObserver(
+        stream_id="live.subproc.osmon",
+        dimension=64,
+        window_size=512,
+        max_local_bytes=12_288,
+    )
+    with SubprocessStreamSpaceMount(
+        "live.subproc.osmon",
+        [sys.executable, "-u", "-c", child_code],
+        ring_capacity_bytes=8_192,
+    ) as proc_mount:
+        lifter = LiveStreamCapsuleLifter(
+            proc_mount,
+            bus=bus,
+            observer=obs,
+            frame_mode="ndjson",
+            state_fields=("state",),
+            cert_window=4,
+            max_record_bytes=1024,
+            max_local_bytes=32_768,
+        )
+        rep = lifter.pump_until_eof(chunk_bytes=4096)
+
+        # Strict bounded-RAM & live ring eviction verification (> 1 MiB streamed, <= 32 KiB local!)
+        assert rep["eof"] is True
+        assert rep["bytes_streamed"] > 1_000_000
+        assert rep["peak_ring_bytes"] <= 8_192
+        assert rep["peak_total_local_bytes"] <= 32_768
+        assert rep["local_memory_ratio"] < 0.035
+
+        # Evicted historical byte offset MUST fail closed; live tail window MUST read cleanly via ExternalMemoryBus!
+        with pytest.raises(ExternalBusError):
+            bus.read_window("live.subproc.osmon", 0, 64)
+        tail_off = proc_mount.total_bytes - 128
+        tail_raw, tail_rec = bus.read_window("live.subproc.osmon", tail_off, 128, bypass_cache=True)
+        assert len(tail_raw) == 128 and tail_rec.offset == tail_off
+
+        # Real-time lifting: Regime 1 lifted -> ~14,990 predictions verified -> Regime shift falsified -> Regime 2 re-lifted!
+        assert rep["frames_parsed"] == 20_000
+        assert rep["total_lifts"] == 2
+        assert rep["law_falsifications"] == 1
+        assert rep["lifted_predictions_verified"] > 19_900
+
+        cap1 = KeyStateCapsule.from_dict(rep["lifted_capsules"][0])
+        cap2 = KeyStateCapsule.from_dict(rep["lifted_capsules"][1])
+        obs_cap = KeyStateCapsule.from_dict(rep["final_observer_capsule"])
+        assert cap1.substrate == "lcg_mod" and cap1.law["a_dec"] == "1664525" and cap1.law["c_dec"] == "1013904223"
+        assert cap2.substrate == "lcg_mod" and cap2.law["a_dec"] == "1" and cap2.law["c_dec"] == "7919"
+        assert len(cap1.external_anchors) == 1 and len(cap2.external_anchors) == 1
+
+        # Cross-interpreter parity (Python == Rust == zero-import WASM) + 14-schema audit.py / audit.mjs PASS!
+        assert verify_cross_interpreter_parity(cap1, 10_000)["bit_identical"] is True
+        assert verify_cross_interpreter_parity(cap2, 4_000)["bit_identical"] is True
+        for stem, cdict in (("m103_lcg1", cap1.to_dict()), ("m103_lcg2", cap2.to_dict()), ("m103_obs", obs_cap.to_dict())):
+            ap, aj = _audit_both(cdict, tmp_path, stem)
+            assert ap["capsule_digest"] == aj["capsule_digest"]
+
+    # 2. Live TCP socket streaming 512 KiB of 2-register coupled affine binary frames (`affine_z32` lift!)
+    #    First verify DNS-rebinding SSRF refusal on SocketStreamSpaceMount.connect!
+    def _rebind_res(host: str, port: int, family: int = 0, socktype: int = 0) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+    with pytest.raises(AuthorityRefusedError):
+        SocketStreamSpaceMount.connect(
+            "bad.sock",
+            "rebind.example.test",
+            9999,
+            allowed_hosts=("rebind.example.test",),
+            resolver=_rebind_res,
+        )
+
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    port = srv_sock.getsockname()[1]
+
+    n_bin_frames = 44_000  # 44,000 * 12 B = 528,000 B (> 512 KiB)
+    srv_err: list[BaseException] = []
+
+    def _stream_sender() -> None:
+        try:
+            conn, _ = srv_sock.accept()
+            with conn:
+                r0, r1 = 17, 29
+                out = bytearray()
+                for _ in range(n_bin_frames):
+                    out.extend(b"VLFR")
+                    out.extend(struct.pack("<II", r0, r1))
+                    r0 = (r0 + r1 + 3) & 0xFFFF_FFFF
+                    r1 = (r1 + 11) & 0xFFFF_FFFF
+                    if len(out) >= 16_384:
+                        conn.sendall(out)
+                        out.clear()
+                if out:
+                    conn.sendall(out)
+        except BaseException as exc:  # noqa: BLE001
+            srv_err.append(exc)
+        finally:
+            srv_sock.close()
+
+    th = threading.Thread(target=_stream_sender, daemon=True)
+    th.start()
+    bus_sock = ExternalMemoryBus(max_local_bytes=16_384)
+    obs_sock = NativeStreamingVisionObserver(
+        stream_id="live.tcp.affine",
+        dimension=64,
+        window_size=512,
+        max_local_bytes=12_288,
+    )
+    with SocketStreamSpaceMount.connect(
+        "live.tcp.affine",
+        "127.0.0.1",
+        port,
+        allowed_hosts=("127.0.0.1",),
+        ring_capacity_bytes=8_192,
+        timeout_seconds=5.0,
+    ) as sock_mount:
+        sock_lifter = LiveStreamCapsuleLifter(
+            sock_mount,
+            bus=bus_sock,
+            observer=obs_sock,
+            frame_mode="u32_le",
+            frame_dim=2,
+            frame_magic=b"VLFR",
+            cert_window=4,
+            max_record_bytes=256,
+            max_local_bytes=32_768,
+        )
+        srep = sock_lifter.pump_until_eof(chunk_bytes=4096)
+    th.join(timeout=5.0)
+    assert not srv_err
+
+    assert srep["bytes_streamed"] == n_bin_frames * 12
+    assert srep["frames_parsed"] == n_bin_frames
+    assert srep["peak_ring_bytes"] <= 8_192
+    assert srep["peak_total_local_bytes"] <= 32_768
+    assert srep["total_lifts"] == 1
+    assert srep["law_falsifications"] == 0
+    assert srep["lifted_predictions_verified"] > n_bin_frames - 20
+
+    aff_cap = KeyStateCapsule.from_dict(srep["active_law_capsule"])
+    assert aff_cap.substrate == "affine_z32"
+    assert aff_cap.law["matrix"] == [[1, 1, 3], [0, 1, 11], [0, 0, 1]]
+    assert verify_cross_interpreter_parity(aff_cap, 25_000)["bit_identical"] is True
+    ap_a, aj_a = _audit_both(aff_cap.to_dict(), tmp_path, "m103_tcp_affine")
+    assert ap_a["capsule_digest"] == aj_a["capsule_digest"]
 

@@ -16,10 +16,12 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import hashlib
+import json
 import math
+import struct
 import time
 from typing import Any
 
@@ -538,3 +540,516 @@ def benchmark_streaming_vision(
         "state_digest_bit_identical": state_dg_match,
         "windows_scanned": rep_rs.windows_scanned,
     }
+
+
+# ============================================================================
+# Real-Time Live Process / Socket Stream Pattern Lifter (`vl.key-state-capsule.v1`)
+# ============================================================================
+
+_MOD32: int = 1 << 32
+_MASK32: int = 0xFFFF_FFFF
+
+
+def _solve_lcg_mod32(samples: Sequence[int]) -> tuple[int, int] | None:
+    """Infer exact `(a, c)` mod 2^32 from consecutive samples `x_0, ..., x_{m-1}` with zero residual."""
+    if len(samples) < 4:
+        return None
+    xs = [int(v) & _MASK32 for v in samples]
+    d0 = (xs[1] - xs[0]) & _MASK32
+    d1 = (xs[2] - xs[1]) & _MASK32
+
+    candidates: list[tuple[int, int]] = []
+    if d0 == 0:
+        candidates.append((1, 0))
+    elif d0 == d1:
+        candidates.append((1, d0))
+    else:
+        v = (d0 & -d0).bit_length() - 1
+        if (d1 & ((1 << v) - 1)) != 0:
+            return None
+        u = d0 >> v
+        w = d1 >> v
+        mv = 1 << (32 - v)
+        a0 = (w * pow(u, -1, mv)) % mv
+        if v == 0:
+            c0 = (xs[1] - a0 * xs[0]) & _MASK32
+            candidates.append((a0, c0))
+        elif v <= 8:
+            for k in range(1 << v):
+                ak = (a0 + k * mv) & _MASK32
+                ck = (xs[1] - ak * xs[0]) & _MASK32
+                candidates.append((ak, ck))
+        else:
+            c0 = (xs[1] - a0 * xs[0]) & _MASK32
+            candidates.append((a0, c0))
+
+    for a, c in candidates:
+        if all(((a * xs[i] + c) & _MASK32) == xs[i + 1] for i in range(len(xs) - 1)):
+            return a, c
+    return None
+
+
+def _solve_linear_mod32(a_rows: list[list[int]], b_rows: list[list[int]]) -> list[list[int]] | None:
+    """Exact modular Gaussian elimination solving `A X ≡ B (mod 2^32)` over unit (odd) pivots."""
+    n = len(a_rows)
+    if n == 0 or len(b_rows) != n:
+        return None
+    m_cols = len(b_rows[0])
+    aug = [[v & _MASK32 for v in a_rows[i]] + [v & _MASK32 for v in b_rows[i]] for i in range(n)]
+    for col in range(n):
+        piv = -1
+        for r in range(col, n):
+            if aug[r][col] & 1:
+                piv = r
+                break
+        if piv < 0:
+            return None
+        if piv != col:
+            aug[col], aug[piv] = aug[piv], aug[col]
+        inv = pow(aug[col][col], -1, _MOD32)
+        for j in range(col, n + m_cols):
+            aug[col][j] = (aug[col][j] * inv) & _MASK32
+        for r in range(n):
+            if r == col:
+                continue
+            fac = aug[r][col]
+            if fac == 0:
+                continue
+            for j in range(col, n + m_cols):
+                aug[r][j] = (aug[r][j] - fac * aug[col][j]) & _MASK32
+    return [row[n:] for row in aug]
+
+
+def _solve_affine_z32(vectors: Sequence[tuple[int, ...]]) -> list[list[int]] | None:
+    """Infer exact homogeneous `(d+1)x(d+1)` affine transition matrix over Z/2^32Z with zero residual."""
+    if len(vectors) < 5:
+        return None
+    dim = len(vectors[0])
+    if not (2 <= dim <= 4) or len(vectors) < dim + 3:
+        return None
+    vs = [tuple(int(x) & _MASK32 for x in vec) for vec in vectors]
+    diffs = [tuple((vs[i + 1][j] - vs[i][j]) & _MASK32 for j in range(dim)) for i in range(len(vs) - 1)]
+
+    # Fast path: exact constant stride `v_{k+1} = v_k + b (mod 2^32)`
+    if all(diffs[i] == diffs[0] for i in range(1, len(diffs))):
+        mat = [[1 if r == c else 0 for c in range(dim)] + [diffs[0][r]] for r in range(dim)]
+        mat.append([0] * dim + [1])
+        return mat
+
+    # General exact modular linear system: D^T L^T ≡ (D')^T (mod 2^32)
+    a_rows = [list(diffs[k]) for k in range(dim)]
+    b_rows = [list(diffs[k + 1]) for k in range(dim)]
+    l_trans = _solve_linear_mod32(a_rows, b_rows)
+    if l_trans is None:
+        return None
+    l_mat = [[l_trans[c][r] for c in range(dim)] for r in range(dim)]
+    b_vec = [
+        (vs[1][r] - sum(l_mat[r][c] * vs[0][c] for c in range(dim))) & _MASK32
+        for r in range(dim)
+    ]
+    mat = [l_mat[r] + [b_vec[r]] for r in range(dim)]
+    mat.append([0] * dim + [1])
+
+    # Certify zero residual across EVERY transition in `vs`!
+    for i in range(len(vs) - 1):
+        hom = list(vs[i]) + [1]
+        nxt = [sum(mat[r][c] * hom[c] for c in range(dim + 1)) & _MASK32 for r in range(dim)]
+        if tuple(nxt) != vs[i + 1]:
+            return None
+    return mat
+
+
+def _step_affine_z32_vec(mat: Sequence[Sequence[int]], vec: tuple[int, ...]) -> tuple[int, ...]:
+    d = len(vec)
+    hom = list(vec) + [1]
+    return tuple(sum(mat[r][c] * hom[c] for c in range(d + 1)) & _MASK32 for r in range(d))
+
+
+class LiveStreamCapsuleLifter:
+    r"""Streams live OS subprocess `stdout` / IPC / TCP socket mounts through `NativeStreamingVisionObserver`
+    and `ExternalMemoryBus` under strict bounded local RAM, lifting recurring byte/state laws in real
+    time into certified `vl.key-state-capsule.v1` capsules and falsifying them immediately on drift.
+
+    Governing Equations:
+    $$M_{\text{local}}(t) = M_{\text{ring}}(t) + M_{\text{bus}}(t) + M_{\text{observer}}(t) + M_{\text{framer}}(t)
+      \;\le\; B_{\text{RAM}} \ll \tau(t)$$
+    $$\text{Exact zero-residual fit over } K_{\text{cert}} \text{ frames} \implies
+      \mathcal{K}_{\text{law}} \in \{\texttt{lcg\_mod},\, \texttt{affine\_z32}\} \text{ anchored to } \mathcal{E}_{\text{live}}.$$
+    """
+
+    def __init__(
+        self,
+        mount: Any,
+        *,
+        bus: Any | None = None,
+        observer: NativeStreamingVisionObserver | None = None,
+        frame_mode: str = "ndjson",
+        state_fields: Sequence[str] | None = None,
+        frame_dim: int = 1,
+        frame_magic: bytes = b"",
+        cert_window: int = 4,
+        max_record_bytes: int = 1024,
+        max_local_bytes: int = 65_536,
+    ) -> None:
+        if frame_mode not in ("ndjson", "u32_le", "none"):
+            raise StreamVisionError(f"Unsupported frame_mode {frame_mode!r}; expected 'ndjson', 'u32_le', or 'none'.")
+        if isinstance(cert_window, bool) or not isinstance(cert_window, int) or cert_window < 3:
+            raise StreamVisionError("cert_window must be an integer >= 3.")
+        if isinstance(frame_dim, bool) or not isinstance(frame_dim, int) or not (1 <= frame_dim <= 4):
+            raise StreamVisionError("frame_dim must be an integer in [1, 4].")
+        if isinstance(max_record_bytes, bool) or not isinstance(max_record_bytes, int) or max_record_bytes < 16:
+            raise StreamVisionError("max_record_bytes must be an integer >= 16.")
+
+        self.mount = mount
+        self.bus = bus
+        if self.bus is not None:
+            self.bus.mount(mount, replace=True)
+        if observer is not None:
+            self.observer = observer
+        else:
+            obs_cap = max(2048, min(max_local_bytes // 2, 16_384))
+            self.observer = NativeStreamingVisionObserver(
+                stream_id=str(mount.space_id),
+                dimension=64,
+                window_size=512,
+                max_local_bytes=obs_cap,
+            )
+        self.frame_mode = frame_mode
+        self.state_fields: tuple[str, ...] | None = tuple(state_fields) if state_fields is not None else None
+        self.frame_dim = frame_dim
+        self.frame_magic = bytes(frame_magic)
+        self.cert_window = cert_window
+        self.max_record_bytes = max_record_bytes
+        self.max_local_bytes = int(max_local_bytes)
+
+        self._carry = bytearray()
+        self._discard_until_newline: bool = False
+        self._recent_frames: deque[tuple[int, tuple[int, ...]]] = deque(maxlen=16)
+        self._frame_count: int = 0
+        self._active_law: dict[str, Any] | None = None
+        self._lifted_capsules: deque[KeyStateCapsule] = deque(maxlen=16)
+        self._observer_capsules: deque[KeyStateCapsule] = deque(maxlen=16)
+        self._falsifications: list[dict[str, Any]] = []
+        self._lifted_predictions_verified: int = 0
+        self._total_lifts: int = 0
+        self._peak_total_local_bytes: int = 0
+
+    @property
+    def current_local_bytes(self) -> int:
+        mount_b = int(getattr(self.mount, "retained_bytes", 0))
+        bus_b = int(getattr(self.bus, "resident_bytes", 0)) if self.bus is not None else 0
+        return mount_b + bus_b + self.observer.resident_bytes + len(self._carry)
+
+    @property
+    def peak_total_local_bytes(self) -> int:
+        return max(self._peak_total_local_bytes, self.current_local_bytes)
+
+    @property
+    def active_law_capsule(self) -> KeyStateCapsule | None:
+        if self._active_law is None:
+            return None
+        return self._active_law["capsule"]
+
+    @property
+    def lifted_capsules(self) -> tuple[KeyStateCapsule, ...]:
+        return tuple(self._lifted_capsules)
+
+    @property
+    def observer_capsules(self) -> tuple[KeyStateCapsule, ...]:
+        return tuple(self._observer_capsules)
+
+    def _build_live_anchor(self, length: int = 256) -> tuple[ExternalSpaceAnchor, ...]:
+        head = int(self.mount.total_bytes)
+        retained = int(getattr(self.mount, "retained_bytes", head))
+        anchor_len = min(length, retained, head)
+        if anchor_len <= 0:
+            return ()
+        anchor_off = head - anchor_len
+        if self.bus is not None:
+            cap_bus = min(anchor_len, int(self.bus.max_local_bytes))
+            anchor_off = head - cap_bus
+            _, rec = self.bus.read_window(self.mount.space_id, anchor_off, cap_bus, bypass_cache=True)
+            dg = rec.sha256
+            anchor_len = cap_bus
+        else:
+            raw = self.mount.read_raw_window(anchor_off, anchor_len)
+            dg = sha256_hex(raw)
+        return (
+            ExternalSpaceAnchor(
+                space_id=str(self.mount.space_id),
+                offset=anchor_off,
+                length=anchor_len,
+                sha256=dg,
+                scope="OBSERVED_RANGE",
+            ),
+        )
+
+    def _process_frame_vector(self, vec: tuple[int, ...], byte_offset: int) -> None:
+        idx = self._frame_count
+        self._frame_count += 1
+
+        # 1. If a certified law capsule is currently active, verify exact live prediction!
+        if self._active_law is not None:
+            law_kind = self._active_law["kind"]
+            if law_kind == "lcg_mod" and len(vec) == 1:
+                exp = ((self._active_law["a"] * self._active_law["cur"][0] + self._active_law["c"]) & _MASK32,)
+            elif law_kind == "affine_z32" and len(vec) == self._active_law["dim"]:
+                exp = _step_affine_z32_vec(self._active_law["matrix"], self._active_law["cur"])
+            else:
+                exp = None
+
+            if exp == vec:
+                self._active_law["cur"] = vec
+                self._lifted_predictions_verified += 1
+                return
+
+            # Honest fail-closed falsification on regime shift / drift!
+            self._falsifications.append(
+                {
+                    "byte_offset": byte_offset,
+                    "expected": list(exp) if exp is not None else None,
+                    "frame_index": idx,
+                    "invalidated_capsule_digest": self._active_law["capsule"].capsule_digest,
+                    "observed": list(vec),
+                }
+            )
+            self._active_law = None
+            self._recent_frames.clear()
+            self._observer_capsules.append(
+                self.observer.to_capsule(
+                    capsule_id=f"stream.{self.mount.space_id}.shift.{len(self._falsifications)}",
+                    space_id=str(self.mount.space_id),
+                )
+            )
+
+        self._recent_frames.append((idx, vec))
+        # Ensure homogeneous dimensionality inside candidate window
+        dim = len(vec)
+        if not all(len(v) == dim for _, v in self._recent_frames):
+            self._recent_frames.clear()
+            self._recent_frames.append((idx, vec))
+            return
+
+        anchors = self._build_live_anchor()
+        if dim == 1 and len(self._recent_frames) >= self.cert_window + 2:
+            xs = [v[0] for _, v in self._recent_frames]
+            solved = _solve_lcg_mod32(xs)
+            if solved is not None:
+                a, c = solved
+                cap = KeyStateCapsule.from_lcg(
+                    capsule_id=f"live.{self.mount.space_id}.lcg.{self._total_lifts + 1}",
+                    a=a,
+                    c=c,
+                    modulus=_MOD32,
+                    x0=xs[-1],
+                    clock_id=f"obs.live.{self.mount.space_id}",
+                    origin=0,
+                    stride=1,
+                    tick=idx,
+                    intention_scope="live-stream:lifted-lcg-z32",
+                    external_anchors=anchors,
+                    max_local_bytes=max(256, min(self.max_local_bytes, 4096)),
+                )
+                self._total_lifts += 1
+                self._lifted_capsules.append(cap)
+                self._active_law = {
+                    "a": a,
+                    "c": c,
+                    "capsule": cap,
+                    "cur": (xs[-1],),
+                    "kind": "lcg_mod",
+                }
+        elif 2 <= dim <= 4 and len(self._recent_frames) >= dim + self.cert_window + 1:
+            vecs = [v for _, v in self._recent_frames]
+            mat = _solve_affine_z32(vecs)
+            if mat is not None:
+                cap = KeyStateCapsule.from_affine_z32(
+                    capsule_id=f"live.{self.mount.space_id}.affine.{self._total_lifts + 1}",
+                    values=[*vecs[-1], 1],
+                    matrix=mat,
+                    clock_id=f"obs.live.{self.mount.space_id}",
+                    origin=0,
+                    stride=1,
+                    tick=idx,
+                    intention_scope="live-stream:lifted-affine-z32",
+                    external_anchors=anchors,
+                    max_local_bytes=max(256, min(self.max_local_bytes, 4096)),
+                )
+                self._total_lifts += 1
+                self._lifted_capsules.append(cap)
+                self._active_law = {
+                    "capsule": cap,
+                    "cur": vecs[-1],
+                    "dim": dim,
+                    "kind": "affine_z32",
+                    "matrix": mat,
+                }
+
+    def _parse_ndjson_line(self, line: bytes) -> tuple[int, ...] | None:
+        s = line.strip()
+        if not s:
+            return None
+        if s.startswith(b"{"):
+            try:
+                obj = json.loads(s.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if not isinstance(obj, dict):
+                return None
+            fields = self.state_fields
+            if fields is None:
+                auto = [
+                    k
+                    for k, v in obj.items()
+                    if not isinstance(v, bool) and isinstance(v, int)
+                ]
+                if not auto or len(auto) > 4:
+                    return None
+                fields = tuple(auto)
+                self.state_fields = fields
+            vals: list[int] = []
+            for f in fields:
+                v = obj.get(f)
+                if isinstance(v, bool) or not isinstance(v, int):
+                    return None
+                vals.append(v & _MASK32)
+            return tuple(vals)
+        return None
+
+    def _feed_framer(self, chunk: bytes, chunk_start_offset: int) -> None:
+        if self.frame_mode == "none" or not chunk:
+            return
+        if self.frame_mode == "ndjson":
+            pos = 0
+            n = len(chunk)
+            while pos < n:
+                nl = chunk.find(b"\n", pos)
+                if self._discard_until_newline:
+                    if nl < 0:
+                        return
+                    self._discard_until_newline = False
+                    pos = nl + 1
+                    continue
+                if nl < 0:
+                    rem = chunk[pos:]
+                    if len(self._carry) + len(rem) > self.max_record_bytes:
+                        self._carry.clear()
+                        self._discard_until_newline = True
+                    else:
+                        self._carry.extend(rem)
+                    return
+                seg = chunk[pos:nl]
+                if len(self._carry) + len(seg) > self.max_record_bytes:
+                    self._carry.clear()
+                else:
+                    line = bytes(self._carry) + seg if self._carry else seg
+                    self._carry.clear()
+                    vec = self._parse_ndjson_line(line)
+                    if vec is not None:
+                        self._process_frame_vector(vec, chunk_start_offset + nl + 1)
+                pos = nl + 1
+        elif self.frame_mode == "u32_le":
+            prev_carry_len = len(self._carry)
+            self._carry.extend(chunk)
+            magic = self.frame_magic
+            rec_len = len(magic) + 4 * self.frame_dim
+            if rec_len > self.max_record_bytes:
+                raise StreamVisionError("Binary record size exceeds max_record_bytes.")
+            consumed = 0
+            buf = self._carry
+            while consumed + rec_len <= len(buf):
+                if magic:
+                    idx = buf.find(magic, consumed)
+                    if idx < 0:
+                        keep = max(0, len(buf) - len(magic) + 1)
+                        consumed = keep
+                        break
+                    if idx + rec_len > len(buf):
+                        consumed = idx
+                        break
+                    consumed = idx + len(magic)
+                vals = struct.unpack_from(f"<{self.frame_dim}I", buf, consumed)
+                consumed += 4 * self.frame_dim
+                self._process_frame_vector(
+                    tuple(int(v) for v in vals),
+                    max(0, chunk_start_offset - prev_carry_len + consumed),
+                )
+            if consumed > 0:
+                del buf[:consumed]
+            if len(buf) > self.max_record_bytes:
+                del buf[: len(buf) - self.max_record_bytes]
+
+    def pump_once(self, max_bytes: int = 4096) -> StreamVisionBatchReport:
+        """Pump ONE live chunk from the mounted process/socket stream through Vision + Lifter."""
+        start_off, chunk = self.mount.pump_once(max_bytes)
+        rep = self.observer.ingest_chunk(chunk, flush_partial=False) if chunk else self.observer.ingest_chunk(b"", flush_partial=False)
+        if chunk:
+            self._feed_framer(chunk, start_off)
+        cur_local = self.current_local_bytes
+        if cur_local > self.max_local_bytes:
+            raise StreamVisionError(
+                f"LiveStreamCapsuleLifter local RAM {cur_local} B exceeded max_local_bytes={self.max_local_bytes} B."
+            )
+        self._peak_total_local_bytes = max(self._peak_total_local_bytes, cur_local)
+        return rep
+
+    def pump_until_eof(
+        self,
+        *,
+        chunk_bytes: int = 4096,
+        max_bytes_total: int | None = None,
+        max_idle_polls: int = 50,
+    ) -> dict[str, Any]:
+        """Continuously drain a live OS process or socket stream until EOF under strict bounded RAM."""
+        t0 = time.perf_counter()
+        idle = 0
+        while not self.mount.eof:
+            if max_bytes_total is not None and self.mount.total_bytes >= max_bytes_total:
+                break
+            req = chunk_bytes
+            if max_bytes_total is not None:
+                req = min(req, max_bytes_total - self.mount.total_bytes)
+                if req <= 0:
+                    break
+            prev_total = self.mount.total_bytes
+            self.pump_once(req)
+            if self.mount.total_bytes == prev_total:
+                if self.mount.eof:
+                    break
+                idle += 1
+                if idle >= max_idle_polls:
+                    break
+            else:
+                idle = 0
+
+        if self.observer._carry:
+            self.observer.ingest_chunk(b"", flush_partial=True)
+        final_obs_cap = self.observer.to_capsule(
+            capsule_id=f"stream.{self.mount.space_id}.final",
+            space_id=str(self.mount.space_id),
+        )
+        self._observer_capsules.append(final_obs_cap)
+        self._peak_total_local_bytes = max(self._peak_total_local_bytes, self.current_local_bytes)
+        elapsed_s = max(1e-9, time.perf_counter() - t0)
+        tot_b = int(self.mount.total_bytes)
+        return {
+            "active_law_capsule": (self.active_law_capsule.to_dict() if self.active_law_capsule is not None else None),
+            "bytes_streamed": tot_b,
+            "elapsed_ms": round(elapsed_s * 1e3, 3),
+            "eof": bool(self.mount.eof),
+            "falsifications": list(self._falsifications),
+            "final_observer_capsule": final_obs_cap.to_dict(),
+            "frames_parsed": self._frame_count,
+            "law_falsifications": len(self._falsifications),
+            "lifted_capsules": [c.to_dict() for c in self._lifted_capsules],
+            "lifted_predictions_verified": self._lifted_predictions_verified,
+            "local_memory_ratio": round(self._peak_total_local_bytes / max(1, tot_b), 8),
+            "locator": str(self.mount.locator),
+            "max_local_bytes": self.max_local_bytes,
+            "observer_summary": self.observer.summary(),
+            "peak_ring_bytes": int(getattr(self.mount, "peak_retained_bytes", 0)),
+            "peak_total_local_bytes": self._peak_total_local_bytes,
+            "space_id": str(self.mount.space_id),
+            "throughput_mb_s": round((tot_b / (1024.0 * 1024.0)) / elapsed_s, 3),
+            "total_lifts": self._total_lifts,
+        }
