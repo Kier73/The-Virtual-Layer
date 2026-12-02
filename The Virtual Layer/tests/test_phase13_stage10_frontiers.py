@@ -979,3 +979,307 @@ def test_m103_live_subprocess_and_socket_stream_mounting_with_realtime_capsule_l
     ap_a, aj_a = _audit_both(aff_cap.to_dict(), tmp_path, "m103_tcp_affine")
     assert ap_a["capsule_digest"] == aj_a["capsule_digest"]
 
+
+def _write_safetensors_file(path: Path, tensors: dict[str, Any]) -> None:
+    import numpy as np
+
+    hdr: dict[str, Any] = {}
+    chunks: list[bytes] = []
+    off = 0
+    for name in sorted(tensors.keys()):
+        arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
+        raw = arr.tobytes()
+        hdr[name] = {"data_offsets": [off, off + len(raw)], "dtype": "F32", "shape": list(arr.shape)}
+        chunks.append(raw)
+        off += len(raw)
+    hdr_b = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    pad = (-len(hdr_b)) % 8
+    hdr_b = hdr_b + (b" " * pad)
+    path.write_bytes(struct.pack("<Q", len(hdr_b)) + hdr_b + b"".join(chunks))
+
+
+def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rtx_checkpoint_resume(
+    tmp_path: Path,
+) -> None:
+    """Verify exact 4-stream dynamic `hc_lowrank` `mHC` Birkhoff mixing against an independent FP64 oracle,
+    and execute a FULL 48-layer `qwen4_exp` hybrid (36 GDN + 12 GQA + 4-stream mHC + Top-K MoE + Shared Expert)
+    unified onto `ExternalMemoryBus` + `ActivePathComputeFabric` + `VramResidentPool` + `CausalModelStateJournal`!"""
+    import numpy as np
+
+    from adapters.cuda import CUDA_BRIDGE, VramResidentPool
+    from adapters.intelligence.inference import StreamingTransformerEngine
+    from adapters.intelligence.weight_store import (
+        ExternalBusSafetensorsWeightProvider,
+        realize_dynamic_hc_lowrank_mhc,
+    )
+    from vl.external_bus import FileRangeSpaceMount
+    from vl.perception import CausalModelStateJournal
+    from vl.store import DiskPageSpace
+
+    # 1. Independent FP64 oracle for `realize_dynamic_hc_lowrank_mhc` (4-stream Qwen3.8 `attn_hyper_connection`)
+    rng = np.random.default_rng(1040)
+    t_len, hc, d_dim, hc_r = 3, 4, 16, 8
+    sd = hc * d_dim
+    x_in = (rng.standard_normal((t_len, hc, d_dim)) * 0.5).astype(np.float32)
+    hc_norm = (rng.standard_normal(sd) * 0.25).astype(np.float32)
+    w_dn = (rng.standard_normal((hc_r, sd)) * 0.15).astype(np.float32)
+    w_up = (rng.standard_normal((sd, hc_r)) * 0.15).astype(np.float32)
+    w_inj = (rng.standard_normal((hc, sd)) * 0.15).astype(np.float32)
+    w_br = (rng.standard_normal((d_dim, d_dim)) * 0.2).astype(np.float32)
+
+    out_mhc, h_res, diag = realize_dynamic_hc_lowrank_mhc(
+        x_in,
+        hc_norm,
+        w_dn,
+        w_up,
+        w_inj,
+        lambda v: (v.astype(np.float64) @ w_br.astype(np.float64).T).astype(np.float32),
+        sinkhorn_iters=20,
+        eps=1e-6,
+    )
+    assert out_mhc.shape == (t_len, hc, d_dim)
+    assert h_res.shape == (t_len, hc, hc)
+    assert np.all(h_res > 0.0)
+    assert diag["birkhoff_max_stochastic_err"] < 1e-5
+    # Spectral norm of every doubly-stochastic Birkhoff matrix MUST be <= 1.0!
+    for t in range(t_len):
+        s_max = float(np.linalg.svd(h_res[t].astype(np.float64), compute_uv=False)[0])
+        assert s_max <= 1.0 + 1e-5
+
+    # Pure FP64 reference check
+    x64 = x_in.astype(np.float64)
+    wn64 = hc_norm.astype(np.float64).reshape(hc, d_dim)
+    xh64 = (x64 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + 1e-6)) * (1.0 + wn64[None, :, :])
+    z64 = xh64.reshape(t_len, sd)
+    u64 = z64 @ w_dn.astype(np.float64).T
+    u64 = u64 / (1.0 + np.exp(-u64))
+    g64 = (u64 @ w_up.astype(np.float64).T).reshape(t_len, hc, d_dim)
+    inj64 = (z64 @ w_inj.astype(np.float64).T) / float(hc)
+    aff64 = np.einsum("tid,tjd->tij", xh64, g64) / np.sqrt(float(d_dim))
+    ref_out = np.empty_like(x64)
+    for t in range(t_len):
+        p_t = 1.0 / (1.0 + np.exp(-np.clip(np.diag(aff64[t]), -20.0, 20.0))) + 1e-6
+        q_t = 2.0 / (1.0 + np.exp(-np.clip(inj64[t], -20.0, 20.0)))
+        mat = np.exp(np.clip(aff64[t] + 2.0 * np.eye(hc), -20.0, 20.0))
+        for _ in range(20):
+            mat = mat / (np.sum(mat, axis=1, keepdims=True) + 1e-6)
+            mat = mat / (np.sum(mat, axis=0, keepdims=True) + 1e-6)
+        b_in = np.einsum("s,sd->d", p_t, xh64[t])
+        b_out = b_in @ w_br.astype(np.float64).T
+        ref_out[t] = mat @ x64[t] + np.outer(q_t, b_out)
+    assert float(np.max(np.abs(out_mhc.astype(np.float64) - ref_out))) < 1e-5
+
+    # 2. Build a FULL 48-layer `qwen4_exp` 4-shard external Safetensors model matching Qwen3.8-Flash-Next-FP8!
+    #    36 linear_attention (fused GDN) + 12 full_attention (GQA) = 48 layers, 4-stream dynamic hc_lowrank mHC,
+    #    Top-2 of 4 MoE experts + shared expert + hyper_connection_mixer!
+    n_layers = 48
+    d = 16
+    s_hc = 4
+    r_hc = 8
+    sd_m = s_hc * d
+    n_heads, n_kv_heads, head_dim = 4, 2, 4
+    nk_gdn, nv_gdn, dk_gdn, dv_gdn = 2, 4, 4, 4
+    qkv_gdn = nk_gdn * dk_gdn * 2 + nv_gdn * dv_gdn
+    v_gdn = nv_gdn * dv_gdn
+    n_exp, top_k, inter = 4, 2, 12
+    vocab = 32
+    layer_types = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(n_layers)]
+    cfg48 = {
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "full_attention_interval": 4,
+            "hc_count": s_hc,
+            "hc_lowrank": r_hc,
+            "hc_sinkhorn_iters": 20,
+            "head_dim": head_dim,
+            "hidden_size": d,
+            "layer_types": layer_types,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": dk_gdn,
+            "linear_num_key_heads": nk_gdn,
+            "linear_num_value_heads": nv_gdn,
+            "linear_value_head_dim": dv_gdn,
+            "model_type": "qwen4_exp_text",
+            "moe_intermediate_size": inter,
+            "num_attention_heads": n_heads,
+            "num_experts": n_exp,
+            "num_experts_per_tok": top_k,
+            "num_hidden_layers": n_layers,
+            "num_key_value_heads": n_kv_heads,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"partial_rotary_factor": 0.5, "rope_theta": 10000.0},
+            "shared_expert_intermediate_size": inter,
+            "tie_word_embeddings": True,
+            "vocab_size": vocab,
+        },
+    }
+
+    rng48 = np.random.default_rng(4800)
+    pfx_root = "model.language_model."
+    shard_dir = tmp_path / "qwen48_shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    shard_files: dict[str, Path] = {}
+    layers_per_shard = 12
+    for sh_idx in range(4):
+        sh_name = f"model-{sh_idx + 1:05d}-of-00004.safetensors"
+        sh_tensors: dict[str, np.ndarray] = {}
+        if sh_idx == 0:
+            sh_tensors[f"{pfx_root}embed_tokens.weight"] = (rng48.standard_normal((vocab, d)) * 0.2).astype(np.float32)
+        if sh_idx == 3:
+            sh_tensors[f"{pfx_root}norm.weight"] = np.ones(d, dtype=np.float32)
+            sh_tensors[f"{pfx_root}hyper_connection_mixer.hc_norm.weight"] = (rng48.standard_normal(sd_m) * 0.05).astype(np.float32)
+            sh_tensors[f"{pfx_root}hyper_connection_mixer.input_mix_weight_down.weight"] = (rng48.standard_normal((r_hc, sd_m)) * 0.08).astype(np.float32)
+            sh_tensors[f"{pfx_root}hyper_connection_mixer.input_mix_weight_up.weight"] = (rng48.standard_normal((sd_m, r_hc)) * 0.08).astype(np.float32)
+
+        for l_idx in range(sh_idx * layers_per_shard, (sh_idx + 1) * layers_per_shard):
+            lp = f"{pfx_root}layers.{l_idx}"
+            # Exact Qwen3.8 4-stream dynamic hc_lowrank attn_hyper_connection & mlp_hyper_connection!
+            for hc_sub in ("attn_hyper_connection", "mlp_hyper_connection"):
+                sh_tensors[f"{lp}.{hc_sub}.hc_norm.weight"] = (rng48.standard_normal(sd_m) * 0.05).astype(np.float32)
+                sh_tensors[f"{lp}.{hc_sub}.input_mix_weight_down.weight"] = (rng48.standard_normal((r_hc, sd_m)) * 0.08).astype(np.float32)
+                sh_tensors[f"{lp}.{hc_sub}.input_mix_weight_up.weight"] = (rng48.standard_normal((sd_m, r_hc)) * 0.08).astype(np.float32)
+                sh_tensors[f"{lp}.{hc_sub}.block_inject_weight.weight"] = (rng48.standard_normal((s_hc, sd_m)) * 0.05).astype(np.float32)
+
+            if layer_types[l_idx] == "linear_attention":
+                sh_tensors[f"{lp}.linear_attn.in_proj_qkv.weight"] = (rng48.standard_normal((qkv_gdn, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.in_proj_a.weight"] = (rng48.standard_normal((nv_gdn, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.in_proj_b.weight"] = (rng48.standard_normal((nv_gdn, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.in_proj_z.weight"] = (rng48.standard_normal((v_gdn, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.A_log"] = (rng48.standard_normal(nv_gdn) * 0.2 - 1.0).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.dt_bias"] = (rng48.standard_normal(nv_gdn) * 0.05).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.conv1d.weight"] = (rng48.standard_normal((qkv_gdn, 1, 4)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.linear_attn.norm.weight"] = np.ones(dv_gdn, dtype=np.float32)
+                sh_tensors[f"{lp}.linear_attn.out_proj.weight"] = (rng48.standard_normal((d, v_gdn)) * 0.08).astype(np.float32)
+            else:
+                sh_tensors[f"{lp}.self_attn.q_proj.weight"] = (rng48.standard_normal((n_heads * head_dim, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.self_attn.k_proj.weight"] = (rng48.standard_normal((n_kv_heads * head_dim, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.self_attn.v_proj.weight"] = (rng48.standard_normal((n_kv_heads * head_dim, d)) * 0.1).astype(np.float32)
+                sh_tensors[f"{lp}.self_attn.o_proj.weight"] = (rng48.standard_normal((d, n_heads * head_dim)) * 0.08).astype(np.float32)
+                sh_tensors[f"{lp}.self_attn.q_norm.weight"] = np.ones(head_dim, dtype=np.float32)
+                sh_tensors[f"{lp}.self_attn.k_norm.weight"] = np.ones(head_dim, dtype=np.float32)
+
+            sh_tensors[f"{lp}.mlp.gate.weight"] = (rng48.standard_normal((n_exp, d)) * 0.1).astype(np.float32)
+            sh_tensors[f"{lp}.mlp.shared_expert.gate_proj.weight"] = (rng48.standard_normal((inter, d)) * 0.08).astype(np.float32)
+            sh_tensors[f"{lp}.mlp.shared_expert.up_proj.weight"] = (rng48.standard_normal((inter, d)) * 0.08).astype(np.float32)
+            sh_tensors[f"{lp}.mlp.shared_expert.down_proj.weight"] = (rng48.standard_normal((d, inter)) * 0.08).astype(np.float32)
+            sh_tensors[f"{lp}.mlp.shared_expert_gate.weight"] = (rng48.standard_normal((1, d)) * 0.1).astype(np.float32)
+            for e_idx in range(n_exp):
+                sh_tensors[f"{lp}.mlp.experts.{e_idx}.gate_proj.weight"] = (rng48.standard_normal((inter, d)) * 0.08).astype(np.float32)
+                sh_tensors[f"{lp}.mlp.experts.{e_idx}.up_proj.weight"] = (rng48.standard_normal((inter, d)) * 0.08).astype(np.float32)
+                sh_tensors[f"{lp}.mlp.experts.{e_idx}.down_proj.weight"] = (rng48.standard_normal((d, inter)) * 0.08).astype(np.float32)
+
+        sh_path = shard_dir / sh_name
+        _write_safetensors_file(sh_path, sh_tensors)
+        shard_files[sh_name] = sh_path
+
+    # Mount all 4 model shards onto ONE strict bounded-RAM `ExternalMemoryBus` (16 KiB ceiling!)
+    bus = ExternalMemoryBus(max_local_bytes=16_384)
+    shard_spaces: dict[str, str] = {}
+    for idx_s, (sh_name, sh_path) in enumerate(sorted(shard_files.items())):
+        sid = f"model:qwen48:shard:{idx_s}"
+        bus.mount(FileRangeSpaceMount(sid, sh_path))
+        shard_spaces[sh_name] = sid
+
+    provider = ExternalBusSafetensorsWeightProvider(
+        model_id="vl-external/qwen3.8-48layer-mhc",
+        config=cfg48,
+        bus=bus,
+        shard_spaces=shard_spaces,
+    )
+    assert provider.arch["axes"]["residual"] == "mhc_birkhoff"
+    assert provider.total_model_bytes > 500_000
+
+    # A. Uninterrupted 48-layer run on tokens [1, 5, 9, 13] via ExternalMemoryBus + VramResidentPool (RTX 4060!)
+    use_gpu = CUDA_BRIDGE.available
+    pool_full = VramResidentPool(max_vram_bytes=64 * 1024 * 1024)
+    try:
+        with StreamingTransformerEngine(
+            provider,
+            use_cuda=use_gpu,
+            vram_pool=pool_full,
+            weight_quant_mode="fp32",
+        ) as eng_full:
+            res_full = eng_full.run_sparse_moe_layers(
+                "48L mHC full",
+                n_layers=48,
+                token_ids=[1, 5, 9, 13],
+                verify_layer0_f64=True,
+            )
+            h_full = eng_full.last_hidden_state.copy()
+    finally:
+        pool_full.close()
+
+    assert pool_full.stats()["vram_used_bytes"] == 0
+    assert res_full["status"] == "PASS"
+    assert res_full["n_layers_executed"] == 48
+    assert res_full["use_mhc"] is True
+    assert res_full["mhc_streams"] == 4
+    assert res_full["mhc_mode"] == "dynamic_hc_lowrank_birkhoff"
+    assert res_full["birkhoff_max_stochastic_err"] < 1e-5
+    assert res_full["layer0_moe_f64_max_diff"] is not None and res_full["layer0_moe_f64_max_diff"] < 1e-5
+    if use_gpu:
+        assert res_full["cuda_resident_active"] is True
+    assert bus.peak_resident_bytes <= 16_384
+    assert provider.stats()["local_memory_ratio"] < 0.05
+
+    # B. Destroy-and-recreate `CausalModelStateJournal` checkpoint/resume across ALL 48 layers (96 causal tensors!)
+    journal = CausalModelStateJournal(DiskPageSpace(tmp_path / "qwen48_journal"))
+    pool_p1 = VramResidentPool(max_vram_bytes=64 * 1024 * 1024)
+    try:
+        with StreamingTransformerEngine(
+            provider,
+            use_cuda=use_gpu,
+            vram_pool=pool_p1,
+            weight_quant_mode="fp32",
+        ) as eng_p1:
+            eng_p1.run_sparse_moe_layers("p1", n_layers=48, token_ids=[1, 5], verify_layer0_f64=False)
+            ckpt = eng_p1.checkpoint_causal_state(journal, sequence_id="seq-48l-mhc")
+            assert ckpt["tensor_count"] == 36 * 2 + 12 * 2  # 36 GDN (conv_hist, gdn_state) + 12 GQA (k, v) = 96!
+            ckpt_digest = ckpt["snapshot_digest"]
+    finally:
+        pool_p1.close()
+    assert pool_p1.stats()["vram_used_bytes"] == 0
+
+    pool_p2 = VramResidentPool(max_vram_bytes=64 * 1024 * 1024)
+    try:
+        with StreamingTransformerEngine(
+            provider,
+            use_cuda=use_gpu,
+            vram_pool=pool_p2,
+            weight_quant_mode="fp32",
+        ) as eng_p2:
+            restored = eng_p2.restore_causal_state(journal, snapshot_digest=ckpt_digest, sequence_id="seq-48l-mhc")
+            assert restored["status"] == "PASS" and restored["tensors_restored"] == 96
+            res_p2 = eng_p2.run_sparse_moe_layers(
+                "p2",
+                n_layers=48,
+                token_ids=[9, 13],
+                continue_from_state=True,
+                verify_layer0_f64=False,
+            )
+            h_resumed = eng_p2.last_hidden_state.copy()
+    finally:
+        pool_p2.close()
+    assert pool_p2.stats()["vram_used_bytes"] == 0
+    assert res_p2["causal_position"] == 4
+    # Bit-identical continuation across ALL 48 hybrid GDN + GQA + 4-stream dynamic hc_lowrank mHC + MoE layers!
+    max_resume_diff = float(np.max(np.abs(h_resumed - h_full[2:])))
+    assert max_resume_diff == 0.0
+
+    # C. ActivePathComputeFabric 4-hop Birkhoff composition (`mhc_birkhoff_mix`) over all 4 mounted model shards!
+    fab = ActivePathComputeFabric(bus)
+    hops = [
+        {
+            "hop_id": f"mhc-shard-{i}",
+            "stage": {"chunk_bytes": 16_384, "op": "mhc_birkhoff_mix", "sinkhorn_iters": 20, "space_id": sid, "streams": 4},
+        }
+        for i, sid in enumerate(shard_spaces.values())
+    ]
+    path_res = fab.execute_pipeline(hops, pipeline_id="m104-48layer-mhc-birkhoff-path")
+    assert path_res["output"]["streams"] == 4
+    assert path_res["output"]["birkhoff_max_stochastic_err"] < 1e-5
+    assert path_res["verification"]["local_byte_ratio"] < 0.01
+    assert bus.peak_resident_bytes <= 16_384
+    ap_m, aj_m = _audit_both(path_res["receipt"], tmp_path, "m104_birkhoff_path")
+    assert ap_m["receipt_digest"] == aj_m["receipt_digest"]
+

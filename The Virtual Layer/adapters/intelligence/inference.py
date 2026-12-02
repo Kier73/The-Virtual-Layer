@@ -1379,6 +1379,7 @@ class StreamingTransformerEngine:
             self._has_tensor(f"{default_pfx}embed_tokens.weight")
             or self._has_tensor(f"{default_pfx}layers.0.input_layernorm.weight")
             or self._has_tensor(f"{default_pfx}layers.0.operator_norm.weight")
+            or self._has_tensor(f"{default_pfx}layers.0.attn_hyper_connection.hc_norm.weight")
         ):
             self._model_prefix = default_pfx
         else:
@@ -1422,6 +1423,10 @@ class StreamingTransformerEngine:
             or self.cfg.get("hyper_connection_streams")
             or 4
         )
+        self.mhc_sinkhorn_iters: int = int(self.cfg.get("hc_sinkhorn_iters") or 20)
+        self._mhc_max_stochastic_err: float = 0.0
+        self._mhc_mode: str = "none"
+        self._mhc_mixer: dict[str, Any] | None = None
 
         contract = getattr(self.weight_provider, "contract", None)
         if contract is not None:
@@ -1610,7 +1615,50 @@ class StreamingTransformerEngine:
     def _rms_norm(self, x: np.ndarray, w: np.ndarray) -> np.ndarray:
         return BRIDGE.rms_norm_f32(x, w, self.eps)
 
-    def _load_mhc_branch_weights(self, pfx: str, branch: str) -> dict[str, np.ndarray]:
+    def _load_mhc_branch_weights(
+        self,
+        pfx: str,
+        branch: str,
+        *,
+        slot_sink: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        hc_sub = "attn_hyper_connection" if branch == "mhc_attn" else "mlp_hyper_connection"
+        hc_pfx = f"{pfx}.{hc_sub}"
+        hc_norm_k = f"{hc_pfx}.hc_norm.weight"
+        hc_dn_k = f"{hc_pfx}.input_mix_weight_down.weight"
+        hc_up_k = f"{hc_pfx}.input_mix_weight_up.weight"
+        hc_inj_k = f"{hc_pfx}.block_inject_weight.weight"
+        if (
+            self._has_tensor(hc_norm_k)
+            and self._has_tensor(hc_dn_k)
+            and self._has_tensor(hc_up_k)
+            and self._has_tensor(hc_inj_k)
+        ):
+            hc_norm, _ = self._fetch_weight(hc_norm_k)
+            w_dn, _ = self._fetch_weight(hc_dn_k)
+            w_up, _ = self._fetch_weight(hc_up_k)
+            w_inj, _ = self._fetch_weight(hc_inj_k)
+
+            def _bind(arr: np.ndarray, key: str) -> Any:
+                if slot_sink is None:
+                    return self._make_slot(arr, pool_key=key)
+                if self.vram_pool is not None:
+                    sl: Any = _PooledWeightSlot(
+                        self.vram_pool, key, arr, quant_mode=self.weight_quant_mode
+                    )
+                else:
+                    sl = _LinearWeightSlot(arr, use_cuda=self.use_cuda)
+                slot_sink.append(sl)
+                return sl
+
+            return {
+                "mode": "dynamic_hc_lowrank",
+                "hc_norm": np.ascontiguousarray(hc_norm, dtype=np.float32).ravel(),
+                "down_slot": _bind(w_dn, f"{self.repo_id}:{hc_pfx}.down"),
+                "up_slot": _bind(w_up, f"{self.repo_id}:{hc_pfx}.up"),
+                "inject_slot": _bind(w_inj, f"{self.repo_id}:{hc_pfx}.inject"),
+            }
+
         hp_name = f"{pfx}.{branch}.h_pre"
         hq_name = f"{pfx}.{branch}.h_post"
         hr_name = f"{pfx}.{branch}.h_res_logits"
@@ -1619,12 +1667,14 @@ class StreamingTransformerEngine:
             hq, _ = self._fetch_weight(hq_name)
             hr, _ = self._fetch_weight(hr_name)
             return {
+                "mode": "static_birkhoff",
                 "h_pre": np.ascontiguousarray(hp, dtype=np.float32).ravel(),
                 "h_post": np.ascontiguousarray(hq, dtype=np.float32).ravel(),
                 "h_res_logits": np.ascontiguousarray(hr, dtype=np.float32),
             }
         s = self.mhc_streams
         return {
+            "mode": "static_birkhoff",
             "h_pre": np.zeros(s, dtype=np.float32),
             "h_post": np.zeros(s, dtype=np.float32),
             "h_res_logits": (np.eye(s, dtype=np.float32) * 4.0),
@@ -1633,10 +1683,31 @@ class StreamingTransformerEngine:
     def _apply_mhc_sequence_branch(
         self,
         streams: np.ndarray,
-        mhc_cfg: Mapping[str, np.ndarray],
+        mhc_cfg: Mapping[str, Any],
         branch_seq_fn: Callable[[np.ndarray], np.ndarray],
     ) -> np.ndarray:
-        from adapters.intelligence.weight_store import realize_mhc_residual
+        from adapters.intelligence.weight_store import (
+            realize_dynamic_hc_lowrank_mhc,
+            realize_mhc_residual,
+        )
+
+        if mhc_cfg.get("mode") == "dynamic_hc_lowrank":
+            out_s, _, diag = realize_dynamic_hc_lowrank_mhc(
+                streams,
+                mhc_cfg["hc_norm"],
+                mhc_cfg["down_slot"].linear_f32,
+                mhc_cfg["up_slot"].linear_f32,
+                mhc_cfg["inject_slot"].linear_f32,
+                branch_seq_fn,
+                sinkhorn_iters=self.mhc_sinkhorn_iters,
+                eps=self.eps,
+            )
+            self._mhc_mode = "dynamic_hc_lowrank_birkhoff"
+            self._mhc_max_stochastic_err = max(
+                self._mhc_max_stochastic_err,
+                float(diag["birkhoff_max_stochastic_err"]),
+            )
+            return out_s
 
         hp = mhc_cfg["h_pre"]
         hq = mhc_cfg["h_post"]
@@ -1645,7 +1716,16 @@ class StreamingTransformerEngine:
         mixes = np.concatenate([hp, hq, hr.ravel()]).astype(np.float32)[None, :]
         scale = np.ones(3, dtype=np.float32)
         base = np.zeros((2 + hc) * hc, dtype=np.float32)
-        pre_out, _, _ = BRIDGE.sinkhorn_birkhoff_f32(mixes, scale, base, hc, sinkhorn_iters=20, eps=1e-6)
+        pre_out, _, comb_out = BRIDGE.sinkhorn_birkhoff_f32(
+            mixes, scale, base, hc, sinkhorn_iters=self.mhc_sinkhorn_iters, eps=1e-6
+        )
+        h_res0 = np.asarray(comb_out[0], dtype=np.float64)
+        st_err = max(
+            float(np.max(np.abs(np.sum(h_res0, axis=1) - 1.0))),
+            float(np.max(np.abs(np.sum(h_res0, axis=0) - 1.0))),
+        )
+        self._mhc_mode = "static_birkhoff"
+        self._mhc_max_stochastic_err = max(self._mhc_max_stochastic_err, st_err)
         h_pre_eff = np.asarray(pre_out[0], dtype=np.float64)
         branch_in = np.einsum("s,tsd->td", h_pre_eff, streams.astype(np.float64)).astype(np.float32)
         branch_out = branch_seq_fn(branch_in)
@@ -1659,10 +1739,57 @@ class StreamingTransformerEngine:
                 hq,
                 hr,
                 lambda _v, _yt=yt: _yt,
-                sinkhorn_iters=20,
+                sinkhorn_iters=self.mhc_sinkhorn_iters,
                 eps=1e-6,
             )
         return out_streams
+
+    def _collapse_mhc_streams(
+        self,
+        arr: np.ndarray,
+        *,
+        slot_sink: list[Any] | None = None,
+    ) -> np.ndarray:
+        if arr.ndim != 3:
+            return arr
+        mx_pfx = f"{self._model_prefix}hyper_connection_mixer"
+        k_n = f"{mx_pfx}.hc_norm.weight"
+        k_dn = f"{mx_pfx}.input_mix_weight_down.weight"
+        k_up = f"{mx_pfx}.input_mix_weight_up.weight"
+        if self._has_tensor(k_n) and self._has_tensor(k_dn) and self._has_tensor(k_up):
+            from adapters.intelligence.weight_store import realize_hc_lowrank_mixer_collapse
+
+            if slot_sink is None:
+                if self._mhc_mixer is None:
+                    nw, _ = self._fetch_weight(k_n)
+                    wd, _ = self._fetch_weight(k_dn)
+                    wu, _ = self._fetch_weight(k_up)
+                    self._mhc_mixer = {
+                        "hc_norm": np.ascontiguousarray(nw, dtype=np.float32).ravel(),
+                        "down_slot": self._make_slot(wd, pool_key=f"{self.repo_id}:{mx_pfx}.down"),
+                        "up_slot": self._make_slot(wu, pool_key=f"{self.repo_id}:{mx_pfx}.up"),
+                    }
+                mx = self._mhc_mixer
+            else:
+                nw, _ = self._fetch_weight(k_n)
+                wd, _ = self._fetch_weight(k_dn)
+                wu, _ = self._fetch_weight(k_up)
+                if self.vram_pool is not None:
+                    ds: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{mx_pfx}.down", wd, quant_mode=self.weight_quant_mode)
+                    us: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{mx_pfx}.up", wu, quant_mode=self.weight_quant_mode)
+                else:
+                    ds = _LinearWeightSlot(wd, use_cuda=self.use_cuda)
+                    us = _LinearWeightSlot(wu, use_cuda=self.use_cuda)
+                slot_sink.extend([ds, us])
+                mx = {"hc_norm": np.ascontiguousarray(nw, dtype=np.float32).ravel(), "down_slot": ds, "up_slot": us}
+            return realize_hc_lowrank_mixer_collapse(
+                arr,
+                mx["hc_norm"],
+                mx["down_slot"].linear_f32,
+                mx["up_slot"].linear_f32,
+                eps=self.eps,
+            )
+        return np.mean(arr, axis=1).astype(np.float32)
 
     def _load_gdn_weights(
         self,
@@ -2508,9 +2635,7 @@ class StreamingTransformerEngine:
         )
 
         def _collapse_hidden(arr: np.ndarray) -> np.ndarray:
-            if arr.ndim == 3:
-                return np.mean(arr, axis=1).astype(np.float32)
-            return arr
+            return self._collapse_mhc_streams(arr)
 
         for step in range(max_new_tokens):
             x_emb = self._lookup_embeddings(cur_tokens)
@@ -2687,20 +2812,25 @@ class StreamingTransformerEngine:
         }
 
     # ------------------------------------------------------------------
-    # Sparse On-Demand Top-K MoE Multi-Layer Execution (`Qwen3-30B-A3B` / `OLMoE`)
+    # Sparse On-Demand Top-K MoE Multi-Layer Execution (`Qwen3-30B-A3B` / `Qwen3.8-FP8` 48L mHC / `OLMoE`)
     # ------------------------------------------------------------------
     def run_sparse_moe_layers(
         self,
         prompt: str,
         *,
-        n_layers: int = 2,
+        n_layers: int | None = None,
         verify_layer0_f64: bool = True,
+        continue_from_state: bool = False,
+        token_ids: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        r"""Stream ONLY the active Top-$k$ MoE experts across `n_layers` of a real sharded MoE checkpoint!
+        r"""Stream ONLY the active Top-$k$ MoE experts across up to all 48 layers of a real sharded MoE checkpoint!
 
-        Never downloads inactive experts or the full embedding table (`fetch_tensor_rows` fetches only
-        the prompt token embeddings!). Executes active experts on RTX CUDA when available and verifies
-        Layer-0 parity against an independent `float64` oracle.
+        Supports:
+        - Full 4-stream dynamic `hc_lowrank` `mHC` Birkhoff residual mixing (`attn_hyper_connection` /
+          `mlp_hyper_connection` / `hyper_connection_mixer`) and static Birkhoff `mHC` via native `vl-core`!
+        - Per-layer hybrid GDN (`conv_hist`, `gdn_state`) + GQA (`k`, `v`) causal state persistence with
+          exact `CausalModelStateJournal` checkpoint/resume (`continue_from_state=True`) across all layers!
+        - On-demand `ExternalMemoryBus` / `ShardedSafetensorsRangeMemory` fetching + RTX CUDA `VramResidentPool`.
         """
         t0 = time.perf_counter()
         num_experts = int(
@@ -2714,15 +2844,34 @@ class StreamingTransformerEngine:
         if num_experts <= 0:
             raise IntelligenceError(f"Model {self.repo_id!r} config does not declare MoE experts.")
 
-        if n_layers < 1:
+        eff_layers = self.n_layers if n_layers is None else int(n_layers)
+        if eff_layers < 1:
             raise IntelligenceError("n_layers must be >= 1.")
-        prompt_ids = self.tokenizer.encode(prompt)
+        eff_layers = min(eff_layers, self.n_layers_total)
+        if eff_layers > len(self._layer_states):
+            self._layer_states.extend({} for _ in range(eff_layers - len(self._layer_states)))
+
+        if not continue_from_state:
+            self._layer_states = [{} for _ in range(max(self.n_layers, eff_layers))]
+            self._causal_position = 0
+            self._causal_token_history = []
+            self._mhc_max_stochastic_err = 0.0
+
+        prompt_ids = [int(t) for t in token_ids] if token_ids is not None else self.tokenizer.encode(prompt)
         if not prompt_ids:
             raise IntelligenceError("Prompt encoded to 0 tokens; supply a non-empty prompt.")
-        x, emb_meta = self._fetch_rows(f"{self._model_prefix}embed_tokens.weight", prompt_ids)
-        x = np.ascontiguousarray(x, dtype=np.float32)
-        seq_len = int(x.shape[0])
-        positions = np.arange(seq_len, dtype=np.int64)
+        x_emb, emb_meta = self._fetch_rows(f"{self._model_prefix}embed_tokens.weight", prompt_ids)
+        x_emb = np.ascontiguousarray(x_emb, dtype=np.float32)
+        seq_len = int(x_emb.shape[0])
+        positions = np.arange(self._causal_position, self._causal_position + seq_len, dtype=np.int64)
+        self._causal_token_history.extend(prompt_ids)
+        self._causal_position += seq_len
+
+        x: np.ndarray = (
+            np.repeat(x_emb[:, None, :], self.mhc_streams, axis=1).astype(np.float32)
+            if self.use_mhc
+            else x_emb
+        )
 
         layer_reports: list[dict[str, Any]] = []
         total_experts_possible = 0
@@ -2730,7 +2879,7 @@ class StreamingTransformerEngine:
         layer0_f64_max_diff: float | None = None
         cuda_used = False
 
-        for l_idx in range(min(n_layers, self.n_layers_total)):
+        for l_idx in range(eff_layers):
             pfx = f"{self._model_prefix}layers.{l_idx}"
             mixer = self.layer_types[l_idx] if l_idx < len(self.layer_types) else self._resolve_layer_type(l_idx)
             attn_norm_name = f"{pfx}.input_layernorm.weight"
@@ -2739,6 +2888,17 @@ class StreamingTransformerEngine:
             for opt_n in (attn_norm_name, ffn_norm_name):
                 if self._has_tensor(opt_n):
                     base_names.append(opt_n)
+            if self.use_mhc:
+                for hc_sub in ("attn_hyper_connection", "mlp_hyper_connection"):
+                    for suf in (
+                        "hc_norm.weight",
+                        "input_mix_weight_down.weight",
+                        "input_mix_weight_up.weight",
+                        "block_inject_weight.weight",
+                    ):
+                        cand_hc = f"{pfx}.{hc_sub}.{suf}"
+                        if self._has_tensor(cand_hc):
+                            base_names.append(cand_hc)
             if mixer == "gdn":
                 for cand in (
                     f"{pfx}.linear_attn.in_proj_qkv.weight",
@@ -2791,32 +2951,44 @@ class StreamingTransformerEngine:
 
             self._prefetch_tensors(base_names, max_workers=4)
 
-            if self._has_tensor(attn_norm_name):
-                attn_norm, _ = self._fetch_weight(attn_norm_name)
-            elif self._has_tensor(f"{pfx}.attn_hyper_connection.hc_norm.weight"):
-                hc_n, _ = self._fetch_weight(f"{pfx}.attn_hyper_connection.hc_norm.weight")
-                attn_norm = np.ascontiguousarray(hc_n[: self.hidden_size], dtype=np.float32)
-            else:
-                attn_norm = np.ones(self.hidden_size, dtype=np.float32)
-
-            if self._has_tensor(ffn_norm_name):
-                ffn_norm, _ = self._fetch_weight(ffn_norm_name)
-            elif self._has_tensor(f"{pfx}.mlp_hyper_connection.hc_norm.weight"):
-                hc_fn, _ = self._fetch_weight(f"{pfx}.mlp_hyper_connection.hc_norm.weight")
-                ffn_norm = np.ascontiguousarray(hc_fn[: self.hidden_size], dtype=np.float32)
-            else:
-                ffn_norm = np.ones(self.hidden_size, dtype=np.float32)
-
             router_w, _ = self._fetch_weight(f"{pfx}.mlp.gate.weight")
 
             layer_slots: list[Any] = []
+            active_experts: set[int] = set()
+            is_fused_3d = False
             try:
-                h = self._rms_norm(x, attn_norm)
-                if mixer == "gdn":
-                    gd = self._load_gdn_weights(l_idx, pfx, slot_sink=layer_slots)
-                    cuda_used = cuda_used or any(getattr(s, "on_gpu", False) for s in layer_slots)
-                    x = x + self._exec_gdn_mixer(l_idx, gd, h)
+                mhc_attn = self._load_mhc_branch_weights(pfx, "mhc_attn", slot_sink=layer_slots) if self.use_mhc else None
+                mhc_ffn = self._load_mhc_branch_weights(pfx, "mhc_ffn", slot_sink=layer_slots) if self.use_mhc else None
+                cuda_used = cuda_used or any(getattr(s, "on_gpu", False) for s in layer_slots)
+
+                if self._has_tensor(attn_norm_name):
+                    attn_norm: np.ndarray | None = self._fetch_weight(attn_norm_name)[0]
+                elif mhc_attn is not None and mhc_attn.get("mode") == "dynamic_hc_lowrank":
+                    attn_norm = None
+                elif self._has_tensor(f"{pfx}.attn_hyper_connection.hc_norm.weight"):
+                    hc_n, _ = self._fetch_weight(f"{pfx}.attn_hyper_connection.hc_norm.weight")
+                    attn_norm = np.ascontiguousarray(hc_n[: self.hidden_size], dtype=np.float32)
                 else:
+                    attn_norm = np.ones(self.hidden_size, dtype=np.float32)
+
+                if self._has_tensor(ffn_norm_name):
+                    ffn_norm: np.ndarray | None = self._fetch_weight(ffn_norm_name)[0]
+                elif mhc_ffn is not None and mhc_ffn.get("mode") == "dynamic_hc_lowrank":
+                    ffn_norm = None
+                elif self._has_tensor(f"{pfx}.mlp_hyper_connection.hc_norm.weight"):
+                    hc_fn, _ = self._fetch_weight(f"{pfx}.mlp_hyper_connection.hc_norm.weight")
+                    ffn_norm = np.ascontiguousarray(hc_fn[: self.hidden_size], dtype=np.float32)
+                else:
+                    ffn_norm = np.ones(self.hidden_size, dtype=np.float32)
+
+                def _exec_moe_token_mixer(branch_in: np.ndarray) -> np.ndarray:
+                    nonlocal cuda_used
+                    h = self._rms_norm(branch_in, attn_norm) if attn_norm is not None else branch_in
+                    if mixer == "gdn":
+                        gd = self._load_gdn_weights(l_idx, pfx, slot_sink=layer_slots)
+                        cuda_used = cuda_used or any(getattr(s, "on_gpu", False) for s in layer_slots)
+                        return self._exec_gdn_mixer(l_idx, gd, h)
+
                     wq, _ = self._fetch_weight(f"{pfx}.self_attn.q_proj.weight")
                     wk, _ = self._fetch_weight(f"{pfx}.self_attn.k_proj.weight")
                     wv, _ = self._fetch_weight(f"{pfx}.self_attn.v_proj.weight")
@@ -2845,171 +3017,195 @@ class StreamingTransformerEngine:
                             q = self._rms_norm(q.reshape(-1, self.head_dim), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
                             k = self._rms_norm(k.reshape(-1, self.head_dim), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
                         else:
-                            # OLMoE applies full-width QK norm before reshape
                             q = self._rms_norm(q.reshape(seq_len, -1), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
                             k = self._rms_norm(k.reshape(seq_len, -1), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
-                    q = apply_rotary_emb(q, positions, theta=self.rope_theta)
-                    k = apply_rotary_emb(k, positions, theta=self.rope_theta)
+                    raw_lt = self.raw_layer_types[l_idx] if l_idx < len(self.raw_layer_types) else "full_attention"
+                    rp = self.rope_parameters.get(raw_lt)
+                    if not isinstance(rp, Mapping):
+                        rp = self.rope_parameters if ("rope_theta" in self.rope_parameters) else {}
+                    layer_theta = float(rp.get("rope_theta", self.rope_theta))
+                    layer_prf = float(rp.get("partial_rotary_factor", 1.0))
+
+                    q = apply_rotary_emb(q, positions, theta=layer_theta, partial_rotary_factor=layer_prf)
+                    k = apply_rotary_emb(k, positions, theta=layer_theta, partial_rotary_factor=layer_prf)
+
+                    st = self._layer_states[l_idx]
+                    if "k" not in st:
+                        k_full = k
+                        v_full = v
+                    else:
+                        k_full = np.concatenate([st["k"], k], axis=0)
+                        v_full = np.concatenate([st["v"], v], axis=0)
+                    st["k"] = np.ascontiguousarray(k_full, dtype=np.float32)
+                    st["v"] = np.ascontiguousarray(v_full, dtype=np.float32)
 
                     kv_groups = self.n_heads // self.n_kv_heads
-                    k_rep = np.repeat(k, kv_groups, axis=1) if kv_groups > 1 else k
-                    v_rep = np.repeat(v, kv_groups, axis=1) if kv_groups > 1 else v
+                    k_rep = np.repeat(k_full, kv_groups, axis=1) if kv_groups > 1 else k_full
+                    v_rep = np.repeat(v_full, kv_groups, axis=1) if kv_groups > 1 else v_full
 
+                    total_len = int(k_rep.shape[0])
                     scale = 1.0 / math.sqrt(self.head_dim)
-                    causal = np.triu(np.full((seq_len, seq_len), -1e30, dtype=np.float64), k=1)
+                    key_pos = np.arange(total_len, dtype=np.int64)[None, :]
+                    causal = np.where(key_pos > positions[:, None], -1e30, 0.0)
                     attn_heads: list[np.ndarray] = []
                     for hd in range(self.n_heads):
                         scores = (q[:, hd, :].astype(np.float64) @ k_rep[:, hd, :].astype(np.float64).T) * scale + causal
-                        st = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
-                        attn_heads.append(st.normalize().astype(np.float32))
-                    x = x + wo_s.linear_f32(np.concatenate(attn_heads, axis=-1))
+                        flash_st = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
+                        attn_heads.append(flash_st.normalize().astype(np.float32))
+                    return wo_s.linear_f32(np.concatenate(attn_heads, axis=-1))
 
-                # Router gate -> select ONLY Top-K active experts per token!
-                h_mlp = self._rms_norm(x, ffn_norm)
-                if self.inline_lifting:
-                    rl = self._moe_router_lifters.get(l_idx)
-                    if rl is None:
-                        rl = InlineMoERouterLifter(router_w, max_rank=self.inline_lift_max_rank)
-                        self._moe_router_lifters[l_idx] = rl
-                    r_logits, _ = rl.route_scores(h_mlp, top_k=top_k, norm_topk_only=norm_topk)
-                else:
-                    r_logits = h_mlp.astype(np.float64) @ router_w.astype(np.float64).T
-                r_probs = np.exp(r_logits - np.max(r_logits, axis=-1, keepdims=True))
-                r_probs = r_probs / np.sum(r_probs, axis=-1, keepdims=True)
-
-                token_top_idx: list[list[int]] = []
-                active_experts: set[int] = set()
-                for t in range(seq_len):
-                    idx = [int(e) for e in np.argsort(-r_probs[t])[:top_k]]
-                    token_top_idx.append(idx)
-                    active_experts.update(idx)
-
-                # Concurrently prefetch ONLY active experts' weights (supports per-expert, fused-3D, FP8, and FP4!)
-                fused_gate_up_name = f"{pfx}.mlp.experts.gate_up_proj"
-                fused_down_name = f"{pfx}.mlp.experts.down_proj"
-                is_fused_3d = self._has_tensor(fused_gate_up_name) and self._has_tensor(fused_down_name)
-                if not is_fused_3d:
-                    exp_names: list[str] = []
-                    for e in sorted(active_experts):
-                        exp_names.extend(
-                            [
-                                f"{pfx}.mlp.experts.{e}.gate_proj.weight",
-                                f"{pfx}.mlp.experts.{e}.up_proj.weight",
-                                f"{pfx}.mlp.experts.{e}.down_proj.weight",
-                            ]
-                        )
-                    self._prefetch_tensors(exp_names, max_workers=4)
-
-                exp_weights: dict[int, tuple[Any, Any, Any]] = {}
-                for e in sorted(active_experts):
-                    if is_fused_3d:
-                        egu, _ = self._fetch_expert_slice(fused_gate_up_name, e)
-                        mid = int(egu.shape[0]) // 2
-                        eg = np.ascontiguousarray(egu[:mid], dtype=np.float32)
-                        eu = np.ascontiguousarray(egu[mid:], dtype=np.float32)
-                        ed, _ = self._fetch_expert_slice(fused_down_name, e)
+                def _exec_moe_ffn_branch(branch_in: np.ndarray) -> np.ndarray:
+                    nonlocal cuda_used, is_fused_3d, layer0_f64_max_diff
+                    h_mlp = self._rms_norm(branch_in, ffn_norm) if ffn_norm is not None else branch_in
+                    if self.inline_lifting:
+                        rl = self._moe_router_lifters.get(l_idx)
+                        if rl is None:
+                            rl = InlineMoERouterLifter(router_w, max_rank=self.inline_lift_max_rank)
+                            self._moe_router_lifters[l_idx] = rl
+                        r_logits, _ = rl.route_scores(h_mlp, top_k=top_k, norm_topk_only=norm_topk)
                     else:
-                        eg, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.gate_proj.weight")
-                        eu, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.up_proj.weight")
-                        ed, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.down_proj.weight")
-                    if self.vram_pool is not None:
-                        eg_s: Any = _PooledWeightSlot(
-                            self.vram_pool,
-                            f"{self.repo_id}:{pfx}.exp.{e}.gate",
-                            eg,
-                            quant_mode=self.weight_quant_mode,
-                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
-                        )
-                        eu_s: Any = _PooledWeightSlot(
-                            self.vram_pool,
-                            f"{self.repo_id}:{pfx}.exp.{e}.up",
-                            eu,
-                            quant_mode=self.weight_quant_mode,
-                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
-                        )
-                        ed_s: Any = _PooledWeightSlot(
-                            self.vram_pool,
-                            f"{self.repo_id}:{pfx}.exp.{e}.down",
-                            ed,
-                            quant_mode=self.weight_quant_mode,
-                            keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
-                        )
-                    else:
-                        eg_s = _LinearWeightSlot(eg, use_cuda=self.use_cuda)
-                        eu_s = _LinearWeightSlot(eu, use_cuda=self.use_cuda)
-                        ed_s = _LinearWeightSlot(ed, use_cuda=self.use_cuda)
-                    cuda_used = cuda_used or eg_s.on_gpu
-                    layer_slots.extend([eg_s, eu_s, ed_s])
-                    exp_weights[e] = (eg_s, eu_s, ed_s)
+                        r_logits = h_mlp.astype(np.float64) @ router_w.astype(np.float64).T
+                    r_probs = np.exp(r_logits - np.max(r_logits, axis=-1, keepdims=True))
+                    r_probs = r_probs / np.sum(r_probs, axis=-1, keepdims=True)
 
-                moe_out = np.zeros_like(x, dtype=np.float64)
-                moe_ref64 = (
-                    np.zeros_like(x, dtype=np.float64)
-                    if (verify_layer0_f64 and l_idx == 0 and self.weight_quant_mode == "fp32")
-                    else None
-                )
-                for t in range(seq_len):
-                    idx = token_top_idx[t]
-                    w_sel = np.array([r_probs[t, e] for e in idx], dtype=np.float64)
-                    if norm_topk:
-                        w_sel = w_sel / np.sum(w_sel)
-                    ht = h_mlp[t:t + 1]
-                    for e, we in zip(idx, w_sel):
-                        eg_s, eu_s, ed_s = exp_weights[e]
-                        g = eg_s.linear_f32(ht).astype(np.float64)
-                        silu = (g / (1.0 + np.exp(-np.clip(g, -60.0, 60.0)))).astype(np.float32)
-                        u = eu_s.linear_f32(ht)
-                        y_e = ed_s.linear_f32(silu * u).astype(np.float64)
-                        moe_out[t] += we * y_e[0]
-                        if moe_ref64 is not None and eg_s.w_cpu is not None:
-                            ref_e = swiglu_mlp(
-                                ht.astype(np.float64),
-                                eg_s.w_cpu.astype(np.float64),
-                                eu_s.w_cpu.astype(np.float64),
-                                ed_s.w_cpu.astype(np.float64),
+                    token_top_idx: list[list[int]] = []
+                    for t in range(seq_len):
+                        idx = [int(e) for e in np.argsort(-r_probs[t])[:top_k]]
+                        token_top_idx.append(idx)
+                        active_experts.update(idx)
+
+                    fused_gate_up_name = f"{pfx}.mlp.experts.gate_up_proj"
+                    fused_down_name = f"{pfx}.mlp.experts.down_proj"
+                    is_fused_3d = self._has_tensor(fused_gate_up_name) and self._has_tensor(fused_down_name)
+                    if not is_fused_3d:
+                        exp_names: list[str] = []
+                        for e in sorted(active_experts):
+                            exp_names.extend(
+                                [
+                                    f"{pfx}.mlp.experts.{e}.gate_proj.weight",
+                                    f"{pfx}.mlp.experts.{e}.up_proj.weight",
+                                    f"{pfx}.mlp.experts.{e}.down_proj.weight",
+                                ]
                             )
-                            moe_ref64[t] += we * ref_e[0]
+                        self._prefetch_tensors(exp_names, max_workers=4)
 
-                if has_shared_exp:
-                    sg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.gate_proj.weight")
-                    su, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.up_proj.weight")
-                    sd, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.down_proj.weight")
-                    if self.vram_pool is not None:
-                        sg_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.gate", sg, quant_mode=self.weight_quant_mode)
-                        su_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.up", su, quant_mode=self.weight_quant_mode)
-                        sd_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.down", sd, quant_mode=self.weight_quant_mode)
-                    else:
-                        sg_s = _LinearWeightSlot(sg, use_cuda=self.use_cuda)
-                        su_s = _LinearWeightSlot(su, use_cuda=self.use_cuda)
-                        sd_s = _LinearWeightSlot(sd, use_cuda=self.use_cuda)
-                    layer_slots.extend([sg_s, su_s, sd_s])
-                    g_sh = sg_s.linear_f32(h_mlp).astype(np.float64)
-                    silu_sh = (g_sh / (1.0 + np.exp(-np.clip(g_sh, -60.0, 60.0)))).astype(np.float32)
-                    y_sh = sd_s.linear_f32(silu_sh * su_s.linear_f32(h_mlp)).astype(np.float64)
-                    if self._has_tensor(f"{pfx}.mlp.shared_expert_gate.weight"):
-                        w_shg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert_gate.weight")
-                        gate_sh = h_mlp.astype(np.float64) @ w_shg.astype(np.float64).T
-                        gate_sig = 1.0 / (1.0 + np.exp(-np.clip(gate_sh, -60.0, 60.0)))
-                        y_sh = y_sh * gate_sig
-                    else:
-                        gate_sig = None
-                    moe_out = moe_out + y_sh
+                    exp_weights: dict[int, tuple[Any, Any, Any]] = {}
+                    for e in sorted(active_experts):
+                        if is_fused_3d:
+                            egu, _ = self._fetch_expert_slice(fused_gate_up_name, e)
+                            mid = int(egu.shape[0]) // 2
+                            eg = np.ascontiguousarray(egu[:mid], dtype=np.float32)
+                            eu = np.ascontiguousarray(egu[mid:], dtype=np.float32)
+                            ed, _ = self._fetch_expert_slice(fused_down_name, e)
+                        else:
+                            eg, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.gate_proj.weight")
+                            eu, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.up_proj.weight")
+                            ed, _ = self._fetch_weight(f"{pfx}.mlp.experts.{e}.down_proj.weight")
+                        if self.vram_pool is not None:
+                            eg_s: Any = _PooledWeightSlot(
+                                self.vram_pool,
+                                f"{self.repo_id}:{pfx}.exp.{e}.gate",
+                                eg,
+                                quant_mode=self.weight_quant_mode,
+                                keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                            )
+                            eu_s: Any = _PooledWeightSlot(
+                                self.vram_pool,
+                                f"{self.repo_id}:{pfx}.exp.{e}.up",
+                                eu,
+                                quant_mode=self.weight_quant_mode,
+                                keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                            )
+                            ed_s: Any = _PooledWeightSlot(
+                                self.vram_pool,
+                                f"{self.repo_id}:{pfx}.exp.{e}.down",
+                                ed,
+                                quant_mode=self.weight_quant_mode,
+                                keep_cpu_ref=(verify_layer0_f64 and l_idx == 0),
+                            )
+                        else:
+                            eg_s = _LinearWeightSlot(eg, use_cuda=self.use_cuda)
+                            eu_s = _LinearWeightSlot(eu, use_cuda=self.use_cuda)
+                            ed_s = _LinearWeightSlot(ed, use_cuda=self.use_cuda)
+                        cuda_used = cuda_used or eg_s.on_gpu
+                        layer_slots.extend([eg_s, eu_s, ed_s])
+                        exp_weights[e] = (eg_s, eu_s, ed_s)
+
+                    moe_out = np.zeros_like(branch_in, dtype=np.float64)
+                    moe_ref64 = (
+                        np.zeros_like(branch_in, dtype=np.float64)
+                        if (verify_layer0_f64 and l_idx == 0 and self.weight_quant_mode == "fp32")
+                        else None
+                    )
+                    for t in range(seq_len):
+                        idx = token_top_idx[t]
+                        w_sel = np.array([r_probs[t, e] for e in idx], dtype=np.float64)
+                        if norm_topk:
+                            w_sel = w_sel / np.sum(w_sel)
+                        ht = h_mlp[t : t + 1]
+                        for e, we in zip(idx, w_sel):
+                            eg_s, eu_s, ed_s = exp_weights[e]
+                            g = eg_s.linear_f32(ht).astype(np.float64)
+                            silu = (g / (1.0 + np.exp(-np.clip(g, -60.0, 60.0)))).astype(np.float32)
+                            u = eu_s.linear_f32(ht)
+                            y_e = ed_s.linear_f32(silu * u).astype(np.float64)
+                            moe_out[t] += we * y_e[0]
+                            if moe_ref64 is not None and eg_s.w_cpu is not None:
+                                ref_e = swiglu_mlp(
+                                    ht.astype(np.float64),
+                                    eg_s.w_cpu.astype(np.float64),
+                                    eu_s.w_cpu.astype(np.float64),
+                                    ed_s.w_cpu.astype(np.float64),
+                                )
+                                moe_ref64[t] += we * ref_e[0]
+
+                    if has_shared_exp:
+                        sg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.gate_proj.weight")
+                        su, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.up_proj.weight")
+                        sd, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert.down_proj.weight")
+                        if self.vram_pool is not None:
+                            sg_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.gate", sg, quant_mode=self.weight_quant_mode)
+                            su_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.up", su, quant_mode=self.weight_quant_mode)
+                            sd_s: Any = _PooledWeightSlot(self.vram_pool, f"{self.repo_id}:{pfx}.sh_exp.down", sd, quant_mode=self.weight_quant_mode)
+                        else:
+                            sg_s = _LinearWeightSlot(sg, use_cuda=self.use_cuda)
+                            su_s = _LinearWeightSlot(su, use_cuda=self.use_cuda)
+                            sd_s = _LinearWeightSlot(sd, use_cuda=self.use_cuda)
+                        layer_slots.extend([sg_s, su_s, sd_s])
+                        cuda_used = cuda_used or sg_s.on_gpu
+                        g_sh = sg_s.linear_f32(h_mlp).astype(np.float64)
+                        silu_sh = (g_sh / (1.0 + np.exp(-np.clip(g_sh, -60.0, 60.0)))).astype(np.float32)
+                        y_sh = sd_s.linear_f32(silu_sh * su_s.linear_f32(h_mlp)).astype(np.float64)
+                        if self._has_tensor(f"{pfx}.mlp.shared_expert_gate.weight"):
+                            w_shg, _ = self._fetch_weight(f"{pfx}.mlp.shared_expert_gate.weight")
+                            gate_sh = h_mlp.astype(np.float64) @ w_shg.astype(np.float64).T
+                            gate_sig = 1.0 / (1.0 + np.exp(-np.clip(gate_sh, -60.0, 60.0)))
+                            y_sh = y_sh * gate_sig
+                        else:
+                            gate_sig = None
+                        moe_out = moe_out + y_sh
+                        if moe_ref64 is not None:
+                            ref_sh = swiglu_mlp(
+                                h_mlp.astype(np.float64),
+                                sg.astype(np.float64),
+                                su.astype(np.float64),
+                                sd.astype(np.float64),
+                            )
+                            if gate_sig is not None:
+                                ref_sh = ref_sh * gate_sig
+                            moe_ref64 = moe_ref64 + ref_sh
+
                     if moe_ref64 is not None:
-                        ref_sh = swiglu_mlp(
-                            h_mlp.astype(np.float64),
-                            sg.astype(np.float64),
-                            su.astype(np.float64),
-                            sd.astype(np.float64),
-                        )
-                        if gate_sig is not None:
-                            ref_sh = ref_sh * gate_sig
-                        moe_ref64 = moe_ref64 + ref_sh
+                        layer0_f64_max_diff = float(np.max(np.abs(moe_out - moe_ref64)))
+                    return moe_out.astype(np.float32)
 
-                if moe_ref64 is not None:
-                    layer0_f64_max_diff = float(np.max(np.abs(moe_out - moe_ref64)))
-
-                x = x + moe_out.astype(np.float32)
+                if self.use_mhc and mhc_attn is not None and mhc_ffn is not None:
+                    x = self._apply_mhc_sequence_branch(x, mhc_attn, _exec_moe_token_mixer)
+                    x = self._apply_mhc_sequence_branch(x, mhc_ffn, _exec_moe_ffn_branch)
+                else:
+                    x = x + _exec_moe_token_mixer(x)
+                    x = x + _exec_moe_ffn_branch(x)
                 self._observe_hidden_state(x, unit_id=f"moe:L{l_idx}")
             finally:
                 # Always free non-pooled GPU handles even on exception so VRAM stays strictly bounded!
@@ -3027,20 +3223,31 @@ class StreamingTransformerEngine:
                     "fused_3d": is_fused_3d,
                     "has_shared_expert": has_shared_exp,
                     "layer": l_idx,
+                    "mhc_mode": self._mhc_mode if self.use_mhc else "none",
                     "mixer": mixer,
                     "output_l2_norm": round(float(np.linalg.norm(x)), 6),
                 }
             )
 
-        self.last_hidden_state = x.copy()
+        collapse_slots: list[Any] = []
+        try:
+            x_final = self._collapse_mhc_streams(x, slot_sink=collapse_slots)
+            cuda_used = cuda_used or any(getattr(s, "on_gpu", False) for s in collapse_slots)
+        finally:
+            for s in collapse_slots:
+                s.close()
+
+        self.last_hidden_state = x_final.copy()
         sketch_dict = None
         if seq_len >= 2:
             sketch_dict = CenteredGramRelationalSketch.from_hidden_states(
-                self.repo_id, x.astype(np.float64).tolist()
+                self.repo_id, x_final.astype(np.float64).tolist()
             ).to_dict()
 
         return {
             "active_routes": dict(self.active_routes) if self.active_observer is not None else None,
+            "birkhoff_max_stochastic_err": self._mhc_max_stochastic_err if self.use_mhc else 0.0,
+            "causal_position": self._causal_position,
             "cuda_resident_active": cuda_used,
             "embedding_slice": emb_meta,
             "experts_fetched_fraction": round(total_experts_fetched / float(max(1, total_experts_possible)), 4),
@@ -3049,7 +3256,10 @@ class StreamingTransformerEngine:
             "inline_lifting_stats": self.inline_lifting_stats(),
             "layer0_moe_f64_max_diff": layer0_f64_max_diff,
             "layers": layer_reports,
+            "mhc_mode": self._mhc_mode if self.use_mhc else "none",
+            "mhc_streams": self.mhc_streams if self.use_mhc else 1,
             "model_type": self.model_type,
+            "n_layers_executed": eff_layers,
             "prompt": prompt,
             "prompt_token_ids": prompt_ids,
             "range_memory_stats": self.mem.stats(),
@@ -3058,6 +3268,7 @@ class StreamingTransformerEngine:
             "status": "PASS",
             "top_k": top_k,
             "total_seconds": round(time.perf_counter() - t0, 3),
+            "use_mhc": self.use_mhc,
             "vram_pool_stats": self.vram_pool.stats() if self.vram_pool is not None else None,
             "weight_quant_mode": self.weight_quant_mode,
         }

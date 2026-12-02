@@ -913,6 +913,11 @@ class VramResidentPool:
             if entry.cuda_handle is not None:
                 return self._bridge.linear_resident(entry.cuda_handle, entry.n_out, x_arr)
             assert entry.cpu_weight is not None
+            if x_arr.ndim == 2 and x_arr.shape[0] <= 16:
+                return np.ascontiguousarray(
+                    np.stack([entry.cpu_weight @ x_arr[i] for i in range(x_arr.shape[0])], axis=0),
+                    dtype=np.float32,
+                )
             return np.ascontiguousarray(x_arr @ entry.cpu_weight.T, dtype=np.float32)
         finally:
             with self._lock:

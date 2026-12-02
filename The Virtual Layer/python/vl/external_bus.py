@@ -1383,6 +1383,77 @@ def execute_local_path_stage(
             "kind": "sheaf_vote_aggregate",
         }
 
+    elif op == "mhc_birkhoff_mix":
+        import numpy as np
+
+        from vl.accel import BRIDGE
+
+        space_id = str(stage["space_id"])
+        mount = external_bus.get_mount(space_id)
+        offset = _req_non_bool_int(stage.get("offset", 0), "offset", lo=0)
+        length = _req_non_bool_int(stage.get("length", mount.total_bytes - offset), "length", lo=0)
+        hc = _req_non_bool_int(stage.get("streams", 4), "streams", lo=1, hi=8)
+        iters = _req_non_bool_int(stage.get("sinkhorn_iters", 20), "sinkhorn_iters", lo=1, hi=100)
+        chunk_bytes = _req_non_bool_int(
+            stage.get("chunk_bytes", min(external_bus.max_local_bytes, 16_384)),
+            "chunk_bytes",
+            lo=1,
+            hi=external_bus.max_local_bytes,
+        )
+        if offset + length > mount.total_bytes:
+            raise ExternalBusError("mhc_birkhoff_mix range exceeds external space.")
+        # Accumulate bounded byte-window projections into an S x S Birkhoff logit matrix (zero full copy!)
+        logit_acc = np.zeros((hc, hc), dtype=np.float64)
+        windows_mixed = 0
+        pos = offset
+        end = offset + length
+        while pos < end:
+            step = min(chunk_bytes, end - pos)
+            raw, _ = external_bus.read_window(space_id, pos, step, bypass_cache=True)
+            ext_bytes_scanned += len(raw)
+            arr_u8 = np.frombuffer(raw, dtype=np.uint8)
+            pad_len = (-len(arr_u8)) % (hc * hc)
+            if pad_len:
+                arr_u8 = np.concatenate([arr_u8, np.zeros(pad_len, dtype=np.uint8)])
+            mat_w = arr_u8.reshape(-1, hc, hc).astype(np.float64)
+            logit_acc += np.mean((mat_w - 127.5) / 127.5, axis=0)
+            windows_mixed += 1
+            pos += step
+        if windows_mixed > 0:
+            logit_acc /= float(windows_mixed)
+        logit_acc = np.clip(logit_acc + 2.0 * np.eye(hc, dtype=np.float64), -12.0, 12.0)
+        mixes = np.concatenate(
+            [np.zeros(hc, dtype=np.float32), np.zeros(hc, dtype=np.float32), logit_acc.astype(np.float32).ravel()]
+        )[None, :]
+        scale_v = np.ones(3, dtype=np.float32)
+        base_v = np.zeros((2 + hc) * hc, dtype=np.float32)
+        _, _, comb_out = BRIDGE.sinkhorn_birkhoff_f32(mixes, scale_v, base_v, hc, sinkhorn_iters=iters, eps=1e-6)
+        h_local = np.asarray(comb_out[0], dtype=np.float64)
+        # Birkhoff polytope B_S is closed under matrix multiplication (associative monoid composition across hops!)
+        if incoming_payload and incoming_payload.get("kind") == "mhc_birkhoff_state":
+            prev_h = np.asarray(incoming_payload["h_res"], dtype=np.float64)
+            if prev_h.shape != (hc, hc):
+                raise ExternalBusError(f"mhc_birkhoff_mix stream dimension mismatch: {prev_h.shape} != ({hc}, {hc}).")
+            h_total = h_local @ prev_h
+            windows_mixed += int(incoming_payload.get("windows_mixed", 0))
+        else:
+            h_total = h_local
+        row_err = float(np.max(np.abs(np.sum(h_total, axis=1) - 1.0)))
+        col_err = float(np.max(np.abs(np.sum(h_total, axis=0) - 1.0)))
+        max_stoch_err = max(row_err, col_err)
+        h_list = [[round(float(v), 8) for v in row] for row in h_total.tolist()]
+        out = {
+            "birkhoff_max_stochastic_err": round(max_stoch_err, 10),
+            "h_res": h_list,
+            "kind": "mhc_birkhoff_state",
+            "streams": hc,
+            "summary_digest": domain_digest(
+                "vl.mhc-birkhoff-path-state.v1",
+                {"h_res": h_list, "streams": hc, "windows_mixed": windows_mixed},
+            ),
+            "windows_mixed": windows_mixed,
+        }
+
     elif op == "capsule_step":
         cap_dict = (
             incoming_payload["capsule"]

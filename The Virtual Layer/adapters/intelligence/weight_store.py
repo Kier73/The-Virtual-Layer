@@ -12,7 +12,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+import json
 import math
+import struct
 from typing import Any, Protocol
 
 import numpy as np
@@ -651,6 +653,371 @@ def realize_mhc_residual(
         raise IntelligenceError("branch_fn must return a finite vector matching stream width D.")
     mixed = h_res.astype(np.float64) @ x.astype(np.float64) + np.outer(h_post, branch_out)
     return mixed.astype(np.float32), h_res
+
+
+def _grouped_gemma_rms_norm(
+    streams_tsd: np.ndarray,
+    hc_norm_weight_sd: np.ndarray,
+    *,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Per-stream Grouped Gemma RMSNorm: `(x_s / sqrt(mean(x_s^2) + eps)) * (1 + w_s)`."""
+    x = np.asarray(streams_tsd, dtype=np.float64)
+    if x.ndim != 3:
+        raise IntelligenceError(f"Expected 3D streams [T, S, D], got shape {x.shape}.")
+    t_len, s_cnt, d_dim = x.shape
+    w = np.asarray(hc_norm_weight_sd, dtype=np.float64).reshape(s_cnt, d_dim)
+    if not (np.isfinite(x).all() and np.isfinite(w).all()):
+        raise IntelligenceError("Non-finite value in _grouped_gemma_rms_norm.")
+    inv_rms = 1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + float(eps))
+    return (x * inv_rms * (1.0 + w[None, :, :])).astype(np.float32)
+
+
+def realize_dynamic_hc_lowrank_mhc(
+    streams_tsd: np.ndarray,
+    hc_norm_weight: np.ndarray,
+    input_mix_down: np.ndarray | Callable[[np.ndarray], np.ndarray],
+    input_mix_up: np.ndarray | Callable[[np.ndarray], np.ndarray],
+    block_inject_weight: np.ndarray | Callable[[np.ndarray], np.ndarray],
+    branch_seq_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    sinkhorn_iters: int = 20,
+    eps: float = 1e-6,
+    identity_bias: float = 2.0,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    r"""Exact 4-stream (general $S$-stream) dynamic `hc_lowrank` `mHC` Birkhoff residual mixing
+    matching `Qwen/Qwen3.8-Flash-Next-FP8` (`qwen4_exp`) `attn_hyper_connection` / `mlp_hyper_connection`:
+
+    1. Grouped Gemma RMSNorm across each stream $s \in \{0,\dots,S-1\}$:
+       $$\hat{\mathbf{X}}_{t,s} = \operatorname{RMSNorm}(\mathbf{X}_{t,s}; \varepsilon) \odot (1 + \mathbf{w}_{\text{hc},s}),
+         \qquad \hat{\mathbf{z}}_t = \operatorname{vec}(\hat{\mathbf{X}}_t) \in \mathbb{R}^{Sd}.$$
+    2. Low-rank dynamic stream gate (`hc_lowrank = r`, e.g. $r=320$):
+       $$\mathbf{u}_t = \operatorname{SiLU}(\mathbf{W}_{\text{down}} \hat{\mathbf{z}}_t) \in \mathbb{R}^{r},
+         \qquad \mathbf{G}_t = \operatorname{reshape}(\mathbf{W}_{\text{up}} \mathbf{u}_t, [S, d]).$$
+    3. Per-token dynamic Birkhoff doubly-stochastic projection via native Rust `vl-core` `sinkhorn_birkhoff_f32`:
+       $$L_{t,ij} = \frac{1}{\sqrt{d}}\langle \hat{\mathbf{X}}_{t,i}, \mathbf{G}_{t,j}\rangle + \gamma \delta_{ij}, \quad
+         p_{t,s} = \frac{1}{\sqrt{d}}\langle \hat{\mathbf{X}}_{t,s}, \mathbf{G}_{t,s}\rangle, \quad
+         q_{t,s} = \frac{(\mathbf{W}_{\text{inj}} \hat{\mathbf{z}}_t)_s}{S},$$
+       $$\bigl(\mathbf{h}_{\text{pre}}(t),\; \mathbf{h}_{\text{post}}(t),\; \mathbf{H}_{\text{res}}(t)\bigr)
+         = \operatorname{SinkhornBirkhoff}_{T}(p_t, q_t, L_t), \qquad \mathbf{H}_{\text{res}}(t) \in \mathcal{B}_S.$$
+    4. Branch execution and Birkhoff-constrained $S$-stream residual injection:
+       $$\mathbf{x}_{\text{branch}}(t) = \sum_{s=0}^{S-1} h_{\text{pre},s}(t)\,\hat{\mathbf{X}}_{t,s}, \qquad
+         \mathbf{y} = \mathcal{F}(\mathbf{x}_{\text{branch}}), \qquad
+         \mathbf{X}'_t = \mathbf{H}_{\text{res}}(t)\,\mathbf{X}_t + \mathbf{h}_{\text{post}}(t)\,\mathbf{y}_t^\top.$$
+    """
+    x = np.ascontiguousarray(streams_tsd, dtype=np.float32)
+    if x.ndim != 3 or x.shape[0] < 1 or x.shape[1] < 1 or x.shape[2] < 1:
+        raise IntelligenceError(f"realize_dynamic_hc_lowrank_mhc expects [T, S, D], got {x.shape}.")
+    t_len, hc, d_dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    sd = hc * d_dim
+    w_norm = np.asarray(hc_norm_weight, dtype=np.float32).ravel()
+    if w_norm.size != sd:
+        raise IntelligenceError(f"hc_norm_weight size {w_norm.size} != S*D ({sd}).")
+
+    x_hat = _grouped_gemma_rms_norm(x, w_norm, eps=eps)  # [T, S, D]
+    z_hat = np.ascontiguousarray(x_hat.reshape(t_len, sd), dtype=np.float32)  # [T, S*D]
+
+    def _apply_lin(op: np.ndarray | Callable[[np.ndarray], np.ndarray], inp: np.ndarray) -> np.ndarray:
+        if callable(op):
+            return np.ascontiguousarray(op(inp), dtype=np.float32)
+        w = np.asarray(op, dtype=np.float32)
+        if w.ndim != 2 or w.shape[1] != inp.shape[1]:
+            raise IntelligenceError(f"Linear weight shape {w.shape} incompatible with input {inp.shape}.")
+        return np.ascontiguousarray(inp.astype(np.float64) @ w.astype(np.float64).T, dtype=np.float32)
+
+    low_raw = _apply_lin(input_mix_down, z_hat).astype(np.float64)  # [T, r]
+    low_silu = (low_raw / (1.0 + np.exp(-np.clip(low_raw, -60.0, 60.0)))).astype(np.float32)
+    g_flat = _apply_lin(input_mix_up, low_silu)  # [T, S*D]
+    if g_flat.shape != (t_len, sd):
+        raise IntelligenceError(f"input_mix_up output shape {g_flat.shape} != ({t_len}, {sd}).")
+    g_tsd = g_flat.reshape(t_len, hc, d_dim).astype(np.float64)
+
+    inj_raw = _apply_lin(block_inject_weight, z_hat).astype(np.float64)  # [T, S]
+    if inj_raw.shape != (t_len, hc):
+        raise IntelligenceError(f"block_inject_weight output shape {inj_raw.shape} != ({t_len}, {hc}).")
+    q_logits = inj_raw / float(hc)
+
+    x_hat64 = x_hat.astype(np.float64)
+    inv_sqrt_d = 1.0 / math.sqrt(float(d_dim))
+    # Dynamic per-token affinity matrix L_{t, i, j} = <x_hat_{t,i}, G_{t,j}> / sqrt(d) + gamma * I
+    aff_tss = np.einsum("tid,tjd->tij", x_hat64, g_tsd) * inv_sqrt_d
+    eye_s = np.eye(hc, dtype=np.float64)
+    l_logits = np.clip(aff_tss + float(identity_bias) * eye_s[None, :, :], -20.0, 20.0)
+    p_logits = np.clip(np.diagonal(aff_tss, axis1=1, axis2=2), -20.0, 20.0)
+    q_logits = np.clip(q_logits, -20.0, 20.0)
+
+    mixes = np.concatenate(
+        [p_logits, q_logits, l_logits.reshape(t_len, hc * hc)],
+        axis=1,
+    ).astype(np.float32)
+    scale = np.ones(3, dtype=np.float32)
+    base = np.zeros((2 + hc) * hc, dtype=np.float32)
+    try:
+        pre_out, post_out, comb_out = BRIDGE.sinkhorn_birkhoff_f32(
+            mixes, scale, base, hc, sinkhorn_iters=sinkhorn_iters, eps=eps
+        )
+    except ValueError as exc:
+        raise IntelligenceError(str(exc)) from exc
+
+    h_pre = np.asarray(pre_out, dtype=np.float64)   # [T, S]
+    h_post = np.asarray(post_out, dtype=np.float64)  # [T, S]
+    h_res = np.asarray(comb_out, dtype=np.float64)   # [T, S, S] in Birkhoff polytope B_S
+
+    # Verify doubly-stochastic Birkhoff polytope residual error
+    row_err = float(np.max(np.abs(np.sum(h_res, axis=2) - 1.0)))
+    col_err = float(np.max(np.abs(np.sum(h_res, axis=1) - 1.0)))
+    max_stoch_err = max(row_err, col_err)
+
+    branch_in = np.einsum("ts,tsd->td", h_pre, x_hat64).astype(np.float32)
+    branch_out = np.asarray(branch_seq_fn(branch_in), dtype=np.float64)
+    if branch_out.shape != (t_len, d_dim) or not np.isfinite(branch_out).all():
+        raise IntelligenceError(
+            f"branch_seq_fn must return finite shape ({t_len}, {d_dim}), got {branch_out.shape}."
+        )
+    mixed = np.einsum("tij,tjd->tid", h_res, x.astype(np.float64)) + h_post[:, :, None] * branch_out[:, None, :]
+    return (
+        np.ascontiguousarray(mixed, dtype=np.float32),
+        np.ascontiguousarray(h_res, dtype=np.float32),
+        {
+            "birkhoff_max_stochastic_err": max_stoch_err,
+            "hc_lowrank": int(low_silu.shape[1]),
+            "hc_streams": hc,
+            "h_pre_mean": float(np.mean(h_pre)),
+            "h_post_mean": float(np.mean(h_post)),
+        },
+    )
+
+
+def realize_hc_lowrank_mixer_collapse(
+    streams_tsd: np.ndarray,
+    hc_norm_weight: np.ndarray,
+    input_mix_down: np.ndarray | Callable[[np.ndarray], np.ndarray],
+    input_mix_up: np.ndarray | Callable[[np.ndarray], np.ndarray],
+    *,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Collapse final $S$-stream hidden tensor `[T, S, D] -> [T, D]` using `hyper_connection_mixer`."""
+    x = np.ascontiguousarray(streams_tsd, dtype=np.float32)
+    t_len, hc, d_dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    sd = hc * d_dim
+    x_hat = _grouped_gemma_rms_norm(x, hc_norm_weight, eps=eps)
+    z_hat = np.ascontiguousarray(x_hat.reshape(t_len, sd), dtype=np.float32)
+    low_raw = (
+        np.ascontiguousarray(input_mix_down(z_hat), dtype=np.float64)
+        if callable(input_mix_down)
+        else (z_hat.astype(np.float64) @ np.asarray(input_mix_down, dtype=np.float64).T)
+    )
+    low_silu = (low_raw / (1.0 + np.exp(-np.clip(low_raw, -60.0, 60.0)))).astype(np.float32)
+    g_flat = (
+        np.ascontiguousarray(input_mix_up(low_silu), dtype=np.float64)
+        if callable(input_mix_up)
+        else (low_silu.astype(np.float64) @ np.asarray(input_mix_up, dtype=np.float64).T)
+    )
+    g_sig = 1.0 / (1.0 + np.exp(-np.clip(g_flat.reshape(t_len, hc, d_dim), -60.0, 60.0)))
+    collapsed = np.mean(x.astype(np.float64) + g_sig * x_hat.astype(np.float64), axis=1)
+    return np.ascontiguousarray(collapsed, dtype=np.float32)
+
+
+class ExternalBusSafetensorsWeightProvider:
+    r"""Universal `ExternalMemoryBus`-backed sharded Safetensors `WeightProvider`.
+
+    Unifies external frontier models (local file shards, HTTP `Range:` shards, or federated
+    `VLDaemon` peer shards) directly onto `ExternalMemoryBus` so bulk model weights remain
+    permanently external under a strict bounded RAM ceiling:
+    $$M_{\text{bus,resident}}(t) \le B_{\text{bus}} \ll \sum_{s} |\text{shard}_s|.$$
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        config: Mapping[str, Any],
+        bus: Any,
+        shard_spaces: Mapping[str, str],
+        weight_map: Mapping[str, str] | None = None,
+        revision: str = "external-bus",
+        vram_pool: VramResidentPool | None = None,
+        active_observer: ActiveStreamObserver | None = None,
+    ) -> None:
+        if not shard_spaces:
+            raise IntelligenceError("ExternalBusSafetensorsWeightProvider requires at least one mounted shard space.")
+        self.model_id = str(model_id)
+        self.repo_id = self.model_id
+        self.revision = str(revision)
+        self.config = dict(config)
+        self.bus = bus
+        self.shard_spaces: dict[str, str] = dict(shard_spaces)
+        self.vram_pool = vram_pool
+        self.active_observer = (
+            active_observer
+            if active_observer is not None
+            else ActiveStreamObserver(dimension=32, stream_id=f"bus-weights:{self.model_id}")
+        )
+
+        # Parse ONLY the compact Safetensors JSON headers strictly via ExternalMemoryBus bounded reads!
+        self._shard_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        self.weight_map: dict[str, str] = {}
+        total_bytes = 0
+        for shard_name, space_id in self.shard_spaces.items():
+            mount = self.bus.get_mount(space_id)
+            total_bytes += int(mount.total_bytes)
+            hdr_len_bytes = self._read_bus_span(space_id, 0, 8)
+            hdr_len = int(struct.unpack("<Q", hdr_len_bytes)[0])
+            if hdr_len <= 0 or 8 + hdr_len > int(mount.total_bytes):
+                raise IntelligenceError(f"Corrupted safetensors header length {hdr_len} on space {space_id!r}.")
+            hdr_raw = self._read_bus_span(space_id, 8, hdr_len)
+            hdr_doc = json.loads(hdr_raw.decode("utf-8"))
+            self._shard_headers[shard_name] = (8 + hdr_len, hdr_doc)
+            if weight_map is None:
+                for t_name in hdr_doc:
+                    if t_name != "__metadata__":
+                        self.weight_map[str(t_name)] = shard_name
+        if weight_map is not None:
+            self.weight_map = {str(k): str(v) for k, v in weight_map.items()}
+
+        self.total_model_bytes: int = total_bytes
+        self._tensor_fetches: int = 0
+        self._bytes_read_via_bus: int = 0
+
+        self.arch = inspect_model_architecture(
+            self.config,
+            tensor_names=list(self.weight_map.keys()),
+            total_model_bytes=self.total_model_bytes,
+        )
+        wm_digest = domain_digest(
+            "vl.external-bus-weight-map.v1",
+            {"entries": [[k, self.weight_map[k]] for k in sorted(self.weight_map.keys())]},
+        )
+        self.contract = ModelGroundContract(
+            model_id=self.model_id,
+            revision=self.revision,
+            architecture=self.arch,
+            tensor_descriptors={
+                "bus_max_local_bytes": {"value": int(self.bus.max_local_bytes)},
+                "shard_count": {"count": len(self.shard_spaces)},
+                "tensor_count": {"count": len(self.weight_map)},
+                "weight_map_digest": {"sha256": wm_digest},
+            },
+            evidence_scope="OBSERVED_RANGE",
+        )
+
+    def _read_bus_span(self, space_id: str, offset: int, length: int) -> bytes:
+        """Read arbitrary span `[offset, offset+length)` strictly in `<= bus.max_local_bytes` windows."""
+        if length == 0:
+            return b""
+        cap = int(self.bus.max_local_bytes)
+        if length <= cap:
+            raw, _ = self.bus.read_window(space_id, offset, length)
+            return raw
+        out = bytearray()
+        pos = offset
+        end = offset + length
+        while pos < end:
+            step = min(cap, end - pos)
+            chunk, _ = self.bus.read_window(space_id, pos, step, bypass_cache=True)
+            out.extend(chunk)
+            pos += step
+        return bytes(out)
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self.weight_map
+
+    def _tensor_meta(self, name: str) -> tuple[str, int, str, tuple[int, ...], int, int]:
+        if name not in self.weight_map:
+            raise IntelligenceError(f"Tensor {name!r} not found in ExternalBusSafetensorsWeightProvider.")
+        shard_name = self.weight_map[name]
+        space_id = self.shard_spaces[shard_name]
+        data_base, hdr = self._shard_headers[shard_name]
+        if name not in hdr:
+            raise IntelligenceError(f"Tensor {name!r} missing from header of shard {shard_name!r}.")
+        info = hdr[name]
+        dt = str(info["dtype"]).upper()
+        shape = tuple(int(s) for s in info["shape"])
+        o0, o1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+        return space_id, data_base + o0, dt, shape, o1 - o0, data_base
+
+    def prefetch_tensors(self, names: Sequence[str], *, max_workers: int = 4) -> None:
+        _ = (names, max_workers)
+
+    def _decode_with_optional_scale(self, name: str, raw: bytes, dt: str, shape: tuple[int, ...]) -> np.ndarray:
+        if dt in ("F8_E4M3", "FP8_E4M3", "FP8"):
+            scale_name = None
+            for cand in (f"{name}_scale_inv", f"{name}.scale_inv", f"{name}_scale"):
+                if self.has_tensor(cand):
+                    scale_name = cand
+                    break
+            scales = self.fetch_weight(scale_name)[0] if scale_name is not None else None
+            return decode_wire_tensor(raw, dt, shape, scales=scales, scale_dtype="F32")
+        return decode_wire_tensor(raw, dt, shape)
+
+    def fetch_weight(self, name: str) -> tuple[np.ndarray, dict[str, Any]]:
+        space_id, abs_off, dt, shape, n_bytes, _ = self._tensor_meta(name)
+        raw = self._read_bus_span(space_id, abs_off, n_bytes)
+        arr = self._decode_with_optional_scale(name, raw, dt, shape)
+        self._tensor_fetches += 1
+        self._bytes_read_via_bus += n_bytes
+        return arr, {
+            "bytes_read": n_bytes,
+            "dtype": dt,
+            "offset": abs_off,
+            "shape": list(shape),
+            "space_id": space_id,
+        }
+
+    def fetch_rows(self, name: str, row_indices: Sequence[int]) -> tuple[np.ndarray, dict[str, Any]]:
+        space_id, abs_off, dt, shape, n_bytes, _ = self._tensor_meta(name)
+        if len(shape) != 2:
+            raise IntelligenceError(f"fetch_rows requires 2D tensor, got {name!r} shape {shape}.")
+        n_rows, n_cols = shape
+        if n_rows < 1 or n_bytes % n_rows != 0:
+            raise IntelligenceError(f"Invalid row byte stride on tensor {name!r}.")
+        row_bytes = n_bytes // n_rows
+        rows: list[np.ndarray] = []
+        total_read = 0
+        for r_idx in row_indices:
+            ri = int(r_idx)
+            if not (0 <= ri < n_rows):
+                raise IntelligenceError(f"Row index {ri} out of bounds for {name!r} ({n_rows} rows).")
+            raw_row = self._read_bus_span(space_id, abs_off + ri * row_bytes, row_bytes)
+            rows.append(decode_wire_tensor(raw_row, dt, (1, n_cols))[0])
+            total_read += row_bytes
+        self._tensor_fetches += 1
+        self._bytes_read_via_bus += total_read
+        return np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float32), {
+            "bytes_read": total_read,
+            "rows_fetched": len(rows),
+            "space_id": space_id,
+        }
+
+    def fetch_expert_slice(self, name: str, expert_idx: int) -> tuple[np.ndarray, dict[str, Any]]:
+        space_id, abs_off, dt, shape, n_bytes, _ = self._tensor_meta(name)
+        if len(shape) != 3:
+            raise IntelligenceError(f"fetch_expert_slice requires 3D fused tensor, got {shape}.")
+        n_exp = shape[0]
+        if not (0 <= expert_idx < n_exp) or n_bytes % n_exp != 0:
+            raise IntelligenceError(f"Expert index {expert_idx} out of bounds for {name!r}.")
+        exp_bytes = n_bytes // n_exp
+        raw = self._read_bus_span(space_id, abs_off + expert_idx * exp_bytes, exp_bytes)
+        arr = decode_wire_tensor(raw, dt, (shape[1], shape[2]))
+        self._tensor_fetches += 1
+        self._bytes_read_via_bus += exp_bytes
+        return arr, {"bytes_read": exp_bytes, "expert_idx": expert_idx, "space_id": space_id}
+
+    def stats(self) -> dict[str, Any]:
+        bstats = self.bus.stats()
+        return {
+            "bus_evictions": bstats["evictions"],
+            "bus_max_local_bytes": bstats["max_local_bytes"],
+            "bus_peak_resident_bytes": bstats["peak_resident_bytes"],
+            "bus_resident_bytes": bstats["resident_bytes"],
+            "bytes_read_via_bus": self._bytes_read_via_bus,
+            "local_memory_ratio": round(bstats["peak_resident_bytes"] / max(1, self.total_model_bytes), 6),
+            "model_id": self.model_id,
+            "shard_count": len(self.shard_spaces),
+            "tensor_count": len(self.weight_map),
+            "tensor_fetches": self._tensor_fetches,
+            "total_model_bytes": self.total_model_bytes,
+        }
 
 
 # ============================================================================
