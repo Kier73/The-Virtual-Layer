@@ -25,6 +25,10 @@ static mut SCRATCH_OUT: [u8; 64] = [0u8; 64];
 static mut SCRATCH_CAPSULE_OUT: [u8; 65536] = [0u8; 65536];
 static mut GF2_CUR_A: [u64; 4096] = [0u64; 4096];
 static mut GF2_NXT_A: [u64; 4096] = [0u64; 4096];
+static mut SHA_STATE_H: [u32; 8] = [0u32; 8];
+static mut SHA_STATE_BUF: [u8; 64] = [0u8; 64];
+static mut SHA_STATE_BUF_LEN: usize = 0;
+static mut SHA_STATE_TOTAL_BYTES: u64 = 0;
 
 #[no_mangle]
 pub extern "C" fn vl_wasm_scratch_in_ptr() -> *mut u8 {
@@ -141,6 +145,101 @@ pub unsafe extern "C" fn vl_wasm_sha256(len: usize) -> i32 {
     let out = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SCRATCH_OUT) as *mut u8, 32);
     for i in 0..8 {
         out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    0
+}
+
+/// Initialize streaming FIPS 180-4 SHA-256 state for arbitrary-length messages (`> 65536` bytes).
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_sha256_init() {
+    let h = &mut *core::ptr::addr_of_mut!(SHA_STATE_H);
+    *h = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let buf = &mut *core::ptr::addr_of_mut!(SHA_STATE_BUF);
+    buf.fill(0);
+    *core::ptr::addr_of_mut!(SHA_STATE_BUF_LEN) = 0;
+    *core::ptr::addr_of_mut!(SHA_STATE_TOTAL_BYTES) = 0;
+}
+
+/// Feed `len` bytes (`len <= 65536`) from `SCRATCH_IN` into the streaming FIPS 180-4 SHA-256 state.
+/// Returns `0` on success or `-1` on invalid length.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution after `vl_wasm_sha256_init`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_sha256_update(len: usize) -> i32 {
+    if len > 65536 {
+        return -1;
+    }
+    let data = core::slice::from_raw_parts(core::ptr::addr_of!(SCRATCH_IN) as *const u8, len);
+    let h = &mut *core::ptr::addr_of_mut!(SHA_STATE_H);
+    let buf = &mut *core::ptr::addr_of_mut!(SHA_STATE_BUF);
+    let buf_len = &mut *core::ptr::addr_of_mut!(SHA_STATE_BUF_LEN);
+    let total = &mut *core::ptr::addr_of_mut!(SHA_STATE_TOTAL_BYTES);
+    *total = total.wrapping_add(len as u64);
+
+    let mut pos = 0usize;
+    if *buf_len > 0 {
+        let need = 64 - *buf_len;
+        if len < need {
+            buf[*buf_len..*buf_len + len].copy_from_slice(data);
+            *buf_len += len;
+            return 0;
+        }
+        buf[*buf_len..64].copy_from_slice(&data[..need]);
+        compress(h, buf);
+        *buf_len = 0;
+        pos = need;
+    }
+    let mut blk = [0u8; 64];
+    while pos + 64 <= len {
+        blk.copy_from_slice(&data[pos..pos + 64]);
+        compress(h, &blk);
+        pos += 64;
+    }
+    let rem = len - pos;
+    if rem > 0 {
+        buf[..rem].copy_from_slice(&data[pos..len]);
+        *buf_len = rem;
+    }
+    0
+}
+
+/// Finalize streaming FIPS 180-4 SHA-256 and write the 32-byte big-endian digest into `SCRATCH_OUT`.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution after `vl_wasm_sha256_init`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_sha256_finish() -> i32 {
+    let h = &mut *core::ptr::addr_of_mut!(SHA_STATE_H);
+    let buf = &mut *core::ptr::addr_of_mut!(SHA_STATE_BUF);
+    let rem = *core::ptr::addr_of!(SHA_STATE_BUF_LEN);
+    let total_bytes = *core::ptr::addr_of!(SHA_STATE_TOTAL_BYTES);
+
+    let mut blk = [0u8; 64];
+    blk[..rem].copy_from_slice(&buf[..rem]);
+    blk[rem] = 0x80;
+    if rem + 1 > 56 {
+        compress(h, &blk);
+        blk.fill(0);
+    }
+    let bit_len = total_bytes.wrapping_mul(8);
+    blk[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(h, &blk);
+
+    let out = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SCRATCH_OUT) as *mut u8, 32);
+    let mut i = 0usize;
+    while i < 8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+        i += 1;
     }
     0
 }

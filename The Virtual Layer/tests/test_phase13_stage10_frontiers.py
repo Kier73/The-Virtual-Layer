@@ -21,8 +21,11 @@ import pytest
 
 from adapters.intelligence.lifting_and_distill import _raw_http_fetch_no_redirect
 from vl.authority import AuthorityRefusedError
+from vl.capsule import ExternalSpaceAnchor, KeyStateCapsule, verify_cross_interpreter_parity
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.external_bus import (
+    ActivePathComputeFabric,
+    ExternalMemoryBus,
     HttpRangeSpaceMount,
     PeerDaemonSpaceMount,
     ProceduralExternalSpaceMount,
@@ -72,6 +75,14 @@ def _generate_test_tls_pki(cert_dir: Path) -> dict[str, Path]:
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
     except ImportError:
         openssl_bin = shutil.which("openssl")
+        if openssl_bin is None:
+            for cand in (
+                Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+                Path(r"C:\Program Files\Git\mingw64\bin\openssl.exe"),
+            ):
+                if cand.is_file():
+                    openssl_bin = str(cand)
+                    break
         assert openssl_bin is not None, "Need either cryptography or openssl CLI to generate test PKI"
         ca_key = cert_dir / "ca.key"
         ca_cnf = cert_dir / "ca.cnf"
@@ -504,3 +515,282 @@ def test_m101_linux_federated_3netns_routed_tls_path_compute(tmp_path: Path) -> 
     a_py_v, a_js_v = _audit_both(res["vision_receipt"], tmp_path, "m101_netns_vis")
     assert a_py_x["receipt_digest"] == a_js_x["receipt_digest"]
     assert a_py_v["receipt_digest"] == a_js_v["receipt_digest"]
+
+
+def _build_m102_test_capsules_and_receipt() -> tuple[list[tuple[KeyStateCapsule, int]], dict[str, Any]]:
+    # 1. LCG capsule with non-trivial coordinate frame (origin=100, stride=2) + COMPLETE external anchor
+    cap_lcg = KeyStateCapsule.from_lcg(
+        capsule_id="m102.lcg",
+        a=1103515245,
+        c=12345,
+        modulus=1 << 31,
+        x0=42,
+        origin=100,
+        stride=2,
+        tick=140,
+        external_anchors=(
+            ExternalSpaceAnchor(
+                space_id="ext.m102.anchor",
+                offset=0,
+                length=512,
+                sha256="a" * 64,
+                scope="COMPLETE",
+            ),
+        ),
+    )
+    # 2. Reversible cubic shear capsule (negative inverse step tested too!)
+    cap_shear = KeyStateCapsule.from_cubic_shear(capsule_id="m102.shear", x0=0x12345678, k=0x00070000)
+    # 3. RV32 Z/2^32Z affine loop capsule
+    cap_z32 = KeyStateCapsule.from_affine_z32(
+        capsule_id="m102.rv32_z32",
+        values=[5, 7, 1],
+        matrix=[[1, 1, 1], [0, 1, 3], [0, 0, 1]],
+        rv32_meta={"cnt_reg": 12, "loop_pc": 0x104, "reg_ids": [10, 11], "trips_remaining": 500},
+    )
+    # 4. RV32 GF(2) xorshift32 capsule
+    def _xs32(v: int) -> int:
+        v &= 0xFFFF_FFFF
+        v ^= (v << 13) & 0xFFFF_FFFF
+        v ^= (v >> 17) & 0xFFFF_FFFF
+        v ^= (v << 5) & 0xFFFF_FFFF
+        return v & 0xFFFF_FFFF
+
+    a_cols = [_xs32(1 << j) if j < 32 else 0 for j in range(64)]
+    cap_gf2 = KeyStateCapsule.from_gf2_affine(
+        capsule_id="m102.rv32_gf2",
+        n_words=1,
+        x_words=[0xDEADBEEF],
+        b_words=[0],
+        a_cols=a_cols,
+        rv32_meta={"cnt_reg": 11, "loop_pc": 0x208, "reg_ids": [10], "trips_remaining": 500},
+    )
+
+    bus = ExternalMemoryBus(max_local_bytes=16_384)
+    bus.mount(ProceduralExternalSpaceMount("m102-space", total_bytes=65_536))
+    fab = ActivePathComputeFabric(bus)
+    path_res = fab.execute_pipeline(
+        [{"hop_id": "m102-xor", "stage": {"chunk_bytes": 8192, "op": "word_xor_checksum", "space_id": "m102-space"}}],
+        pipeline_id="m102-browser-audit-path",
+    )
+    return [(cap_lcg, 1000), (cap_shear, 7777), (cap_z32, 250), (cap_gf2, 250)], path_res["receipt"]
+
+
+def test_m102_browser_executable_zero_import_wasm_and_auditor(tmp_path: Path) -> None:
+    """Verify zero-import `web/vl_browser_runtime.mjs` + `web/index.html` + `vl_wasm.wasm` parity in Node & real headless browser."""
+    wasm_path = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+    runtime_js = WORKSPACE_ROOT / "web" / "vl_browser_runtime.mjs"
+    index_html = WORKSPACE_ROOT / "web" / "index.html"
+    assert wasm_path.is_file(), "vl_wasm.wasm must be built"
+    assert runtime_js.is_file() and index_html.is_file()
+
+    # Zero-import static guarantee: web/vl_browser_runtime.mjs has ZERO `import` statements!
+    js_src = runtime_js.read_text(encoding="utf-8")
+    assert "\nimport " not in f"\n{js_src}"
+    assert "node:" not in js_src
+
+    caps_with_steps, path_receipt = _build_m102_test_capsules_and_receipt()
+
+    # Ground-truth Python + Rust + Node-WASM parity for all 4 capsules
+    expected_steps: list[dict[str, Any]] = []
+    for cap, delta in caps_with_steps:
+        par = verify_cross_interpreter_parity(cap, delta)
+        assert par["bit_identical"] is True
+        nxt_py, nav_py = cap.navigate(delta, interpreter="python")
+        expected_steps.append(
+            {
+                "capsule": cap.to_dict(),
+                "delta": delta,
+                "expected_digest": nxt_py.capsule_digest,
+                "expected_wire_sha256": nav_py["wire_sha256"],
+            }
+        )
+
+    # Optional 5th runtime (C11 bare-metal vl-rv32-runner) binary VLKC handoff when available on Linux
+    c11_vlkc_cases: list[dict[str, Any]] = []
+    runner_bin = WORKSPACE_ROOT / "adapters" / "rv32_boot" / "build" / "vl-rv32-runner"
+    if sys.platform == "linux" and runner_bin.is_file():
+        from vl.accel import BRIDGE
+
+        for elf_name, trips in (("affine_loop.elf", 50000), ("xorshift_loop.elf", 50001)):
+            elf_p = WORKSPACE_ROOT / "adapters" / "rv32_boot" / "build" / elf_name
+            if not elf_p.is_file():
+                continue
+            out_vlkc = tmp_path / f"{elf_name}.vlkc"
+            subprocess.run(
+                [str(runner_bin), str(elf_p), "--emit-capsule", str(out_vlkc)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            wire_in = out_vlkc.read_bytes()
+            _, exp_wire_sha = BRIDGE.capsule_step_binary(wire_in, trips, force_python=False)
+            c11_vlkc_cases.append(
+                {
+                    "delta": trips,
+                    "expected_wire_sha256": exp_wire_sha,
+                    "name": elf_name,
+                    "wire_in_hex": wire_in.hex(),
+                }
+            )
+
+    # 1. Verify `web/vl_browser_runtime.mjs` directly under Node ES modules (zero Node built-ins inside runtime!)
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    payload_file = tmp_path / "m102_vectors.json"
+    payload_file.write_text(
+        json.dumps({"c11_vlkc_cases": c11_vlkc_cases, "cases": expected_steps, "path_receipt": path_receipt}, sort_keys=True),
+        encoding="utf-8",
+    )
+    node_harness = (
+        "import fs from 'node:fs';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        "const modUrl = pathToFileURL(process.argv[1]).href;\n"
+        "const { instantiateVlWasm, BrowserAuditError } = await import(modUrl);\n"
+        "const wasmBytes = new Uint8Array(fs.readFileSync(process.argv[2]));\n"
+        "const rt = await instantiateVlWasm(wasmBytes);\n"
+        "const sv = rt.runSelfVerify();\n"
+        "const vec = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));\n"
+        "const results = [];\n"
+        "for (const c of vec.cases) {\n"
+        "  const out = rt.navigateCapsule(c.capsule, c.delta);\n"
+        "  if (out.capsule.capsule_digest !== c.expected_digest) throw new Error('capsule_digest mismatch ' + c.capsule.capsule_id);\n"
+        "  if (out.navigation.wire_sha256 !== c.expected_wire_sha256) throw new Error('wire_sha256 mismatch ' + c.capsule.capsule_id);\n"
+        "  results.push({ id: c.capsule.capsule_id, digest: out.capsule.capsule_digest });\n"
+        "}\n"
+        "const prAud = rt.auditBundle(vec.path_receipt);\n"
+        "let badPathRefused = false;\n"
+        "try {\n"
+        "  const badPr = JSON.parse(JSON.stringify(vec.path_receipt));\n"
+        "  badPr.hops[0].external_bytes_scanned += 1;\n"
+        "  rt.auditBundle(badPr);\n"
+        "} catch (e) { if (e instanceof BrowserAuditError) badPathRefused = true; }\n"
+        "if (!badPathRefused) throw new Error('Failed to refuse tampered path receipt');\n"
+        "let badRv32Refused = false;\n"
+        "try { rt.navigateCapsule(vec.cases[2].capsule, 501); } catch (e) { if (e instanceof BrowserAuditError) badRv32Refused = true; }\n"
+        "if (!badRv32Refused) throw new Error('Failed to refuse RV32 trips_remaining overflow');\n"
+        "let dupKeyRefused = false;\n"
+        "try { rt.auditJsonText('{\"schema\":\"vl.key-state-capsule.v1\",\"schema\":\"vl.key-state-capsule.v1\"}'); } catch (e) { if (e instanceof BrowserAuditError) dupKeyRefused = true; }\n"
+        "if (!dupKeyRefused) throw new Error('Failed to refuse duplicate JSON keys');\n"
+        "let unsafeIntRefused = false;\n"
+        "try { rt.auditJsonText('{\"n\":9007199254740993}'); } catch (e) { if (e instanceof BrowserAuditError) unsafeIntRefused = true; }\n"
+        "if (!unsafeIntRefused) throw new Error('Failed to refuse unsafe JSON integer');\n"
+        "const c11Results = [];\n"
+        "for (const c11 of (vec.c11_vlkc_cases || [])) {\n"
+        "  const raw = new Uint8Array(Buffer.from(c11.wire_in_hex, 'hex'));\n"
+        "  const stp = rt.stepVlkcBinary(raw, c11.delta);\n"
+        "  if (stp.wireSha256 !== c11.expected_wire_sha256) throw new Error('C11->Browser-WASM VLKC mismatch ' + c11.name);\n"
+        "  c11Results.push({ name: c11.name, wire_sha256: stp.wireSha256 });\n"
+        "}\n"
+        "console.log(JSON.stringify({ badPathRefused, badRv32Refused, c11Results, dupKeyRefused, imports: rt.importsCount, path_digest: prAud.receipt_digest, results, self_verify: sv, unsafeIntRefused, wasm_bytes: rt.wasmBytes }));\n"
+    )
+    proc_node = subprocess.run(
+        [node_bin, "--input-type=module", "-e", node_harness, str(runtime_js), str(wasm_path), str(payload_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    node_out = json.loads(proc_node.stdout)
+    assert node_out["imports"] == 0
+    assert node_out["self_verify"]["status"] == "PASS"
+    assert node_out["self_verify"]["sha256_1m_a_exact"] is True
+    assert node_out["path_digest"] == path_receipt["receipt_digest"]
+    assert len(node_out["results"]) == 4
+
+    # 2. Verify live VLDaemonHTTPServer static serving (`/web/*`), headers, and path-traversal refusal
+    rt_srv = VLDaemonRuntime(tmp_path / "web_daemon")
+    srv = VLDaemonHTTPServer(rt_srv, host="127.0.0.1", port=0)
+    base_url = srv.start_background()
+    try:
+        r_html = pinned_http_request(f"{base_url}/web/index.html", allowed_hosts=("127.0.0.1",))
+        assert r_html.status == 200 and "text/html" in r_html.headers["content-type"]
+        assert r_html.headers.get("x-content-type-options") == "nosniff"
+        assert "wasm-unsafe-eval" in r_html.headers.get("content-security-policy", "")
+
+        r_js = pinned_http_request(f"{base_url}/web/vl_browser_runtime.mjs", allowed_hosts=("127.0.0.1",))
+        assert r_js.status == 200 and "javascript" in r_js.headers["content-type"]
+
+        r_wasm = pinned_http_request(f"{base_url}/web/vl_wasm.wasm", allowed_hosts=("127.0.0.1",))
+        assert r_wasm.status == 200 and r_wasm.headers["content-type"] == "application/wasm"
+        assert r_wasm.body == wasm_path.read_bytes()
+
+        r_esc = pinned_http_request(f"{base_url}/web/../pyproject.toml", allowed_hosts=("127.0.0.1",))
+        assert r_esc.status == 404
+
+        # 3. Execute inside a REAL headless web browser (Playwright Chromium / Edge / Chrome) when available!
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            return
+
+        with sync_playwright() as pw:
+            browser = None
+            for launch_kw in (
+                {"channel": "msedge", "headless": True},
+                {"channel": "chrome", "headless": True},
+                {"headless": True},
+            ):
+                try:
+                    browser = pw.chromium.launch(**launch_kw)
+                    break
+                except Exception:  # noqa: BLE001
+                    browser = None
+            if browser is None:
+                pytest.skip("Playwright installed but no Chromium/Edge/Chrome browser binary available")
+            try:
+                page = browser.new_page()
+                page.goto(f"{base_url}/web/index.html", wait_until="networkidle", timeout=20_000)
+                page.wait_for_function("() => window.__VL_BROWSER_READY__ === true", timeout=15_000)
+
+                sv_browser = page.evaluate("() => window.__VL_BROWSER_SELF_VERIFY__")
+                assert sv_browser["status"] == "PASS"
+                assert sv_browser["imports"] == 0
+                assert sv_browser["sha256_1m_a_exact"] is True
+                assert sv_browser["tamper_refused"] is True
+
+                # Step ALL 4 capsules + audit path receipt + negative tamper control LIVE inside real browser WASM!
+                browser_eval = page.evaluate(
+                    """(payload) => {
+                      const rt = window.__VL_BROWSER_RUNTIME__;
+                      const stepped = payload.cases.map((c) => {
+                        const res = rt.navigateCapsule(c.capsule, c.delta);
+                        return {
+                          id: c.capsule.capsule_id,
+                          capsule_digest: res.capsule.capsule_digest,
+                          wire_sha256: res.navigation.wire_sha256,
+                          tick: res.capsule.observable_time.tick,
+                        };
+                      });
+                      const pathAudit = rt.auditBundle(payload.path_receipt);
+                      let tamperRefused = false;
+                      try {
+                        const bad = JSON.parse(JSON.stringify(payload.path_receipt));
+                        bad.final_hop_digest = "f".repeat(64);
+                        rt.auditBundle(bad);
+                      } catch (_e) { tamperRefused = true; }
+                      return { stepped, pathAudit, tamperRefused };
+                    }""",
+                    {"cases": expected_steps, "path_receipt": path_receipt},
+                )
+                assert browser_eval["tamperRefused"] is True
+                assert browser_eval["pathAudit"]["status"] == "PASS"
+                assert browser_eval["pathAudit"]["receipt_digest"] == path_receipt["receipt_digest"]
+                for got, exp in zip(browser_eval["stepped"], expected_steps):
+                    assert got["capsule_digest"] == exp["expected_digest"]
+                    assert got["wire_sha256"] == exp["expected_wire_sha256"]
+
+                # Exercise real DOM UI buttons (#btn-step and #btn-audit)
+                page.click("#btn-step")
+                step_txt = page.locator("#capsule-output").inner_text()
+                step_json = json.loads(step_txt)
+                assert step_json["navigation"]["interpreter_used"] == "browser-vl-wasm"
+                assert step_json["capsule"]["observable_time"]["tick"] == 1000
+                page.click("#btn-audit")
+                aud_json = json.loads(page.locator("#capsule-output").inner_text())
+                assert aud_json["status"] == "PASS"
+            finally:
+                browser.close()
+    finally:
+        srv.stop()
+

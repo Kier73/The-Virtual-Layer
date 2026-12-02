@@ -834,6 +834,25 @@ class VLDaemonHTTPServer:
                     raise VLRouterError("HTTP JSON request body must be an object.")
                 return doc
 
+            def _send_bytes(
+                self,
+                status_code: int,
+                raw: bytes,
+                content_type: str,
+                *,
+                extra_headers: Mapping[str, str] | None = None,
+            ) -> None:
+                self.send_response(status_code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if extra_headers is not None:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+
             def do_GET(self) -> None:  # noqa: N802
                 try:
                     if not self._check_auth():
@@ -841,6 +860,34 @@ class VLDaemonHTTPServer:
                     path = self.path.split("?", 1)[0]
                     if path in ("/health", "/status", "/v1/status"):
                         self._send_json(200, rt.status())
+                    elif path in ("/web", "/web/", "/web/index.html"):
+                        html_p = WORKSPACE_ROOT / "web" / "index.html"
+                        if not html_p.is_file():
+                            self._send_json(404, {"error": "Browser runtime index.html not found."})
+                        else:
+                            self._send_bytes(
+                                200,
+                                html_p.read_bytes(),
+                                "text/html; charset=utf-8",
+                                extra_headers={
+                                    "Content-Security-Policy": (
+                                        "default-src 'self' 'unsafe-inline'; "
+                                        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"
+                                    )
+                                },
+                            )
+                    elif path == "/web/vl_browser_runtime.mjs":
+                        js_p = WORKSPACE_ROOT / "web" / "vl_browser_runtime.mjs"
+                        if not js_p.is_file():
+                            self._send_json(404, {"error": "vl_browser_runtime.mjs not found."})
+                        else:
+                            self._send_bytes(200, js_p.read_bytes(), "application/javascript; charset=utf-8")
+                    elif path == "/web/vl_wasm.wasm":
+                        wasm_p = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+                        if not wasm_p.is_file():
+                            self._send_json(404, {"error": "vl_wasm.wasm not built."})
+                        else:
+                            self._send_bytes(200, wasm_p.read_bytes(), "application/wasm")
                     elif path == "/v1/memory/grounds":
                         self._send_json(200, rt.list_grounds())
                     elif path == "/v1/vi/agents":

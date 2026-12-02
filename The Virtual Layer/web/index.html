@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Virtual Layer — Zero-Import Browser WASM Capsule &amp; Audit Runtime</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --panel: #131a27;
+      --border: #263248;
+      --fg: #e6edf7;
+      --muted: #8fa3bf;
+      --ok: #34d399;
+      --err: #f87171;
+      --accent: #60a5fa;
+    }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.45;
+    }
+    main { max-width: 980px; margin: 0 auto; }
+    h1 { margin: 0 0 8px 0; font-size: 1.35rem; color: var(--accent); }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 20px 0; }
+    .badge {
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--panel);
+      font-size: 0.85rem;
+    }
+    .ok { color: var(--ok); border-color: #1f6f54; }
+    .err { color: var(--err); border-color: #7f2f2f; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    textarea, input, button {
+      background: #0d1320;
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 0.85rem;
+      padding: 8px;
+    }
+    textarea { width: 100%; box-sizing: border-box; min-height: 140px; }
+    button { cursor: pointer; background: #1e2d47; border-color: #3b5888; }
+    button:hover { background: #293e62; }
+    pre {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+    }
+    .controls { display: flex; gap: 10px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>The Virtual Layer — Zero-Import Browser WASM Capsule &amp; Independent Auditor</h1>
+    <div class="badge-row">
+      <span id="wasm-status" class="badge">Loading vl_wasm.wasm...</span>
+      <span id="wasm-imports" class="badge">Imports: pending</span>
+      <span id="wasm-bytes" class="badge">Size: pending</span>
+      <span id="self-verify" class="badge">Self-Verify: pending</span>
+    </div>
+
+    <section>
+      <h2>1. Step Key State Capsule (Zero-Import WebAssembly)</h2>
+      <textarea id="capsule-input" spellcheck="false"></textarea>
+      <div class="controls">
+        <label for="delta-steps">delta_steps:</label>
+        <input id="delta-steps" type="number" value="1000" />
+        <button id="btn-step" type="button">Step Capsule in WASM</button>
+        <button id="btn-audit" type="button">Independent Audit Bundle</button>
+      </div>
+      <pre id="capsule-output">Ready.</pre>
+    </section>
+
+    <section>
+      <h2>2. Browser Self-Verification Telemetry</h2>
+      <pre id="telemetry-output">Initializing...</pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import { instantiateVlWasm, parseStrictJson } from "./vl_browser_runtime.mjs";
+
+    const statusEl = document.getElementById("wasm-status");
+    const importsEl = document.getElementById("wasm-imports");
+    const bytesEl = document.getElementById("wasm-bytes");
+    const verifyEl = document.getElementById("self-verify");
+    const capIn = document.getElementById("capsule-input");
+    const deltaIn = document.getElementById("delta-steps");
+    const capOut = document.getElementById("capsule-output");
+    const telOut = document.getElementById("telemetry-output");
+
+    async function boot() {
+      try {
+        const rt = await instantiateVlWasm("./vl_wasm.wasm");
+        const verify = rt.runSelfVerify();
+        window.__VL_BROWSER_RUNTIME__ = rt;
+        window.__VL_BROWSER_READY__ = true;
+        window.__VL_BROWSER_SELF_VERIFY__ = verify;
+
+        statusEl.textContent = "WASM Ready (0-import)";
+        statusEl.classList.add("ok");
+        importsEl.textContent = `Imports: ${rt.importsCount}`;
+        importsEl.classList.add("ok");
+        bytesEl.textContent = `Size: ${rt.wasmBytes} B`;
+        verifyEl.textContent = `Self-Verify: ${verify.status}`;
+        verifyEl.classList.add("ok");
+
+        const sampleBody = {
+          capsule_id: "browser.demo.lcg",
+          epistemic_status: "certified_ground",
+          external_anchors: [],
+          intention_scope: "orbit:exact",
+          law: { a_dec: "1103515245", c_dec: "12345", modulus_dec: "2147483648" },
+          local_memory_budget: { max_local_bytes: 4096, resident_bytes: 96 },
+          observable_time: { clock_id: "obs.browser.demo", origin: 0, stride: 1, tick: 0 },
+          parent_capsule_digest: null,
+          schema: "vl.key-state-capsule.v1",
+          state: { x_dec: "42" },
+          substrate: "lcg_mod",
+        };
+        const sample = { ...sampleBody, capsule_digest: rt.domainDigest("vl.key-state-capsule.v1", sampleBody) };
+        capIn.value = JSON.stringify(sample, null, 2);
+        telOut.textContent = JSON.stringify(verify, null, 2);
+
+        document.getElementById("btn-step").addEventListener("click", () => {
+          try {
+            const parsed = parseStrictJson(capIn.value);
+            const delta = Number(deltaIn.value);
+            const stepped = rt.navigateCapsule(parsed, delta);
+            capIn.value = JSON.stringify(stepped.capsule, null, 2);
+            capOut.textContent = JSON.stringify(stepped, null, 2);
+          } catch (err) {
+            capOut.textContent = `REFUSED: ${err.message}`;
+          }
+        });
+
+        document.getElementById("btn-audit").addEventListener("click", () => {
+          try {
+            const audited = rt.auditJsonText(capIn.value);
+            capOut.textContent = JSON.stringify(audited, null, 2);
+          } catch (err) {
+            capOut.textContent = `REFUSED: ${err.message}`;
+          }
+        });
+      } catch (err) {
+        window.__VL_BROWSER_ERROR__ = String(err);
+        statusEl.textContent = "WASM Init Failed";
+        statusEl.classList.add("err");
+        telOut.textContent = String(err);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
