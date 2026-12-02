@@ -11,11 +11,14 @@ is unavailable on a host platform.
 from __future__ import annotations
 
 from array import array
+from collections.abc import Sequence
 import ctypes
+import hashlib
 import math
 from pathlib import Path
+import struct
 import sys
-from typing import Any, Sequence
+from typing import Any
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 
@@ -168,6 +171,16 @@ class NativeCoreBridge:
                 c_i32_p, ctypes.c_size_t, c_i32_p, c_i32_p, c_i32_p, c_i32_p, c_i32_p
             ]
             lib.vl_rho_atlas_build_i32.restype = ctypes.c_int32
+        if hasattr(lib, "vl_capsule_step_binary"):
+            lib.vl_capsule_step_binary.argtypes = [
+                c_u8_p,
+                ctypes.c_size_t,
+                ctypes.c_int64,
+                c_u8_p,
+                ctypes.c_size_t,
+                c_u8_p,
+            ]
+            lib.vl_capsule_step_binary.restype = ctypes.c_int32
 
     def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
         if modulus < 2:
@@ -781,6 +794,190 @@ class NativeCoreBridge:
             np.asarray(p_l, dtype=np.int32),
             next_cid,
         )
+
+    def capsule_step_binary(
+        self, capsule_bytes: bytes | bytearray, delta_steps: int, *, force_python: bool = False
+    ) -> tuple[bytes, str]:
+        r"""Step a binary `VLKC` v1 key-state capsule by `delta_steps`.
+        Returns `(updated_capsule_bytes, wire_sha256_hex)` with bit-exact parity across
+        native Rust `vl-core`, pure Python, and zero-import `vl_wasm.wasm`.
+        """
+        if isinstance(delta_steps, bool) or not isinstance(delta_steps, int):
+            raise ValueError("delta_steps must be an integer.")
+        raw = bytes(capsule_bytes)
+        if len(raw) < 64:
+            raise ValueError("VLKC binary capsule must be at least 64 bytes.")
+        if (
+            not force_python
+            and self._lib is not None
+            and hasattr(self._lib, "vl_capsule_step_binary")
+            and -(1 << 63) <= delta_steps < (1 << 63)
+        ):
+            in_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            out_buf = (ctypes.c_uint8 * len(raw))()
+            dg_buf = (ctypes.c_uint8 * 32)()
+            rc = self._lib.vl_capsule_step_binary(
+                in_buf, len(raw), delta_steps, out_buf, len(raw), dg_buf
+            )
+            if rc <= 0:
+                raise ValueError(f"vl_capsule_step_binary refused capsule/step (rc={rc}).")
+            return bytes(out_buf[:rc]), bytes(dg_buf).hex()
+
+        # Bit-exact pure-Python fallback
+        if raw[:4] != b"VLKC" or raw[4] != 1:
+            raise ValueError("Invalid VLKC magic or version.")
+        kind = raw[5]
+        flags = struct.unpack_from("<H", raw, 6)[0]
+        if (flags & ~1) != 0:
+            raise ValueError("Invalid VLKC flags.")
+        origin, stride, tick = struct.unpack_from("<qQq", raw, 8)
+        if stride == 0 or (tick - origin) % stride != 0:
+            raise ValueError("VLKC Observable Time coordinate violates explicit (origin, stride) frame.")
+        new_tick = tick + delta_steps * stride
+        if not (-(1 << 63) <= new_tick < (1 << 63)):
+            raise ValueError("VLKC new_tick overflows signed 64-bit Observable Time.")
+        out = bytearray(raw)
+        struct.pack_into("<q", out, 24, new_tick)
+
+        if kind == 1:  # lcg_mod
+            if len(raw) != 96 or delta_steps < 0:
+                raise ValueError("VLKC lcg_mod requires 96 bytes and delta_steps >= 0.")
+            a, c, modulus, x0 = struct.unpack_from("<QQQQ", raw, 64)
+            if modulus < 2 or x0 >= modulus:
+                raise ValueError("VLKC lcg_mod requires modulus >= 2 and 0 <= x0 < modulus.")
+            y = self.lcg_jump_u64(a, c, modulus, x0, delta_steps)
+            struct.pack_into("<Q", out, 88, y)
+        elif kind == 2:  # cubic_shear_u32
+            if len(raw) != 72:
+                raise ValueError("VLKC cubic_shear_u32 requires 72 bytes.")
+            x0, k = struct.unpack_from("<II", raw, 64)
+            y = self.reversible_shear_jump_u32(x0, k, delta_steps)
+            struct.pack_into("<I", out, 64, y)
+        elif kind == 3:  # affine_z32 / rv32_block_z32
+            if len(raw) < 68 or delta_steps < 0:
+                raise ValueError("VLKC affine_z32 requires delta_steps >= 0.")
+            dim = raw[64]
+            if not (1 <= dim <= 5) or raw[65:68] != b"\x00\x00\x00":
+                raise ValueError("VLKC affine_z32 requires 1 <= dim <= 5 and zero padding.")
+            exp_len = 68 + 4 * dim + 4 * dim * dim
+            if len(raw) != exp_len:
+                raise ValueError("VLKC affine_z32 byte length mismatch.")
+            state = list(struct.unpack_from(f"<{dim}I", raw, 68))
+            flat_m = struct.unpack_from(f"<{dim * dim}I", raw, 68 + 4 * dim)
+            mat = [list(flat_m[i * dim : (i + 1) * dim]) for i in range(dim)]
+            mask32 = 0xFFFF_FFFF
+
+            def _mul32(m1: list[list[int]], m2: list[list[int]]) -> list[list[int]]:
+                res = [[0] * dim for _ in range(dim)]
+                for i in range(dim):
+                    for k_idx in range(dim):
+                        v = m1[i][k_idx]
+                        if v:
+                            for j in range(dim):
+                                res[i][j] = (res[i][j] + v * m2[k_idx][j]) & mask32
+                return res
+
+            acc = [[1 if i == j else 0 for j in range(dim)] for i in range(dim)]
+            cur = mat
+            n = delta_steps
+            while n > 0:
+                if n & 1:
+                    acc = _mul32(cur, acc)
+                n >>= 1
+                if n > 0:
+                    cur = _mul32(cur, cur)
+            nxt = [sum(acc[i][j] * state[j] for j in range(dim)) & mask32 for i in range(dim)]
+            struct.pack_into(f"<{dim}I", out, 68, *nxt)
+        elif kind == 4:  # gf2_affine / rv32_block_gf2
+            if len(raw) < 68 or delta_steps < 0:
+                raise ValueError("VLKC gf2_affine requires delta_steps >= 0.")
+            n_words = raw[64]
+            if not (1 <= n_words <= 8) or raw[65:68] != b"\x00\x00\x00":
+                raise ValueError("VLKC gf2_affine requires 1 <= n_words <= 8 and zero padding.")
+            mat_u64s = 64 * n_words * n_words
+            exp_len = 68 + 16 * n_words + 8 * mat_u64s
+            if len(raw) != exp_len:
+                raise ValueError("VLKC gf2_affine byte length mismatch.")
+            x0_w = array("Q", struct.unpack_from(f"<{n_words}Q", raw, 68))
+            b_w = array("Q", struct.unpack_from(f"<{n_words}Q", raw, 68 + 8 * n_words))
+            a_cols = array("Q", struct.unpack_from(f"<{mat_u64s}Q", raw, 68 + 16 * n_words))
+            if force_python:
+                # Pure-Python arbitrary-precision GF(2) fallback
+                out_a, out_b = self._gf2_pow_python_only(a_cols, b_w, n_words, delta_steps)
+                w = 64 * n_words
+                mask64 = (1 << 64) - 1
+                x_int = sum(int(x0_w[u]) << (64 * u) for u in range(n_words))
+                res_int = sum(int(out_b[u]) << (64 * u) for u in range(n_words))
+                for j in range(w):
+                    if (x_int >> j) & 1:
+                        col_int = sum(int(out_a[j * n_words + u]) << (64 * u) for u in range(n_words))
+                        res_int ^= col_int
+                nxt_w = [(res_int >> (64 * u)) & mask64 for u in range(n_words)]
+            else:
+                nxt_arr = self.gf2_affine_pow_u64(a_cols, b_w, x0_w, n_words, delta_steps)
+                nxt_w = [int(v) for v in nxt_arr]
+            struct.pack_into(f"<{n_words}Q", out, 68, *nxt_w)
+        else:
+            raise ValueError(f"Unsupported VLKC kind {kind}.")
+
+        final_bytes = bytes(out)
+        return final_bytes, hashlib.sha256(final_bytes).hexdigest()
+
+    @staticmethod
+    def _gf2_pow_python_only(
+        a_buf: array, b_buf: array, n_words: int, steps: int
+    ) -> tuple[array, array]:
+        w = 64 * n_words
+        mat_len = w * n_words
+        out_a = array("Q", [0]) * mat_len
+        out_b = array("Q", [0]) * n_words
+        if steps == 0:
+            for j in range(w):
+                out_a[j * n_words + (j >> 6)] = 1 << (j & 63)
+            return out_a, out_b
+        if steps == 1:
+            return array("Q", a_buf), array("Q", b_buf)
+        mask64 = (1 << 64) - 1
+        cols_init = [
+            sum(int(a_buf[j * n_words + u]) << (64 * u) for u in range(n_words))
+            for j in range(w)
+        ]
+        off_init = sum(int(b_buf[u]) << (64 * u) for u in range(n_words))
+
+        def _compose(c2: list[int], o2: int, c1: list[int], o1: int) -> tuple[list[int], int]:
+            oc = [0] * w
+            oo = o2
+            for g in range(w >> 3):
+                sh = g << 3
+                lut = [0] * 256
+                for bit in range(8):
+                    st = 1 << bit
+                    cv = c2[sh + bit]
+                    for pr in range(st):
+                        lut[st + pr] = lut[pr] ^ cv
+                for k_idx in range(w):
+                    idx = (c1[k_idx] >> sh) & 0xFF
+                    if idx:
+                        oc[k_idx] ^= lut[idx]
+                b_idx = (o1 >> sh) & 0xFF
+                if b_idx:
+                    oo ^= lut[b_idx]
+            return oc, oo
+
+        acc_c = list(cols_init)
+        acc_o = off_init
+        for bit in range(steps.bit_length() - 2, -1, -1):
+            acc_c, acc_o = _compose(acc_c, acc_o, acc_c, acc_o)
+            if (steps >> bit) & 1:
+                acc_c, acc_o = _compose(cols_init, off_init, acc_c, acc_o)
+        for j in range(w):
+            cj = acc_c[j]
+            base_off = j * n_words
+            for u in range(n_words):
+                out_a[base_off + u] = (cj >> (64 * u)) & mask64
+        for u in range(n_words):
+            out_b[u] = (acc_o >> (64 * u)) & mask64
+        return out_a, out_b
 
 
 BRIDGE = NativeCoreBridge()

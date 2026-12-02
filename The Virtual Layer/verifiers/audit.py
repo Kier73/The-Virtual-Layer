@@ -1709,6 +1709,247 @@ def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
     }
 
 
+_CAPSULE_ANCHOR_SCOPES: frozenset[str] = frozenset(
+    {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
+)
+_CAPSULE_JUMPABLE: frozenset[str] = frozenset(
+    {"lcg_mod", "cubic_shear_u32", "affine_z32", "gf2_affine", "rv32_block_z32", "rv32_block_gf2"}
+)
+_CAPSULE_ALL: frozenset[str] = _CAPSULE_JUMPABLE | frozenset(
+    {"stream_observer", "external_window", "procedural_operator"}
+)
+_CAPSULE_UINT_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,20})\Z")
+
+
+def _has_exact_keys(obj: Any, expected: set[str]) -> bool:
+    return isinstance(obj, Mapping) and set(obj.keys()) == expected
+
+
+def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently audit a `vl.key-state-capsule.v1` universal key-state capsule."""
+    expected_keys = {
+        "capsule_digest",
+        "capsule_id",
+        "epistemic_status",
+        "external_anchors",
+        "intention_scope",
+        "law",
+        "local_memory_budget",
+        "observable_time",
+        "parent_capsule_digest",
+        "schema",
+        "state",
+        "substrate",
+    }
+    if not _has_exact_keys(bundle, expected_keys):
+        raise AuditError("KeyStateCapsule missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.key-state-capsule.v1":
+        raise AuditError("Invalid KeyStateCapsule schema.")
+    cid = bundle["capsule_id"]
+    if type(cid) is not str or not cid.strip():
+        raise AuditError("KeyStateCapsule capsule_id must be a non-empty string.")
+    intent = bundle["intention_scope"]
+    if type(intent) is not str or not intent.strip():
+        raise AuditError("KeyStateCapsule intention_scope must be a non-empty string.")
+    decl_dg = _require_sha256_hex(bundle["capsule_digest"], "capsule_digest")
+    parent_dg = bundle["parent_capsule_digest"]
+    if parent_dg is not None:
+        _require_sha256_hex(parent_dg, "parent_capsule_digest")
+
+    substrate = bundle["substrate"]
+    ep = bundle["epistemic_status"]
+    if substrate not in _CAPSULE_ALL:
+        raise AuditError(f"Unsupported KeyStateCapsule substrate {substrate!r}.")
+    if substrate in _CAPSULE_JUMPABLE:
+        if ep != "certified_ground":
+            raise AuditError(f"Jumpable capsule substrate {substrate!r} requires certified_ground.")
+    elif ep not in ("certified_ground", "observed"):
+        raise AuditError(f"Refused epistemic_status {ep!r} on KeyStateCapsule.")
+
+    def _req_i(val: Any, label: str, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise AuditError(f"{label} must be an integer (not bool).")
+        if abs(val) > MAX_SAFE_INTEGER:
+            raise AuditError(f"{label} exceeds safe integer range.")
+        if lo is not None and val < lo:
+            raise AuditError(f"{label} must be >= {lo}.")
+        if hi is not None and val > hi:
+            raise AuditError(f"{label} must be <= {hi}.")
+        return val
+
+    def _req_u64_dec(val: Any, label: str) -> int:
+        if type(val) is not str or _CAPSULE_UINT_RE.fullmatch(val) is None:
+            raise AuditError(f"{label} must be a canonical non-negative decimal string.")
+        iv = int(val, 10)
+        if not (0 <= iv <= (1 << 64) - 1):
+            raise AuditError(f"{label} out of uint64 bounds.")
+        return iv
+
+    ot = bundle["observable_time"]
+    if not _has_exact_keys(ot, {"clock_id", "origin", "stride", "tick"}):
+        raise AuditError("Malformed observable_time coordinate frame.")
+    if type(ot["clock_id"]) is not str or not ot["clock_id"].strip():
+        raise AuditError("observable_time.clock_id must be a non-empty string.")
+    origin = _req_i(ot["origin"], "observable_time.origin")
+    stride = _req_i(ot["stride"], "observable_time.stride", 1)
+    tick = _req_i(ot["tick"], "observable_time.tick")
+    if (tick - origin) % stride != 0:
+        raise AuditError("observable_time tick violates (origin, stride) coordinate frame.")
+
+    lmb = bundle["local_memory_budget"]
+    if not _has_exact_keys(lmb, {"max_local_bytes", "resident_bytes"}):
+        raise AuditError("Malformed local_memory_budget.")
+    max_b = _req_i(lmb["max_local_bytes"], "local_memory_budget.max_local_bytes", 1)
+    res_b = _req_i(lmb["resident_bytes"], "local_memory_budget.resident_bytes", 0, max_b)
+
+    anchors = bundle["external_anchors"]
+    if not isinstance(anchors, list):
+        raise AuditError("external_anchors must be a list.")
+    for idx, anc in enumerate(anchors):
+        if not _has_exact_keys(anc, {"length", "offset", "scope", "sha256", "space_id"}):
+            raise AuditError(f"Malformed external_anchors[{idx}].")
+        if type(anc["space_id"]) is not str or not anc["space_id"].strip():
+            raise AuditError(f"Invalid space_id on external_anchors[{idx}].")
+        _req_i(anc["offset"], f"external_anchors[{idx}].offset", 0)
+        _req_i(anc["length"], f"external_anchors[{idx}].length", 0)
+        _require_sha256_hex(anc["sha256"], f"external_anchors[{idx}].sha256")
+        if anc["scope"] not in _CAPSULE_ANCHOR_SCOPES:
+            raise AuditError(f"Invalid scope on external_anchors[{idx}].")
+
+    st = bundle["state"]
+    law = bundle["law"]
+    if not isinstance(st, Mapping) or not isinstance(law, Mapping):
+        raise AuditError("KeyStateCapsule state and law must be objects.")
+
+    if substrate == "lcg_mod":
+        if not _has_exact_keys(st, {"x_dec"}) or not _has_exact_keys(law, {"a_dec", "c_dec", "modulus_dec"}):
+            raise AuditError("Malformed lcg_mod capsule state/law.")
+        _req_u64_dec(law["a_dec"], "law.a_dec")
+        _req_u64_dec(law["c_dec"], "law.c_dec")
+        mod = _req_u64_dec(law["modulus_dec"], "law.modulus_dec")
+        x = _req_u64_dec(st["x_dec"], "state.x_dec")
+        if mod < 2 or x >= mod:
+            raise AuditError("lcg_mod requires modulus >= 2 and 0 <= x < modulus.")
+    elif substrate == "cubic_shear_u32":
+        if not _has_exact_keys(st, {"x"}) or not _has_exact_keys(law, {"k"}):
+            raise AuditError("Malformed cubic_shear_u32 capsule state/law.")
+        _req_i(st["x"], "state.x", 0, 0xFFFF_FFFF)
+        k = _req_i(law["k"], "law.k", 0, 0xFFFF_FFFF)
+        if (k & 0xFFFF) != 0:
+            raise AuditError("cubic_shear_u32 requires 65536 | k.")
+    elif substrate in ("affine_z32", "rv32_block_z32"):
+        req_s = {"values"} if substrate == "affine_z32" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "values"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"dim", "matrix"}):
+            raise AuditError(f"Malformed {substrate} capsule state/law.")
+        dim = _req_i(law["dim"], "law.dim", 1, 5)
+        vals = st["values"]
+        mat = law["matrix"]
+        if not isinstance(vals, list) or len(vals) != dim:
+            raise AuditError("affine_z32 values length mismatch.")
+        for v in vals:
+            _req_i(v, "state.values[]", 0, 0xFFFF_FFFF)
+        if not isinstance(mat, list) or len(mat) != dim:
+            raise AuditError("affine_z32 matrix rows mismatch.")
+        for row in mat:
+            if not isinstance(row, list) or len(row) != dim:
+                raise AuditError("affine_z32 matrix cols mismatch.")
+            for mv in row:
+                _req_i(mv, "law.matrix[][]", 0, 0xFFFF_FFFF)
+        if substrate == "rv32_block_z32":
+            _req_i(st["cnt_reg"], "state.cnt_reg", 1, 31)
+            _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
+            _req_i(st["trips_remaining"], "state.trips_remaining", 0)
+            rids = st["reg_ids"]
+            if not isinstance(rids, list) or len(rids) != dim - 1:
+                raise AuditError("rv32_block_z32 reg_ids length mismatch.")
+            for r in rids:
+                _req_i(r, "state.reg_ids[]", 1, 31)
+            if vals[-1] != 1:
+                raise AuditError("rv32_block_z32 homogeneous coordinate must be 1.")
+    elif substrate in ("gf2_affine", "rv32_block_gf2"):
+        req_s = {"words_dec"} if substrate == "gf2_affine" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "words_dec"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"a_cols_hex", "b_words_dec", "n_words"}):
+            raise AuditError(f"Malformed {substrate} capsule state/law.")
+        nw = _req_i(law["n_words"], "law.n_words", 1, 8)
+        words = st["words_dec"]
+        bw = law["b_words_dec"]
+        if not isinstance(words, list) or len(words) != nw or not isinstance(bw, list) or len(bw) != nw:
+            raise AuditError("gf2_affine words length mismatch.")
+        for w in words:
+            _req_u64_dec(w, "state.words_dec[]")
+        for w in bw:
+            _req_u64_dec(w, "law.b_words_dec[]")
+        ah = law["a_cols_hex"]
+        exp_hex = 2 * 8 * 64 * nw * nw
+        if type(ah) is not str or len(ah) != exp_hex or ah != ah.lower():
+            raise AuditError("gf2_affine a_cols_hex invalid length/case.")
+        try:
+            bytes.fromhex(ah)
+        except ValueError as exc:
+            raise AuditError("gf2_affine a_cols_hex invalid hex.") from exc
+        if substrate == "rv32_block_gf2":
+            _req_i(st["cnt_reg"], "state.cnt_reg", 1, 31)
+            _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
+            _req_i(st["trips_remaining"], "state.trips_remaining", 0)
+            rids = st["reg_ids"]
+            if not isinstance(rids, list) or not (1 <= len(rids) <= 4):
+                raise AuditError("rv32_block_gf2 reg_ids invalid.")
+            for r in rids:
+                _req_i(r, "state.reg_ids[]", 1, 31)
+    elif substrate == "stream_observer":
+        req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
+        req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed stream_observer capsule state/law.")
+        _req_i(st["byte_offset"], "state.byte_offset", 0)
+        _req_i(st["sequence"], "state.sequence", 0)
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        _require_sha256_hex(st["window_digest"], "state.window_digest")
+        _req_i(law["dimension"], "law.dimension", 1)
+        _req_i(law["window_size"], "law.window_size", 1)
+    elif substrate == "external_window":
+        if not _has_exact_keys(st, {"length", "offset", "space_id", "window_sha256"}) or not _has_exact_keys(
+            law, {"locator", "total_external_bytes"}
+        ):
+            raise AuditError("Malformed external_window capsule state/law.")
+        off = _req_i(st["offset"], "state.offset", 0)
+        ln = _req_i(st["length"], "state.length", 0)
+        tot = _req_i(law["total_external_bytes"], "law.total_external_bytes", 0)
+        _require_sha256_hex(st["window_sha256"], "state.window_sha256")
+        if off + ln > tot:
+            raise AuditError("external_window exceeds total_external_bytes.")
+    elif substrate == "procedural_operator":
+        req_l = {
+            "compression_ratio_den",
+            "compression_ratio_num",
+            "genome_digest",
+            "model_id",
+            "synthesis_mode",
+            "tensor_count",
+        }
+        if not _has_exact_keys(st, {"position", "state_digest"}) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed procedural_operator capsule state/law.")
+        _req_i(st["position"], "state.position", 0)
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        _require_sha256_hex(law["genome_digest"], "law.genome_digest")
+        _req_i(law["compression_ratio_num"], "law.compression_ratio_num", 1)
+        _req_i(law["compression_ratio_den"], "law.compression_ratio_den", 1)
+        _req_i(law["tensor_count"], "law.tensor_count", 1)
+
+    body = {k: v for k, v in bundle.items() if k != "capsule_digest"}
+    exp_dg = domain_digest("vl.key-state-capsule.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("KeyStateCapsule capsule_digest mismatch.")
+    return {
+        "capsule_digest": exp_dg,
+        "capsule_id": cid,
+        "resident_bytes": res_b,
+        "status": "PASS",
+        "substrate": substrate,
+        "tick": tick,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -1892,10 +2133,51 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.procedural-model-genome.v1 unexpectedly accepted!")
 
+    # Stage 9 selftest: `vl.key-state-capsule.v1` positive + negative forgery controls
+    stage9_checks = 0
+    cap_body: dict[str, Any] = {
+        "capsule_id": "selftest-lcg",
+        "epistemic_status": "certified_ground",
+        "external_anchors": [
+            {
+                "length": 64,
+                "offset": 0,
+                "scope": "OBSERVED_RANGE",
+                "sha256": "a" * 64,
+                "space_id": "ext:selftest",
+            }
+        ],
+        "intention_scope": "orbit:exact",
+        "law": {"a_dec": "1103515245", "c_dec": "12345", "modulus_dec": "2147483648"},
+        "local_memory_budget": {"max_local_bytes": 4096, "resident_bytes": 96},
+        "observable_time": {"clock_id": "obs.selftest", "origin": 100, "stride": 2, "tick": 140},
+        "parent_capsule_digest": None,
+        "schema": "vl.key-state-capsule.v1",
+        "state": {"x_dec": "42"},
+        "substrate": "lcg_mod",
+    }
+    cap_ok = {**cap_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", cap_body)}
+    assert audit_key_state_capsule(cap_ok)["status"] == "PASS"
+    stage9_checks += 1
+    for bad_cap in (
+        {**cap_ok, "capsule_digest": "0" * 64},
+        {**cap_ok, "epistemic_status": "fitted"},
+        {**cap_ok, "observable_time": {"clock_id": "obs.selftest", "origin": 100, "stride": 2, "tick": 141}},
+        {**cap_ok, "local_memory_budget": {"max_local_bytes": 64, "resident_bytes": 96}},
+        {**cap_ok, "state": {"x_dec": "2147483648"}},
+    ):
+        try:
+            audit_key_state_capsule(bad_cap)
+        except AuditError:
+            stage9_checks += 1
+        else:
+            raise AuditError("Forged vl.key-state-capsule.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
+        "stage9_checks": stage9_checks,
         "status": "PASS",
         "verifier": "audit.py",
     }
@@ -1935,6 +2217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_model_state_snapshot_v2(bundle)
         elif schema == "vl.procedural-model-genome.v1":
             res = audit_procedural_model_genome(bundle)
+        elif schema == "vl.key-state-capsule.v1":
+            res = audit_key_state_capsule(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

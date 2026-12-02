@@ -2393,6 +2393,306 @@ pub unsafe extern "C" fn vl_rho_atlas_build_i32(
 }
 
 // ============================================================================
+// 11. Universal Shareable Key State Capsule (`VLKC` v1 Binary Stepper)
+//     Supports:
+//       Kind 1: `lcg_mod` (u64 dual-derivation modular affine jump)
+//       Kind 2: `cubic_shear_u32` (bijective Word32 cubic shear, signed steps)
+//       Kind 3: `affine_z32` / `rv32_block_z32` (1..=5D matrix power mod 2^32)
+//       Kind 4: `gf2_affine` / `rv32_block_gf2` (1..=8 u64-word Four-Russians GF(2))
+// ============================================================================
+
+pub const VLKC_MAGIC: [u8; 4] = *b"VLKC";
+pub const VLKC_VERSION: u8 = 1;
+pub const VLKC_HEADER_LEN: usize = 64;
+pub const VLKC_KIND_LCG_MOD: u8 = 1;
+pub const VLKC_KIND_CUBIC_SHEAR_U32: u8 = 2;
+pub const VLKC_KIND_AFFINE_Z32: u8 = 3;
+pub const VLKC_KIND_GF2_AFFINE: u8 = 4;
+
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
+    let mut out = [0u32; 25];
+    for i in 0..dim {
+        for k in 0..dim {
+            let aik = a[i * dim + k];
+            if aik != 0 {
+                for j in 0..dim {
+                    out[i * dim + j] =
+                        out[i * dim + j].wrapping_add(aik.wrapping_mul(b[k * dim + j]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mat_pow_vec_z32(dim: usize, mat: &[u32; 25], state: &[u32; 5], steps: u64) -> [u32; 5] {
+    let mut acc = [0u32; 25];
+    for i in 0..dim {
+        acc[i * dim + i] = 1;
+    }
+    let mut cur = *mat;
+    let mut n = steps;
+    while n > 0 {
+        if (n & 1) == 1 {
+            acc = mat_mul_z32(dim, &cur, &acc);
+        }
+        n >>= 1;
+        if n > 0 {
+            cur = mat_mul_z32(dim, &cur, &cur);
+        }
+    }
+    let mut out = [0u32; 5];
+    for i in 0..dim {
+        let mut s = 0u32;
+        for j in 0..dim {
+            s = s.wrapping_add(acc[i * dim + j].wrapping_mul(state[j]));
+        }
+        out[i] = s;
+    }
+    out
+}
+
+/// Step a binary `VLKC` v1 capsule by `delta_steps`, writing the updated `VLKC` bytes to `out`
+/// and its 32-byte FIPS 180-4 SHA-256 wire digest to `digest_out`.
+/// Returns the output byte length (`> 0`) on success, or a negative error code on refusal.
+pub fn capsule_step_binary(
+    input: &[u8],
+    delta_steps: i64,
+    out: &mut [u8],
+    digest_out: &mut [u8; 32],
+) -> i32 {
+    if input.len() < VLKC_HEADER_LEN || out.len() < input.len() {
+        return -1;
+    }
+    if input[0..4] != VLKC_MAGIC || input[4] != VLKC_VERSION {
+        return -2;
+    }
+    let kind = input[5];
+    let flags = read_u16_le(input, 6);
+    if (flags & !1u16) != 0 {
+        return -2;
+    }
+    let origin = read_i64_le(input, 8);
+    let stride = read_u64_le(input, 16);
+    let tick = read_i64_le(input, 24);
+    if stride == 0 {
+        return -2;
+    }
+    let diff = (tick as i128) - (origin as i128);
+    if diff.rem_euclid(stride as i128) != 0 {
+        return -2;
+    }
+    let Some(step_delta) = (delta_steps as i128).checked_mul(stride as i128) else {
+        return -4;
+    };
+    let Some(new_tick_i128) = (tick as i128).checked_add(step_delta) else {
+        return -4;
+    };
+    if new_tick_i128 < (i64::MIN as i128) || new_tick_i128 > (i64::MAX as i128) {
+        return -4;
+    }
+    let new_tick = new_tick_i128 as i64;
+
+    match kind {
+        VLKC_KIND_LCG_MOD => {
+            if input.len() != 96 || delta_steps < 0 {
+                return -3;
+            }
+            let a = read_u64_le(input, 64);
+            let c = read_u64_le(input, 72);
+            let modulus = read_u64_le(input, 80);
+            let x0 = read_u64_le(input, 88);
+            if modulus < 2 || x0 >= modulus {
+                return -2;
+            }
+            let y_monoid = lcg_jump_monoid_u64(a, c, modulus, x0, delta_steps as u64);
+            let y_matrix = lcg_jump_matrix_u64(a, c, modulus, x0, delta_steps as u64);
+            if y_monoid != y_matrix {
+                return -5;
+            }
+            out[..96].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            out[88..96].copy_from_slice(&y_monoid.to_le_bytes());
+            *digest_out = sha256_bytes(&out[..96]);
+            96
+        }
+        VLKC_KIND_CUBIC_SHEAR_U32 => {
+            if input.len() != 72 {
+                return -3;
+            }
+            let x0 = read_u32_le(input, 64);
+            let k = read_u32_le(input, 68);
+            let Ok(y) = reversible_shear_jump_u32(x0, k, delta_steps) else {
+                return -2;
+            };
+            out[..72].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            out[64..68].copy_from_slice(&y.to_le_bytes());
+            *digest_out = sha256_bytes(&out[..72]);
+            72
+        }
+        VLKC_KIND_AFFINE_Z32 => {
+            if input.len() < 68 || delta_steps < 0 {
+                return -3;
+            }
+            let dim = input[64] as usize;
+            if dim == 0 || dim > 5 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+                return -2;
+            }
+            let expected_len = 68 + 4 * dim + 4 * dim * dim;
+            if input.len() != expected_len {
+                return -3;
+            }
+            let mut state = [0u32; 5];
+            let mut mat = [0u32; 25];
+            for (i, slot) in state.iter_mut().enumerate().take(dim) {
+                *slot = read_u32_le(input, 68 + 4 * i);
+            }
+            let mat_off = 68 + 4 * dim;
+            for (i, slot) in mat.iter_mut().enumerate().take(dim * dim) {
+                *slot = read_u32_le(input, mat_off + 4 * i);
+            }
+            let next_state = mat_pow_vec_z32(dim, &mat, &state, delta_steps as u64);
+            out[..expected_len].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            for (i, &val) in next_state.iter().enumerate().take(dim) {
+                out[68 + 4 * i..68 + 4 * i + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            *digest_out = sha256_bytes(&out[..expected_len]);
+            expected_len as i32
+        }
+        VLKC_KIND_GF2_AFFINE => {
+            if input.len() < 68 || delta_steps < 0 {
+                return -3;
+            }
+            let n_words = input[64] as usize;
+            if n_words == 0 || n_words > 8 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+                return -2;
+            }
+            let mat_u64s = 64 * n_words * n_words;
+            let expected_len = 68 + 8 * n_words + 8 * n_words + 8 * mat_u64s;
+            if input.len() != expected_len {
+                return -3;
+            }
+            let mut x0 = [0u64; 8];
+            let mut b = [0u64; 8];
+            let mut x_out = [0u64; 8];
+            for (i, slot) in x0.iter_mut().enumerate().take(n_words) {
+                *slot = read_u64_le(input, 68 + 8 * i);
+            }
+            let b_off = 68 + 8 * n_words;
+            for (i, slot) in b.iter_mut().enumerate().take(n_words) {
+                *slot = read_u64_le(input, b_off + 8 * i);
+            }
+            let a_off = b_off + 8 * n_words;
+            let mut a_cols = vec![0u64; mat_u64s];
+            for (i, slot) in a_cols.iter_mut().enumerate() {
+                *slot = read_u64_le(input, a_off + 8 * i);
+            }
+            let rc = gf2_affine_pow_col_major(
+                &a_cols,
+                &b[..n_words],
+                &x0[..n_words],
+                n_words,
+                delta_steps as u64,
+                &mut x_out[..n_words],
+            );
+            if rc != 0 {
+                return rc;
+            }
+            out[..expected_len].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            for (i, &word) in x_out.iter().enumerate().take(n_words) {
+                out[68 + 8 * i..68 + 8 * i + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            *digest_out = sha256_bytes(&out[..expected_len]);
+            expected_len as i32
+        }
+        _ => -2,
+    }
+}
+
+/// C-ABI entry point: step a binary `VLKC` v1 key-state capsule by `delta_steps`.
+///
+/// # Safety
+///
+/// `in_ptr` must be valid for `in_len` readable bytes, `out_ptr` must be valid for `out_cap`
+/// writable bytes (`out_cap >= in_len`), `digest_out32` must be valid for 32 writable bytes,
+/// and output buffers must not alias each other or `in_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_capsule_step_binary(
+    in_ptr: *const u8,
+    in_len: usize,
+    delta_steps: i64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    digest_out32: *mut u8,
+) -> i32 {
+    let (Some((ia, ib)), Some((oa, ob)), Some((da, db))) = (
+        valid_slice_span(in_ptr, in_len),
+        valid_slice_span(out_ptr as *const u8, out_cap),
+        valid_slice_span(digest_out32 as *const u8, 32),
+    ) else {
+        return -1;
+    };
+    if in_len < VLKC_HEADER_LEN || out_cap < in_len {
+        return -1;
+    }
+    if ranges_overlap(oa, ob, ia, ib)
+        || ranges_overlap(da, db, ia, ib)
+        || ranges_overlap(da, db, oa, ob)
+    {
+        return -1;
+    }
+    let input = slice::from_raw_parts(in_ptr, in_len);
+    let out = slice::from_raw_parts_mut(out_ptr, out_cap);
+    let mut dg = [0u8; 32];
+    let rc = capsule_step_binary(input, delta_steps, out, &mut dg);
+    if rc > 0 {
+        slice::from_raw_parts_mut(digest_out32, 32).copy_from_slice(&dg);
+    }
+    rc
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -2685,5 +2985,127 @@ mod tests {
         assert_eq!(p[0], -1);
         assert_eq!(p[4], -1);
         assert_eq!(p[5], 0);
+    }
+
+    #[test]
+    fn test_vlkc_binary_capsule_all_four_substrates() {
+        // 1. Kind 1: lcg_mod (stride=2, origin=100, tick=140)
+        let mut cap_lcg = [0u8; 96];
+        cap_lcg[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_lcg[4] = VLKC_VERSION;
+        cap_lcg[5] = VLKC_KIND_LCG_MOD;
+        cap_lcg[8..16].copy_from_slice(&100i64.to_le_bytes());
+        cap_lcg[16..24].copy_from_slice(&2u64.to_le_bytes());
+        cap_lcg[24..32].copy_from_slice(&140i64.to_le_bytes());
+        cap_lcg[64..72].copy_from_slice(&1103515245u64.to_le_bytes());
+        cap_lcg[72..80].copy_from_slice(&12345u64.to_le_bytes());
+        cap_lcg[80..88].copy_from_slice(&(1u64 << 31).to_le_bytes());
+        cap_lcg[88..96].copy_from_slice(&42u64.to_le_bytes());
+        let mut out_lcg = [0u8; 96];
+        let mut dg = [0u8; 32];
+        assert_eq!(
+            capsule_step_binary(&cap_lcg, 1000, &mut out_lcg, &mut dg),
+            96
+        );
+        assert_eq!(read_i64_le(&out_lcg, 24), 2140);
+        assert_eq!(
+            read_u64_le(&out_lcg, 88),
+            lcg_jump_monoid_u64(1103515245, 12345, 1u64 << 31, 42, 1000)
+        );
+        assert_eq!(dg, sha256_bytes(&out_lcg));
+        // Negative delta_steps refused for LCG
+        assert_eq!(capsule_step_binary(&cap_lcg, -1, &mut out_lcg, &mut dg), -3);
+        // Off-stride tick refused
+        cap_lcg[24..32].copy_from_slice(&141i64.to_le_bytes());
+        assert_eq!(capsule_step_binary(&cap_lcg, 1, &mut out_lcg, &mut dg), -2);
+
+        // 2. Kind 2: cubic_shear_u32 (forward + exact inverse)
+        let mut cap_sh = [0u8; 72];
+        cap_sh[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_sh[4] = VLKC_VERSION;
+        cap_sh[5] = VLKC_KIND_CUBIC_SHEAR_U32;
+        cap_sh[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_sh[64..68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        cap_sh[68..72].copy_from_slice(&0x0007_0000u32.to_le_bytes());
+        let mut out_sh = [0u8; 72];
+        let mut back_sh = [0u8; 72];
+        assert_eq!(
+            capsule_step_binary(&cap_sh, 999_999, &mut out_sh, &mut dg),
+            72
+        );
+        assert_eq!(
+            capsule_step_binary(&out_sh, -999_999, &mut back_sh, &mut dg),
+            72
+        );
+        assert_eq!(back_sh, cap_sh);
+
+        // 3. Kind 3: affine_z32 (3x3 homogeneous: x' = x + y + 1, y' = y + 3, 1' = 1)
+        let dim = 3usize;
+        let len_z32 = 68 + 4 * dim + 4 * dim * dim;
+        let mut cap_z32 = vec![0u8; len_z32];
+        cap_z32[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_z32[4] = VLKC_VERSION;
+        cap_z32[5] = VLKC_KIND_AFFINE_Z32;
+        cap_z32[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_z32[64] = dim as u8;
+        let st = [5u32, 7u32, 1u32];
+        for (i, &v) in st.iter().enumerate() {
+            cap_z32[68 + 4 * i..68 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mat = [1u32, 1, 1, 0, 1, 3, 0, 0, 1];
+        for (i, &v) in mat.iter().enumerate() {
+            cap_z32[68 + 12 + 4 * i..68 + 12 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out_z32 = vec![0u8; len_z32];
+        assert_eq!(
+            capsule_step_binary(&cap_z32, 100, &mut out_z32, &mut dg),
+            len_z32 as i32
+        );
+        let mut rx = 5u32;
+        let mut ry = 7u32;
+        for _ in 0..100 {
+            rx = rx.wrapping_add(ry).wrapping_add(1);
+            ry = ry.wrapping_add(3);
+        }
+        assert_eq!(read_u32_le(&out_z32, 68), rx);
+        assert_eq!(read_u32_le(&out_z32, 72), ry);
+        assert_eq!(read_u32_le(&out_z32, 76), 1);
+
+        // 4. Kind 4: gf2_affine (1 word = 64-bit xorshift32 embedded in low 32 bits)
+        let n_words = 1usize;
+        let len_gf2 = 68 + 8 + 8 + 8 * 64;
+        let mut cap_gf2 = vec![0u8; len_gf2];
+        cap_gf2[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_gf2[4] = VLKC_VERSION;
+        cap_gf2[5] = VLKC_KIND_GF2_AFFINE;
+        cap_gf2[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_gf2[64] = n_words as u8;
+        let x0 = 0xDEAD_BEEFu32;
+        cap_gf2[68..76].copy_from_slice(&(x0 as u64).to_le_bytes());
+        // Build xorshift32 column-major matrix
+        let xorshift32 = |mut v: u32| -> u32 {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+            v
+        };
+        for j in 0..32usize {
+            let col = xorshift32(1u32 << j) as u64;
+            cap_gf2[84 + 8 * j..84 + 8 * j + 8].copy_from_slice(&col.to_le_bytes());
+        }
+        for j in 32..64usize {
+            let col = 1u64 << j;
+            cap_gf2[84 + 8 * j..84 + 8 * j + 8].copy_from_slice(&col.to_le_bytes());
+        }
+        let mut out_gf2 = vec![0u8; len_gf2];
+        assert_eq!(
+            capsule_step_binary(&cap_gf2, 1000, &mut out_gf2, &mut dg),
+            len_gf2 as i32
+        );
+        let mut expected = x0;
+        for _ in 0..1000 {
+            expected = xorshift32(expected);
+        }
+        assert_eq!(read_u64_le(&out_gf2, 68) as u32, expected);
     }
 }

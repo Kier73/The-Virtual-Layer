@@ -35,6 +35,19 @@ from vl.canonical import (
     parse_strict_json,
     sha256_hex,
 )
+from vl.capsule import (
+    CAPSULE_SCHEMA,
+    VLKC_MAGIC,
+    CapsuleError,
+    ExternalSpaceAnchor,
+    KeyStateCapsule,
+    LocalMemoryBudget,
+    decode_vlkc_binary,
+    encode_vlkc_binary,
+    step_vlkc_binary_wasm,
+    verify_cross_interpreter_parity,
+    verify_key_state_capsule,
+)
 from vl.causal_kernel import (
     CausalKernelError,
     CausalStreamMonoid,
@@ -393,4 +406,15 @@ __all__ = [
     "observe_raw_artifact",
     "predict_contextual_residuals",
     "select_attention_targets",
+    "CAPSULE_SCHEMA",
+    "CapsuleError",
+    "ExternalSpaceAnchor",
+    "KeyStateCapsule",
+    "LocalMemoryBudget",
+    "VLKC_MAGIC",
+    "decode_vlkc_binary",
+    "encode_vlkc_binary",
+    "step_vlkc_binary_wasm",
+    "verify_cross_interpreter_parity",
+    "verify_key_state_capsule",
 ]

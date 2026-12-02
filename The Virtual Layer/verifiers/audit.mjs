@@ -716,7 +716,120 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
       throw new AuditError(`WASM SHA-256 mismatch at len ${msgLen}: ${wasmHex} != ${refHex}`);
     }
   }
-  return { imports: 0, random_cases_verified: numRandom, status: "PASS", wasm_bytes: bytes.length };
+
+  // 4. Universal Key State Capsule (`VLKC` v1) cross-substrate WASM verification
+  if (typeof exp.vl_wasm_capsule_out_ptr !== "function" || typeof exp.vl_wasm_capsule_step !== "function") {
+    throw new AuditError("WASM nucleus missing vl_wasm_capsule_step / vl_wasm_capsule_out_ptr exports");
+  }
+  const capOutPtr = exp.vl_wasm_capsule_out_ptr();
+  const runVlkc = (buf, delta) => {
+    mem.set(buf, inPtr);
+    const rc = exp.vl_wasm_capsule_step(buf.length, BigInt(delta));
+    return {
+      rc,
+      out: rc > 0 ? Buffer.from(mem.subarray(capOutPtr, capOutPtr + rc)) : null,
+      dg: rc > 0 ? Buffer.from(mem.subarray(outPtr, outPtr + 32)).toString("hex") : null,
+    };
+  };
+
+  // Kind 1: lcg_mod (origin=100, stride=2, tick=140, 1000 steps)
+  const capLcg = Buffer.alloc(96);
+  capLcg.write("VLKC", 0, "ascii");
+  capLcg[4] = 1;
+  capLcg[5] = 1;
+  capLcg.writeBigInt64LE(100n, 8);
+  capLcg.writeBigUInt64LE(2n, 16);
+  capLcg.writeBigInt64LE(140n, 24);
+  capLcg.writeBigUInt64LE(1103515245n, 64);
+  capLcg.writeBigUInt64LE(12345n, 72);
+  capLcg.writeBigUInt64LE(1n << 31n, 80);
+  capLcg.writeBigUInt64LE(42n, 88);
+  const resLcg = runVlkc(capLcg, 1000);
+  if (resLcg.rc !== 96 || resLcg.out.readBigInt64LE(24) !== 2140n) {
+    throw new AuditError("WASM VLKC Kind-1 lcg_mod step failed");
+  }
+  const expLcgX = BigInt.asUintN(64, exp.vl_wasm_lcg_jump_u64(1103515245n, 12345n, 1n << 31n, 42n, 1000n));
+  if (resLcg.out.readBigUInt64LE(88) !== expLcgX) {
+    throw new AuditError("WASM VLKC Kind-1 lcg_mod state mismatch");
+  }
+  if (crypto.createHash("sha256").update(resLcg.out).digest("hex") !== resLcg.dg) {
+    throw new AuditError("WASM VLKC Kind-1 wire SHA-256 mismatch");
+  }
+  // Negative control: off-stride tick must be refused
+  const badLcg = Buffer.from(capLcg);
+  badLcg.writeBigInt64LE(141n, 24);
+  if (runVlkc(badLcg, 1).rc >= 0) throw new AuditError("WASM VLKC failed to refuse off-stride tick");
+
+  // Kind 2: cubic_shear_u32 forward + exact inverse round-trip
+  const capSh = Buffer.alloc(72);
+  capSh.write("VLKC", 0, "ascii");
+  capSh[4] = 1;
+  capSh[5] = 2;
+  capSh.writeBigUInt64LE(1n, 16);
+  capSh.writeUInt32LE(0x12345678, 64);
+  capSh.writeUInt32LE(0x00070000, 68);
+  const shF = runVlkc(capSh, 777777);
+  if (shF.rc !== 72) throw new AuditError("WASM VLKC Kind-2 forward failed");
+  const shB = runVlkc(shF.out, -777777);
+  if (shB.rc !== 72 || !shB.out.equals(capSh)) {
+    throw new AuditError("WASM VLKC Kind-2 inverse round-trip failed");
+  }
+
+  // Kind 3: affine_z32 3x3 homogeneous matrix jump
+  const capZ32 = Buffer.alloc(68 + 12 + 36);
+  capZ32.write("VLKC", 0, "ascii");
+  capZ32[4] = 1;
+  capZ32[5] = 3;
+  capZ32.writeBigUInt64LE(1n, 16);
+  capZ32[64] = 3;
+  capZ32.writeUInt32LE(5, 68);
+  capZ32.writeUInt32LE(7, 72);
+  capZ32.writeUInt32LE(1, 76);
+  [1, 1, 1, 0, 1, 3, 0, 0, 1].forEach((v, idx) => capZ32.writeUInt32LE(v, 80 + 4 * idx));
+  const resZ32 = runVlkc(capZ32, 100);
+  let rx = 5 >>> 0;
+  let ry = 7 >>> 0;
+  for (let k = 0; k < 100; k++) {
+    rx = (rx + ry + 1) >>> 0;
+    ry = (ry + 3) >>> 0;
+  }
+  if (resZ32.rc !== capZ32.length || resZ32.out.readUInt32LE(68) !== rx || resZ32.out.readUInt32LE(72) !== ry) {
+    throw new AuditError("WASM VLKC Kind-3 affine_z32 jump mismatch");
+  }
+
+  // Kind 4: gf2_affine (xorshift32 embedded in 64-bit word)
+  const capGf2 = Buffer.alloc(68 + 16 + 8 * 64);
+  capGf2.write("VLKC", 0, "ascii");
+  capGf2[4] = 1;
+  capGf2[5] = 4;
+  capGf2.writeBigUInt64LE(1n, 16);
+  capGf2[64] = 1;
+  const x0Xs = 0xdeadbeef >>> 0;
+  capGf2.writeBigUInt64LE(BigInt(x0Xs), 68);
+  const xs32 = (v) => {
+    let z = v >>> 0;
+    z = (z ^ ((z << 13) >>> 0)) >>> 0;
+    z = (z ^ (z >>> 17)) >>> 0;
+    z = (z ^ ((z << 5) >>> 0)) >>> 0;
+    return z >>> 0;
+  };
+  for (let j = 0; j < 32; j++) {
+    capGf2.writeBigUInt64LE(BigInt(xs32((1 << j) >>> 0)), 84 + 8 * j);
+  }
+  const resGf2 = runVlkc(capGf2, 250);
+  let expXs = x0Xs;
+  for (let k = 0; k < 250; k++) expXs = xs32(expXs);
+  if (resGf2.rc !== capGf2.length || Number(resGf2.out.readBigUInt64LE(68) & 0xffffffffn) !== expXs) {
+    throw new AuditError("WASM VLKC Kind-4 gf2_affine jump mismatch");
+  }
+
+  return {
+    capsule_kinds_verified: 4,
+    imports: 0,
+    random_cases_verified: numRandom,
+    status: "PASS",
+    wasm_bytes: bytes.length,
+  };
 }
 
 export function runSelftest(vectorsPath = null) {
@@ -907,11 +1020,55 @@ export function runSelftest(vectorsPath = null) {
     stage7Checks++;
   }
 
+  // Stage 9 selftest: vl.key-state-capsule.v1 positive + negative forgery controls
+  let stage9Checks = 0;
+  const capBody = {
+    capsule_id: "selftest-lcg",
+    epistemic_status: "certified_ground",
+    external_anchors: [
+      {
+        length: 64,
+        offset: 0,
+        scope: "OBSERVED_RANGE",
+        sha256: "a".repeat(64),
+        space_id: "ext:selftest",
+      },
+    ],
+    intention_scope: "orbit:exact",
+    law: { a_dec: "1103515245", c_dec: "12345", modulus_dec: "2147483648" },
+    local_memory_budget: { max_local_bytes: 4096, resident_bytes: 96 },
+    observable_time: { clock_id: "obs.selftest", origin: 100, stride: 2, tick: 140 },
+    parent_capsule_digest: null,
+    schema: "vl.key-state-capsule.v1",
+    state: { x_dec: "42" },
+    substrate: "lcg_mod",
+  };
+  const capOk = { ...capBody, capsule_digest: domainDigest("vl.key-state-capsule.v1", capBody) };
+  if (auditKeyStateCapsule(capOk).status !== "PASS") throw new AuditError("Selftest key-state capsule failed");
+  stage9Checks++;
+  for (const badCap of [
+    { ...capOk, capsule_digest: "0".repeat(64) },
+    { ...capOk, epistemic_status: "fitted" },
+    { ...capOk, observable_time: { clock_id: "obs.selftest", origin: 100, stride: 2, tick: 141 } },
+    { ...capOk, local_memory_budget: { max_local_bytes: 64, resident_bytes: 96 } },
+    { ...capOk, state: { x_dec: "2147483648" } },
+  ]) {
+    let rejected = false;
+    try {
+      auditKeyStateCapsule(badCap);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.key-state-capsule.v1 unexpectedly accepted");
+    stage9Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
+    stage9_checks: stage9Checks,
     status: "PASS",
     verifier: "audit.mjs",
   };
@@ -1921,6 +2078,260 @@ export function auditProceduralModelGenome(bundle) {
   };
 }
 
+const CAPSULE_ANCHOR_SCOPES = new Set([
+  "COMPLETE",
+  "PARTIAL_CAPTURE",
+  "OBSERVED_RANGE",
+  "VERIFIED_RANGE",
+  "SYNTHETIC",
+]);
+const CAPSULE_JUMPABLE = new Set([
+  "lcg_mod",
+  "cubic_shear_u32",
+  "affine_z32",
+  "gf2_affine",
+  "rv32_block_z32",
+  "rv32_block_gf2",
+]);
+const CAPSULE_ALL = new Set([
+  ...CAPSULE_JUMPABLE,
+  "stream_observer",
+  "external_window",
+  "procedural_operator",
+]);
+const CAPSULE_UINT_RE = /^(?:0|[1-9][0-9]{0,20})$/;
+const U64_MAX_BIG = (1n << 64n) - 1n;
+
+export function auditKeyStateCapsule(bundle) {
+  const expectedKeys = [
+    "capsule_digest",
+    "capsule_id",
+    "epistemic_status",
+    "external_anchors",
+    "intention_scope",
+    "law",
+    "local_memory_budget",
+    "observable_time",
+    "parent_capsule_digest",
+    "schema",
+    "state",
+    "substrate",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("KeyStateCapsule missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.key-state-capsule.v1") {
+    throw new AuditError("Invalid KeyStateCapsule schema");
+  }
+  if (typeof bundle.capsule_id !== "string" || !bundle.capsule_id.trim()) {
+    throw new AuditError("KeyStateCapsule capsule_id must be non-empty string");
+  }
+  if (typeof bundle.intention_scope !== "string" || !bundle.intention_scope.trim()) {
+    throw new AuditError("KeyStateCapsule intention_scope must be non-empty string");
+  }
+  const declDg = requireSha256HexJs(bundle.capsule_digest, "capsule_digest");
+  if (bundle.parent_capsule_digest !== null) {
+    requireSha256HexJs(bundle.parent_capsule_digest, "parent_capsule_digest");
+  }
+
+  const sub = bundle.substrate;
+  const ep = bundle.epistemic_status;
+  if (typeof sub !== "string" || !CAPSULE_ALL.has(sub)) {
+    throw new AuditError(`Unsupported KeyStateCapsule substrate ${sub}`);
+  }
+  if (CAPSULE_JUMPABLE.has(sub)) {
+    if (ep !== "certified_ground") {
+      throw new AuditError(`Jumpable capsule substrate ${sub} requires certified_ground`);
+    }
+  } else if (ep !== "certified_ground" && ep !== "observed") {
+    throw new AuditError(`Refused epistemic_status ${ep} on KeyStateCapsule`);
+  }
+
+  const reqInt = (val, label, lo = null, hi = null) => {
+    if (typeof val !== "number" || !Number.isInteger(val) || !Number.isSafeInteger(val)) {
+      throw new AuditError(`${label} must be a safe integer`);
+    }
+    if (lo !== null && val < lo) throw new AuditError(`${label} must be >= ${lo}`);
+    if (hi !== null && val > hi) throw new AuditError(`${label} must be <= ${hi}`);
+    return val;
+  };
+  const reqU64Dec = (val, label) => {
+    if (typeof val !== "string" || !CAPSULE_UINT_RE.test(val)) {
+      throw new AuditError(`${label} must be canonical non-negative decimal string`);
+    }
+    const bv = BigInt(val);
+    if (bv < 0n || bv > U64_MAX_BIG) throw new AuditError(`${label} out of uint64 bounds`);
+    return bv;
+  };
+
+  const ot = bundle.observable_time;
+  if (!hasExactKeysJs(ot, ["clock_id", "origin", "stride", "tick"])) {
+    throw new AuditError("Malformed observable_time coordinate frame");
+  }
+  if (typeof ot.clock_id !== "string" || !ot.clock_id.trim()) {
+    throw new AuditError("observable_time.clock_id must be non-empty string");
+  }
+  const origin = reqInt(ot.origin, "observable_time.origin");
+  const stride = reqInt(ot.stride, "observable_time.stride", 1);
+  const tick = reqInt(ot.tick, "observable_time.tick");
+  if ((BigInt(tick) - BigInt(origin)) % BigInt(stride) !== 0n) {
+    throw new AuditError("observable_time tick violates (origin, stride) coordinate frame");
+  }
+
+  const lmb = bundle.local_memory_budget;
+  if (!hasExactKeysJs(lmb, ["max_local_bytes", "resident_bytes"])) {
+    throw new AuditError("Malformed local_memory_budget");
+  }
+  const maxB = reqInt(lmb.max_local_bytes, "local_memory_budget.max_local_bytes", 1);
+  const resB = reqInt(lmb.resident_bytes, "local_memory_budget.resident_bytes", 0, maxB);
+
+  if (!Array.isArray(bundle.external_anchors)) {
+    throw new AuditError("external_anchors must be array");
+  }
+  for (let i = 0; i < bundle.external_anchors.length; i++) {
+    const anc = bundle.external_anchors[i];
+    if (!hasExactKeysJs(anc, ["length", "offset", "scope", "sha256", "space_id"])) {
+      throw new AuditError(`Malformed external_anchors[${i}]`);
+    }
+    if (typeof anc.space_id !== "string" || !anc.space_id.trim()) {
+      throw new AuditError(`Invalid space_id on external_anchors[${i}]`);
+    }
+    reqInt(anc.offset, `external_anchors[${i}].offset`, 0);
+    reqInt(anc.length, `external_anchors[${i}].length`, 0);
+    requireSha256HexJs(anc.sha256, `external_anchors[${i}].sha256`);
+    if (typeof anc.scope !== "string" || !CAPSULE_ANCHOR_SCOPES.has(anc.scope)) {
+      throw new AuditError(`Invalid scope on external_anchors[${i}]`);
+    }
+  }
+
+  const st = bundle.state;
+  const law = bundle.law;
+  if (!st || typeof st !== "object" || Array.isArray(st) || !law || typeof law !== "object" || Array.isArray(law)) {
+    throw new AuditError("KeyStateCapsule state and law must be objects");
+  }
+
+  if (sub === "lcg_mod") {
+    if (!hasExactKeysJs(st, ["x_dec"]) || !hasExactKeysJs(law, ["a_dec", "c_dec", "modulus_dec"])) {
+      throw new AuditError("Malformed lcg_mod capsule state/law");
+    }
+    reqU64Dec(law.a_dec, "law.a_dec");
+    reqU64Dec(law.c_dec, "law.c_dec");
+    const mod = reqU64Dec(law.modulus_dec, "law.modulus_dec");
+    const x = reqU64Dec(st.x_dec, "state.x_dec");
+    if (mod < 2n || x >= mod) throw new AuditError("lcg_mod requires modulus >= 2 and 0 <= x < modulus");
+  } else if (sub === "cubic_shear_u32") {
+    if (!hasExactKeysJs(st, ["x"]) || !hasExactKeysJs(law, ["k"])) {
+      throw new AuditError("Malformed cubic_shear_u32 capsule state/law");
+    }
+    reqInt(st.x, "state.x", 0, 0xffffffff);
+    const k = reqInt(law.k, "law.k", 0, 0xffffffff);
+    if ((k & 0xffff) !== 0) throw new AuditError("cubic_shear_u32 requires 65536 | k");
+  } else if (sub === "affine_z32" || sub === "rv32_block_z32") {
+    const reqS = sub === "affine_z32" ? ["values"] : ["cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "values"];
+    if (!hasExactKeysJs(st, reqS) || !hasExactKeysJs(law, ["dim", "matrix"])) {
+      throw new AuditError(`Malformed ${sub} capsule state/law`);
+    }
+    const dim = reqInt(law.dim, "law.dim", 1, 5);
+    if (!Array.isArray(st.values) || st.values.length !== dim) throw new AuditError("affine_z32 values length mismatch");
+    for (const v of st.values) reqInt(v, "state.values[]", 0, 0xffffffff);
+    if (!Array.isArray(law.matrix) || law.matrix.length !== dim) throw new AuditError("affine_z32 matrix rows mismatch");
+    for (const row of law.matrix) {
+      if (!Array.isArray(row) || row.length !== dim) throw new AuditError("affine_z32 matrix cols mismatch");
+      for (const mv of row) reqInt(mv, "law.matrix[][]", 0, 0xffffffff);
+    }
+    if (sub === "rv32_block_z32") {
+      reqInt(st.cnt_reg, "state.cnt_reg", 1, 31);
+      reqInt(st.loop_pc, "state.loop_pc", 0, 0xffffffff);
+      reqInt(st.trips_remaining, "state.trips_remaining", 0);
+      if (!Array.isArray(st.reg_ids) || st.reg_ids.length !== dim - 1) throw new AuditError("rv32_block_z32 reg_ids mismatch");
+      for (const r of st.reg_ids) reqInt(r, "state.reg_ids[]", 1, 31);
+      if (st.values[dim - 1] !== 1) throw new AuditError("rv32_block_z32 homogeneous coordinate must be 1");
+    }
+  } else if (sub === "gf2_affine" || sub === "rv32_block_gf2") {
+    const reqS = sub === "gf2_affine" ? ["words_dec"] : ["cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "words_dec"];
+    if (!hasExactKeysJs(st, reqS) || !hasExactKeysJs(law, ["a_cols_hex", "b_words_dec", "n_words"])) {
+      throw new AuditError(`Malformed ${sub} capsule state/law`);
+    }
+    const nw = reqInt(law.n_words, "law.n_words", 1, 8);
+    if (!Array.isArray(st.words_dec) || st.words_dec.length !== nw || !Array.isArray(law.b_words_dec) || law.b_words_dec.length !== nw) {
+      throw new AuditError("gf2_affine words length mismatch");
+    }
+    for (const w of st.words_dec) reqU64Dec(w, "state.words_dec[]");
+    for (const w of law.b_words_dec) reqU64Dec(w, "law.b_words_dec[]");
+    const expHex = 2 * 8 * 64 * nw * nw;
+    if (typeof law.a_cols_hex !== "string" || law.a_cols_hex.length !== expHex || !/^[0-9a-f]+$/.test(law.a_cols_hex)) {
+      throw new AuditError("gf2_affine a_cols_hex invalid");
+    }
+    if (sub === "rv32_block_gf2") {
+      reqInt(st.cnt_reg, "state.cnt_reg", 1, 31);
+      reqInt(st.loop_pc, "state.loop_pc", 0, 0xffffffff);
+      reqInt(st.trips_remaining, "state.trips_remaining", 0);
+      if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 4) {
+        throw new AuditError("rv32_block_gf2 reg_ids invalid");
+      }
+      for (const r of st.reg_ids) reqInt(r, "state.reg_ids[]", 1, 31);
+    }
+  } else if (sub === "stream_observer") {
+    if (
+      !hasExactKeysJs(st, ["byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"]) ||
+      !hasExactKeysJs(law, ["dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"])
+    ) {
+      throw new AuditError("Malformed stream_observer capsule state/law");
+    }
+    reqInt(st.byte_offset, "state.byte_offset", 0);
+    reqInt(st.sequence, "state.sequence", 0);
+    requireSha256HexJs(st.state_digest, "state.state_digest");
+    requireSha256HexJs(st.window_digest, "state.window_digest");
+    reqInt(law.dimension, "law.dimension", 1);
+    reqInt(law.window_size, "law.window_size", 1);
+  } else if (sub === "external_window") {
+    if (
+      !hasExactKeysJs(st, ["length", "offset", "space_id", "window_sha256"]) ||
+      !hasExactKeysJs(law, ["locator", "total_external_bytes"])
+    ) {
+      throw new AuditError("Malformed external_window capsule state/law");
+    }
+    const off = reqInt(st.offset, "state.offset", 0);
+    const ln = reqInt(st.length, "state.length", 0);
+    const tot = reqInt(law.total_external_bytes, "law.total_external_bytes", 0);
+    requireSha256HexJs(st.window_sha256, "state.window_sha256");
+    if (off + ln > tot) throw new AuditError("external_window exceeds total_external_bytes");
+  } else if (sub === "procedural_operator") {
+    if (
+      !hasExactKeysJs(st, ["position", "state_digest"]) ||
+      !hasExactKeysJs(law, [
+        "compression_ratio_den",
+        "compression_ratio_num",
+        "genome_digest",
+        "model_id",
+        "synthesis_mode",
+        "tensor_count",
+      ])
+    ) {
+      throw new AuditError("Malformed procedural_operator capsule state/law");
+    }
+    reqInt(st.position, "state.position", 0);
+    requireSha256HexJs(st.state_digest, "state.state_digest");
+    requireSha256HexJs(law.genome_digest, "law.genome_digest");
+    reqInt(law.compression_ratio_num, "law.compression_ratio_num", 1);
+    reqInt(law.compression_ratio_den, "law.compression_ratio_den", 1);
+    reqInt(law.tensor_count, "law.tensor_count", 1);
+  }
+
+  const body = { ...bundle };
+  delete body.capsule_digest;
+  const expDg = domainDigest("vl.key-state-capsule.v1", body);
+  if (declDg !== expDg) throw new AuditError("KeyStateCapsule capsule_digest mismatch");
+  return {
+    capsule_digest: expDg,
+    capsule_id: bundle.capsule_id,
+    resident_bytes: resB,
+    status: "PASS",
+    substrate: sub,
+    tick,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -1947,6 +2358,8 @@ export function auditAnyBundle(bundle) {
       return auditModelStateSnapshotV2(bundle);
     case "vl.procedural-model-genome.v1":
       return auditProceduralModelGenome(bundle);
+    case "vl.key-state-capsule.v1":
+      return auditKeyStateCapsule(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
