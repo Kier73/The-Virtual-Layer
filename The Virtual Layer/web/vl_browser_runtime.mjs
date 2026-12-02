@@ -90,20 +90,38 @@ export function parseStrictJson(text) {
   };
   const parseStr = () => {
     if (text[pos] !== '"') throw new BrowserAuditError("Expected string");
-    const start = pos++;
+    pos++;
+    let out = "";
     while (pos < n) {
       const ch = text[pos++];
       if (ch === '"') {
-        const s = JSON.parse(text.slice(start, pos));
-        if (LONE_SURROGATE_RE.test(s)) throw new BrowserAuditError("Lone surrogate rejected");
-        return s;
+        if (LONE_SURROGATE_RE.test(out)) throw new BrowserAuditError("Lone surrogate rejected");
+        return out;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        throw new BrowserAuditError("Unescaped control character in JSON string");
       }
       if (ch === "\\") {
         if (pos >= n) throw new BrowserAuditError("Truncated string escape");
         const esc = text[pos++];
-        if (esc === "u") pos += 4;
-      } else if (ch.charCodeAt(0) < 0x20) {
-        throw new BrowserAuditError("Unescaped control character in JSON string");
+        if (esc === '"' || esc === "\\" || esc === "/") out += esc;
+        else if (esc === "b") out += "\b";
+        else if (esc === "f") out += "\f";
+        else if (esc === "n") out += "\n";
+        else if (esc === "r") out += "\r";
+        else if (esc === "t") out += "\t";
+        else if (esc === "u") {
+          const hex = text.slice(pos, pos + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            throw new BrowserAuditError("Invalid \\u escape in JSON string");
+          }
+          pos += 4;
+          out += String.fromCharCode(parseInt(hex, 16));
+        } else {
+          throw new BrowserAuditError(`Invalid escape \\${esc} in JSON string`);
+        }
+      } else {
+        out += ch;
       }
     }
     throw new BrowserAuditError("Unterminated JSON string");
@@ -130,7 +148,12 @@ export function parseStrictJson(text) {
         skipWs();
         if (text[pos] !== ":") throw new BrowserAuditError("Expected ':'");
         pos++;
-        obj[k] = parseVal(depth + 1);
+        Object.defineProperty(obj, k, {
+          configurable: true,
+          enumerable: true,
+          value: parseVal(depth + 1),
+          writable: true,
+        });
         skipWs();
         if (text[pos] === "}") {
           pos++;

@@ -1313,10 +1313,15 @@ def _raw_http_fetch_pinned(
     refusal = _check_safe_url(url, approved_lower)
     if refusal is not None:
         raise AuthorityRefusedError(refusal)
-    req_hdrs = {"User-Agent": "TheVirtualLayer-RawNavigator/0.8", "Connection": "close"}
+    req_hdrs_ci: dict[str, tuple[str, str]] = {
+        "user-agent": ("User-Agent", "TheVirtualLayer-RawNavigator/0.8"),
+        "connection": ("Connection", "close"),
+    }
     if headers:
         for k, v in headers.items():
-            req_hdrs[str(k)] = str(v)
+            sk = str(k)
+            req_hdrs_ci[sk.lower()] = (sk, str(v))
+    req_hdrs = {orig_k: val for orig_k, val in req_hdrs_ci.values()}
     return pinned_http_request(
         url,
         method=method,
@@ -1495,6 +1500,7 @@ class OriginCookieJar:
         http_only = False
         same_site = "lax"
         has_domain_attr = False
+        has_max_age = False
         expires_at: float | None = None
         delete_now = False
 
@@ -1532,27 +1538,31 @@ class OriginCookieJar:
                     ma = int(av_s)
                 except ValueError:
                     continue
+                has_max_age = True
                 if ma <= 0:
                     delete_now = True
                     expires_at = now - 1.0
                 else:
+                    delete_now = False
                     expires_at = now + float(ma)
-            elif ak_l == "expires" and expires_at is None:
+            elif ak_l == "expires" and not has_max_age:
                 try:
                     dt = email.utils.parsedate_to_datetime(av_s)
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=datetime.UTC)
                     ts = dt.timestamp()
                     expires_at = ts
-                    if ts <= now:
-                        delete_now = True
+                    delete_now = ts <= now
                 except (TypeError, ValueError):
                     continue
 
-        # Fail-closed RFC 6265bis security prefix & Secure transport checks!
+        # Fail-closed RFC 6265bis security prefix, SameSite=None+Secure, & Secure transport checks!
         if secure and scheme != "https":
             self.rejected_set_cookies += 1
             return {"accepted": False, "origin": origin_str, "reason": "secure_cookie_on_http_refused"}
+        if same_site == "none" and not secure:
+            self.rejected_set_cookies += 1
+            return {"accepted": False, "origin": origin_str, "reason": "samesite_none_requires_secure"}
         if name.startswith("__Secure-") and (not secure or scheme != "https"):
             self.rejected_set_cookies += 1
             return {"accepted": False, "origin": origin_str, "reason": "secure_prefix_violation"}
@@ -1628,14 +1638,23 @@ class OriginCookieJar:
         self,
         url: str,
         *,
+        method: str = "GET",
+        source_origin: str | tuple[str, str, int] | None = None,
         now_ts: float | None = None,
     ) -> tuple[str | None, list[str]]:
-        """Assemble the RFC-6265 `Cookie:` header strictly from the matching `(scheme, host, port)` origin."""
+        """Assemble the RFC-6265 `Cookie:` header strictly from the matching `(scheme, host, port)` origin,
+        enforcing `Secure`, path-boundary, and `SameSite=Strict`/`Lax` cross-origin rules."""
         origin, _ = origin_key_from_url(url)
         scheme = origin[0]
         parsed = urllib.parse.urlparse(url)
         req_path = parsed.path or "/"
         now = time.time() if now_ts is None else float(now_ts)
+        method_up = str(method).strip().upper()
+
+        is_cross_origin = False
+        if source_origin is not None:
+            src_tuple = source_origin if isinstance(source_origin, tuple) else origin_key_from_url(source_origin)[0]
+            is_cross_origin = src_tuple != origin
 
         self._prune_expired(origin, now)
         bucket = self._jars.get(origin)
@@ -1645,6 +1664,11 @@ class OriginCookieJar:
         for c in bucket.values():
             if c.secure and scheme != "https":
                 continue
+            if is_cross_origin:
+                if c.same_site == "strict":
+                    continue
+                if c.same_site == "lax" and method_up not in ("GET", "HEAD"):
+                    continue
             if _cookie_path_matches(c.path, req_path):
                 matched.append(c)
         if not matched:
@@ -1653,7 +1677,13 @@ class OriginCookieJar:
         hdr = "; ".join(f"{c.name}={c.value}" for c in matched)
         return hdr, [c.name for c in matched]
 
-    def origin_digest(self, origin_or_url: str | tuple[str, str, int]) -> str:
+    def _prune_all_expired(self, now: float) -> None:
+        for orig in list(self._jars.keys()):
+            self._prune_expired(orig, now)
+
+    def origin_digest(
+        self, origin_or_url: str | tuple[str, str, int], *, now_ts: float | None = None
+    ) -> str:
         """Privacy-preserving cryptographic digest of one origin's cookies (hashes cookie values, never plaintext)."""
         if isinstance(origin_or_url, tuple):
             origin = origin_or_url
@@ -1661,6 +1691,8 @@ class OriginCookieJar:
             origin_str = f"{origin[0]}://{host_fmt}:{origin[2]}"
         else:
             origin, origin_str = origin_key_from_url(origin_or_url)
+        now = time.time() if now_ts is None else float(now_ts)
+        self._prune_expired(origin, now)
         bucket = self._jars.get(origin, OrderedDict())
         entries = [
             {
@@ -1675,23 +1707,27 @@ class OriginCookieJar:
         ]
         return domain_digest("vl.origin-cookie-bucket.v1", {"cookies": entries, "origin": origin_str})
 
-    def jar_digest(self) -> str:
+    def jar_digest(self, *, now_ts: float | None = None) -> str:
         """Privacy-preserving cryptographic digest across all active origins."""
+        now = time.time() if now_ts is None else float(now_ts)
+        self._prune_all_expired(now)
         items = []
         for origin in sorted(self._jars.keys()):
             host_fmt = f"[{origin[1]}]" if ":" in origin[1] else origin[1]
             o_str = f"{origin[0]}://{host_fmt}:{origin[2]}"
-            items.append({"bucket_digest": self.origin_digest(origin), "origin": o_str})
+            items.append({"bucket_digest": self.origin_digest(origin, now_ts=now), "origin": o_str})
         return domain_digest("vl.origin-cookie-jar.v1", {"origins": items})
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        now = time.time() if now_ts is None else float(now_ts)
+        self._prune_all_expired(now)
         out_origins: dict[str, list[str]] = {}
         for origin, bucket in sorted(self._jars.items()):
             host_fmt = f"[{origin[1]}]" if ":" in origin[1] else origin[1]
             o_str = f"{origin[0]}://{host_fmt}:{origin[2]}"
             out_origins[o_str] = sorted(c.name for c in bucket.values())
         return {
-            "jar_digest": self.jar_digest(),
+            "jar_digest": self.jar_digest(now_ts=now),
             "origin_count": len(self._jars),
             "origins": out_origins,
             "rejected_set_cookies": self.rejected_set_cookies,
@@ -2690,11 +2726,14 @@ class AutopoieticRawNavigator:
         method: str = "GET",
         body: bytes | None = None,
         headers: Mapping[str, str] | None = None,
+        source_origin: str | tuple[str, str, int] | None = None,
     ) -> tuple[int, dict[str, str], bytes, dict[str, Any]]:
         """Execute ONE origin-scoped HTTP/HTTPS hop injecting matching cookies & ingesting all `Set-Cookie` headers."""
         _, origin_str = origin_key_from_url(url)
         jar_before = self.cookie_jar.jar_digest()
-        cookie_hdr, cookie_names_sent = self.cookie_jar.cookie_header_for_url(url)
+        cookie_hdr, cookie_names_sent = self.cookie_jar.cookie_header_for_url(
+            url, method=method, source_origin=source_origin
+        )
         outbound_headers: dict[str, str] = dict(headers) if headers else {}
         if cookie_hdr is not None and not any(k.lower() == "cookie" for k in outbound_headers):
             outbound_headers["Cookie"] = cookie_hdr
@@ -2741,12 +2780,19 @@ class AutopoieticRawNavigator:
         sc_raw_tuple = tuple(set_cookies)
         sc_sha: str | None = None
         sc_page_dg: str | None = None
+        sc_page_digs: list[str] = []
+        sc_bytes_len: int = 0
         if sc_raw_tuple:
             sc_bytes = canonical_bytes({"set_cookies": list(sc_raw_tuple)})
             sc_sha = sha256_hex(sc_bytes)
+            sc_bytes_len = len(sc_bytes)
             self._set_cookie_cache[sc_sha] = sc_raw_tuple
-            if self.page_space is not None and len(sc_bytes) <= PAGE_SIZE_BYTES:
-                sc_page_dg = self.page_space.put_page(sc_bytes)
+            if self.page_space is not None:
+                sc_page_digs = [
+                    self.page_space.put_page(sc_bytes[off : off + PAGE_SIZE_BYTES])
+                    for off in range(0, len(sc_bytes), PAGE_SIZE_BYTES)
+                ]
+                sc_page_dg = sc_page_digs[0] if len(sc_page_digs) == 1 else None
 
         sess_meta = {
             "cookie_header_sha256": sha256_hex(cookie_hdr.encode("utf-8")) if cookie_hdr is not None else None,
@@ -2755,9 +2801,11 @@ class AutopoieticRawNavigator:
             "cookie_names_sent": cookie_names_sent,
             "origin": origin_str,
             "pinned_ip": pinned_ip,
+            "set_cookie_bytes_len": sc_bytes_len,
             "set_cookie_names_accepted": ing["accepted_names"],
             "set_cookie_names_deleted": ing["deleted_names"],
             "set_cookie_page_digest": sc_page_dg,
+            "set_cookie_page_digests": sc_page_digs,
             "set_cookie_rejected_count": ing["rejected_count"],
             "set_cookie_sha256": sc_sha,
         }
@@ -2770,15 +2818,24 @@ class AutopoieticRawNavigator:
             return
         sc_key = str(sc_sha)
         raw_hdrs = self._set_cookie_cache.get(sc_key)
-        if raw_hdrs is None and self.page_space is not None and rec.get("set_cookie_page_digest"):
-            raw_b = self.page_space.get_page(str(rec["set_cookie_page_digest"]))
-            if sha256_hex(raw_b) != sc_key:
-                raise AuthorityRefusedError("Corrupted PageSpace CAS Set-Cookie delta during EffectLedger replay.")
-            doc = parse_strict_json(raw_b)
-            if not isinstance(doc, dict) or not isinstance(doc.get("set_cookies"), list):
-                raise AuthorityRefusedError("Malformed CAS Set-Cookie delta payload.")
-            raw_hdrs = tuple(str(x) for x in doc["set_cookies"])
-            self._set_cookie_cache[sc_key] = raw_hdrs
+        if raw_hdrs is None and self.page_space is not None:
+            digs = rec.get("set_cookie_page_digests")
+            if isinstance(digs, list) and digs:
+                raw_len = int(rec.get("set_cookie_bytes_len", 0))
+                joined = b"".join(self.page_space.get_page(str(d)) for d in digs)
+                raw_b = joined[:raw_len] if raw_len > 0 else joined
+            elif rec.get("set_cookie_page_digest"):
+                raw_b = self.page_space.get_page(str(rec["set_cookie_page_digest"]))
+            else:
+                raw_b = b""
+            if raw_b:
+                if sha256_hex(raw_b) != sc_key:
+                    raise AuthorityRefusedError("Corrupted PageSpace CAS Set-Cookie delta during EffectLedger replay.")
+                doc = parse_strict_json(raw_b)
+                if not isinstance(doc, dict) or not isinstance(doc.get("set_cookies"), list):
+                    raise AuthorityRefusedError("Malformed CAS Set-Cookie delta payload.")
+                raw_hdrs = tuple(str(x) for x in doc["set_cookies"])
+                self._set_cookie_cache[sc_key] = raw_hdrs
         if raw_hdrs:
             self.cookie_jar.ingest_set_cookies(url, raw_hdrs)
 
@@ -3005,7 +3062,9 @@ class AutopoieticRawNavigator:
                         resolved_url = urllib.parse.urlunparse(p_u._replace(query=merged_q))
             next_url = resolved_url
             _, resolved_origin_str = origin_key_from_url(resolved_url)
-            pre_cookie_hdr, _ = self.cookie_jar.cookie_header_for_url(resolved_url)
+            pre_cookie_hdr, _ = self.cookie_jar.cookie_header_for_url(
+                resolved_url, method=method, source_origin=base_url
+            )
             pre_jar_digest = self.cookie_jar.jar_digest()
             http_intent_payload = {
                 "action": action,
@@ -3026,6 +3085,7 @@ class AutopoieticRawNavigator:
                         method=method,
                         body=req_body,
                         headers=req_headers,
+                        source_origin=base_url,
                     )
                     wire = _format_raw_http_wire(st, hdrs, body) if 300 <= st < 400 else body
                     p_sha = sha256_hex(wire)
@@ -3052,9 +3112,11 @@ class AutopoieticRawNavigator:
                         "payload_sha256": p_sha,
                         "pinned_ip": sess_meta["pinned_ip"],
                         "response_bytes_len": len(wire),
+                        "set_cookie_bytes_len": sess_meta["set_cookie_bytes_len"],
                         "set_cookie_names_accepted": sess_meta["set_cookie_names_accepted"],
                         "set_cookie_names_deleted": sess_meta["set_cookie_names_deleted"],
                         "set_cookie_page_digest": sess_meta["set_cookie_page_digest"],
+                        "set_cookie_page_digests": sess_meta["set_cookie_page_digests"],
                         "set_cookie_rejected_count": sess_meta["set_cookie_rejected_count"],
                         "set_cookie_sha256": sess_meta["set_cookie_sha256"],
                         "url": resolved_url,
@@ -3182,9 +3244,11 @@ class AutopoieticRawNavigator:
                 "payload_sha256": p_sha,
                 "pinned_ip": sess_meta["pinned_ip"],
                 "response_bytes_len": len(wire),
+                "set_cookie_bytes_len": sess_meta["set_cookie_bytes_len"],
                 "set_cookie_names_accepted": sess_meta["set_cookie_names_accepted"],
                 "set_cookie_names_deleted": sess_meta["set_cookie_names_deleted"],
                 "set_cookie_page_digest": sess_meta["set_cookie_page_digest"],
+                "set_cookie_page_digests": sess_meta["set_cookie_page_digests"],
                 "set_cookie_rejected_count": sess_meta["set_cookie_rejected_count"],
                 "set_cookie_sha256": sess_meta["set_cookie_sha256"],
                 "url": cur_url,

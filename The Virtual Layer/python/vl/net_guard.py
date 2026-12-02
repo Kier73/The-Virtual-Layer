@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import http.client
 import ipaddress
 from pathlib import Path
+import re
 import socket
 import ssl
 from typing import Any
@@ -27,6 +28,7 @@ from vl.authority import AuthorityRefusedError
 
 _IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
 _ResolverFn = Callable[..., list[Any]]
+_HEADER_NAME_RE = re.compile(r"\A[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,256}\Z")
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,7 @@ def _check_ip_admissible(
     hostname: str,
     is_ip_literal: bool,
     allow_private_dns_ips: bool,
+    allow_private_ip_literals: bool = True,
 ) -> None:
     """Enforce strict IP admissibility closing cloud-metadata, loopback, and private-LAN rebinding."""
     if ip_obj.is_unspecified:
@@ -88,7 +91,7 @@ def _check_ip_admissible(
 
     # Check loopback BEFORE `is_reserved` because Python marks IPv6 `::1` as both loopback and reserved (`0000::/8`).
     if ip_obj.is_loopback:
-        if is_ip_literal or hostname.rstrip(".") == "localhost":
+        if (is_ip_literal and allow_private_ip_literals) or (hostname.rstrip(".") == "localhost" and allow_private_ip_literals):
             return
         raise AuthorityRefusedError(
             f"DNS-rebinding SSRF refusal: hostname {hostname!r} resolved to loopback IP {ip_obj}."
@@ -98,7 +101,11 @@ def _check_ip_admissible(
         raise AuthorityRefusedError(f"Refused reserved IP address {ip_obj} for host {hostname!r}.")
 
     if is_ip_literal:
-        # An IP literal was explicitly allowlisted by the caller (e.g. routed netns 10.74.2.2).
+        if allow_private_ip_literals:
+            # An IP literal was explicitly allowlisted by the caller (e.g. routed netns 10.74.2.2).
+            return
+        if ip_obj.is_private or not ip_obj.is_global:
+            raise AuthorityRefusedError(f"Refused non-global IP literal {ip_obj} for host {hostname!r}.")
         return
 
     if hostname.rstrip(".") == "localhost":
@@ -123,12 +130,13 @@ def resolve_and_pin_url(
     allowed_hosts: Sequence[str] | frozenset[str] | set[str],
     resolver: _ResolverFn | None = None,
     allow_private_dns_ips: bool = False,
+    allow_private_ip_literals: bool = True,
 ) -> ResolvedPin:
     """Validate URL + host allowlist and atomically resolve & pin ONE safe target IP address."""
     if not isinstance(url, str) or not url.strip():
         raise AuthorityRefusedError("Empty or non-string URL refused.")
-    if any(ch in url for ch in ("\r", "\n", "\x00", "\\")):
-        raise AuthorityRefusedError("Control characters or backslashes in URL are forbidden.")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+        raise AuthorityRefusedError("Control characters, whitespace, or backslashes in URL are forbidden.")
 
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
@@ -176,6 +184,7 @@ def resolve_and_pin_url(
             hostname=host_raw,
             is_ip_literal=True,
             allow_private_dns_ips=allow_private_dns_ips,
+            allow_private_ip_literals=allow_private_ip_literals,
         )
         return ResolvedPin(
             scheme=scheme,
@@ -210,6 +219,7 @@ def resolve_and_pin_url(
             hostname=host_raw,
             is_ip_literal=False,
             allow_private_dns_ips=allow_private_dns_ips,
+            allow_private_ip_literals=allow_private_ip_literals,
         )
         ip_s = str(ip_obj)
         if ip_s not in seen_ips:
@@ -228,7 +238,8 @@ def resolve_and_pin_url(
     )
 
 
-def _connect_pinned_ips(pin: ResolvedPin, timeout: float | None) -> tuple[socket.socket, str]:
+def connect_pinned_socket(pin: ResolvedPin, timeout: float | None) -> tuple[socket.socket, str]:
+    """Connect a raw TCP socket strictly to pre-validated IP literal(s) in `pin.pinned_ips`."""
     last_exc: OSError | None = None
     for ip_s in pin.pinned_ips:
         try:
@@ -237,6 +248,9 @@ def _connect_pinned_ips(pin: ResolvedPin, timeout: float | None) -> tuple[socket
             last_exc = exc
     assert last_exc is not None
     raise last_exc
+
+
+_connect_pinned_ips = connect_pinned_socket
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -248,10 +262,10 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self.connected_ip: str = pin.pinned_ip
 
     def connect(self) -> None:
-        self.sock, self.connected_ip = _connect_pinned_ips(self._pin, self.timeout)
+        self.sock, self.connected_ip = connect_pinned_socket(self._pin, self.timeout)
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection connecting strictly to pre-validated IP literal(s) while preserving TLS SNI/X.509 check."""
 
     def __init__(self, pin: ResolvedPin, *, timeout: float, context: ssl.SSLContext) -> None:
@@ -260,12 +274,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.connected_ip: str = pin.pinned_ip
 
     def connect(self) -> None:
-        raw_sock, self.connected_ip = _connect_pinned_ips(self._pin, self.timeout)
+        raw_sock, self.connected_ip = connect_pinned_socket(self._pin, self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._pin.hostname)
         except BaseException:
             raw_sock.close()
             raise
+
+
+_PinnedHTTPSConnection = PinnedHTTPSConnection
 
 
 def build_client_ssl_context(
@@ -329,6 +346,7 @@ def pinned_http_request(
     client_keyfile: str | Path | None = None,
     resolver: _ResolverFn | None = None,
     allow_private_dns_ips: bool = False,
+    allow_private_ip_literals: bool = True,
 ) -> PinnedHttpResponse:
     """Execute ONE HTTP/HTTPS request strictly over a post-DNS IP-pinned socket with zero auto-redirects."""
     method_up = str(method).strip().upper()
@@ -339,22 +357,31 @@ def pinned_http_request(
         allowed_hosts=allowed_hosts,
         resolver=resolver,
         allow_private_dns_ips=allow_private_dns_ips,
+        allow_private_ip_literals=allow_private_ip_literals,
     )
 
-    req_hdrs: dict[str, str] = {"Connection": "close"}
-    has_host = False
+    req_hdrs_ci: dict[str, tuple[str, str]] = {"connection": ("Connection", "close")}
     if headers:
         for hk, hv in headers.items():
             sk, sv = str(hk), str(hv)
             if any(ch in sk or ch in sv for ch in ("\r", "\n", "\x00")):
                 raise AuthorityRefusedError("CRLF/NUL header injection refused.")
-            if sk.lower() == "host":
-                has_host = True
-            req_hdrs[sk] = sv
-    if not has_host:
-        req_hdrs["Host"] = pin.host_header
-    if body is not None and not any(k.lower() == "content-length" for k in req_hdrs):
-        req_hdrs["Content-Length"] = str(len(body))
+            if _HEADER_NAME_RE.fullmatch(sk) is None:
+                raise AuthorityRefusedError(f"Malformed HTTP header name {sk!r} refused.")
+            low = sk.lower()
+            if low == "host":
+                if sv.strip().lower() != pin.host_header.lower():
+                    raise AuthorityRefusedError(
+                        f"Host header spoofing refused: {sv!r} != pinned {pin.host_header!r}."
+                    )
+                req_hdrs_ci[low] = ("Host", pin.host_header)
+            else:
+                req_hdrs_ci[low] = (sk, sv)
+    if "host" not in req_hdrs_ci:
+        req_hdrs_ci["host"] = ("Host", pin.host_header)
+    if body is not None and "content-length" not in req_hdrs_ci:
+        req_hdrs_ci["content-length"] = ("Content-Length", str(len(body)))
+    req_hdrs: dict[str, str] = {orig_k: val for orig_k, val in req_hdrs_ci.values()}
 
     conn: http.client.HTTPConnection
     if pin.scheme == "https":

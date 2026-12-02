@@ -555,69 +555,129 @@ def _solve_lcg_mod32(samples: Sequence[int]) -> tuple[int, int] | None:
     if len(samples) < 4:
         return None
     xs = [int(v) & _MASK32 for v in samples]
-    d0 = (xs[1] - xs[0]) & _MASK32
-    d1 = (xs[2] - xs[1]) & _MASK32
+    diffs = [(xs[i + 1] - xs[i]) & _MASK32 for i in range(len(xs) - 1)]
+
+    if all(d == 0 for d in diffs):
+        return (1, 0)
 
     candidates: list[tuple[int, int]] = []
-    if d0 == 0:
-        candidates.append((1, 0))
-    elif d0 == d1:
-        candidates.append((1, d0))
-    else:
-        v = (d0 & -d0).bit_length() - 1
-        if (d1 & ((1 << v) - 1)) != 0:
-            return None
-        u = d0 >> v
-        w = d1 >> v
-        mv = 1 << (32 - v)
-        a0 = (w * pow(u, -1, mv)) % mv
-        if v == 0:
-            c0 = (xs[1] - a0 * xs[0]) & _MASK32
-            candidates.append((a0, c0))
-        elif v <= 8:
-            for k in range(1 << v):
-                ak = (a0 + k * mv) & _MASK32
-                ck = (xs[1] - ak * xs[0]) & _MASK32
-                candidates.append((ak, ck))
-        else:
-            c0 = (xs[1] - a0 * xs[0]) & _MASK32
-            candidates.append((a0, c0))
+    # Fast candidate: pure additive stride `(1, diffs[0])`
+    candidates.append((1, diffs[0]))
 
+    # Pick transition `(diffs[i], diffs[i+1])` with MINIMUM 2-adic valuation v2(diffs[i]) for best conditioning!
+    best_idx = -1
+    best_v = 33
+    for i in range(len(diffs) - 1):
+        di = diffs[i]
+        if di == 0:
+            continue
+        vi = (di & -di).bit_length() - 1
+        if vi < best_v:
+            best_v = vi
+            best_idx = i
+            if vi == 0:
+                break
+
+    if best_idx >= 0:
+        d0 = diffs[best_idx]
+        d1 = diffs[best_idx + 1]
+        v = best_v
+        if (d1 & ((1 << v) - 1)) == 0:
+            u = d0 >> v
+            w = d1 >> v
+            mv = 1 << (32 - v)
+            a0 = (w * pow(u, -1, mv)) % mv
+            if v == 0:
+                c0 = (xs[best_idx + 1] - a0 * xs[best_idx]) & _MASK32
+                candidates.append((a0, c0))
+            elif v <= 10:
+                for k in range(1 << v):
+                    ak = (a0 + k * mv) & _MASK32
+                    ck = (xs[best_idx + 1] - ak * xs[best_idx]) & _MASK32
+                    candidates.append((ak, ck))
+            else:
+                c0 = (xs[best_idx + 1] - a0 * xs[best_idx]) & _MASK32
+                candidates.append((a0, c0))
+
+    seen: set[tuple[int, int]] = set()
     for a, c in candidates:
+        if (a, c) in seen:
+            continue
+        seen.add((a, c))
         if all(((a * xs[i] + c) & _MASK32) == xs[i + 1] for i in range(len(xs) - 1)):
             return a, c
     return None
 
 
 def _solve_linear_mod32(a_rows: list[list[int]], b_rows: list[list[int]]) -> list[list[int]] | None:
-    """Exact modular Gaussian elimination solving `A X ≡ B (mod 2^32)` over unit (odd) pivots."""
+    """Exact modular Gaussian elimination solving `A X ≡ B (mod 2^32)` using minimum-v2 pivoting."""
     n = len(a_rows)
     if n == 0 or len(b_rows) != n:
         return None
     m_cols = len(b_rows[0])
     aug = [[v & _MASK32 for v in a_rows[i]] + [v & _MASK32 for v in b_rows[i]] for i in range(n)]
+
+    # Forward elimination to upper triangular form using minimum 2-adic valuation pivots
     for col in range(n):
         piv = -1
+        best_v = 33
         for r in range(col, n):
-            if aug[r][col] & 1:
+            val = aug[r][col]
+            if val == 0:
+                continue
+            v = (val & -val).bit_length() - 1
+            if v < best_v:
+                best_v = v
                 piv = r
-                break
+                if v == 0:
+                    break
         if piv < 0:
             return None
         if piv != col:
             aug[col], aug[piv] = aug[piv], aug[col]
-        inv = pow(aug[col][col], -1, _MOD32)
-        for j in range(col, n + m_cols):
-            aug[col][j] = (aug[col][j] * inv) & _MASK32
-        for r in range(n):
-            if r == col:
-                continue
-            fac = aug[r][col]
-            if fac == 0:
-                continue
+
+        pv = aug[col][col]
+        u = pv >> best_v
+        mod_red = 1 << (32 - best_v)
+        inv_u = pow(u, -1, mod_red)
+        if best_v == 0:
             for j in range(col, n + m_cols):
-                aug[r][j] = (aug[r][j] - fac * aug[col][j]) & _MASK32
-    return [row[n:] for row in aug]
+                aug[col][j] = (aug[col][j] * inv_u) & _MASK32
+            for r in range(col + 1, n):
+                fac = aug[r][col]
+                if fac == 0:
+                    continue
+                for j in range(col, n + m_cols):
+                    aug[r][j] = (aug[r][j] - fac * aug[col][j]) & _MASK32
+        else:
+            for r in range(col + 1, n):
+                val = aug[r][col]
+                if val == 0:
+                    continue
+                # Since best_v <= v2(val), val is strictly divisible by 2^best_v
+                q = ((val >> best_v) * inv_u) % mod_red
+                for j in range(col, n + m_cols):
+                    aug[r][j] = (aug[r][j] - q * aug[col][j]) & _MASK32
+
+    # Back-substitution modulo 2^32
+    sol = [[0] * m_cols for _ in range(n)]
+    for r in range(n - 1, -1, -1):
+        arr = aug[r][r]
+        if arr == 0:
+            return None
+        v = (arr & -arr).bit_length() - 1
+        u = arr >> v
+        mod_red = 1 << (32 - v)
+        inv_u = pow(u, -1, mod_red)
+        mask_v = (1 << v) - 1
+        for c in range(m_cols):
+            rhs = aug[r][n + c]
+            for j in range(r + 1, n):
+                rhs = (rhs - aug[r][j] * sol[j][c]) & _MASK32
+            if (rhs & mask_v) != 0:
+                return None
+            sol[r][c] = ((rhs >> v) * inv_u) % mod_red
+    return sol
 
 
 def _solve_affine_z32(vectors: Sequence[tuple[int, ...]]) -> list[list[int]] | None:
@@ -630,33 +690,50 @@ def _solve_affine_z32(vectors: Sequence[tuple[int, ...]]) -> list[list[int]] | N
     vs = [tuple(int(x) & _MASK32 for x in vec) for vec in vectors]
     diffs = [tuple((vs[i + 1][j] - vs[i][j]) & _MASK32 for j in range(dim)) for i in range(len(vs) - 1)]
 
+    def _certify(mat: list[list[int]]) -> bool:
+        for i in range(len(vs) - 1):
+            hom = list(vs[i]) + [1]
+            nxt = [sum(mat[r][c] * hom[c] for c in range(dim + 1)) & _MASK32 for r in range(dim)]
+            if tuple(nxt) != vs[i + 1]:
+                return False
+        return True
+
     # Fast path: exact constant stride `v_{k+1} = v_k + b (mod 2^32)`
     if all(diffs[i] == diffs[0] for i in range(1, len(diffs))):
         mat = [[1 if r == c else 0 for c in range(dim)] + [diffs[0][r]] for r in range(dim)]
         mat.append([0] * dim + [1])
         return mat
 
-    # General exact modular linear system: D^T L^T ≡ (D')^T (mod 2^32)
-    a_rows = [list(diffs[k]) for k in range(dim)]
-    b_rows = [list(diffs[k + 1]) for k in range(dim)]
-    l_trans = _solve_linear_mod32(a_rows, b_rows)
-    if l_trans is None:
-        return None
-    l_mat = [[l_trans[c][r] for c in range(dim)] for r in range(dim)]
-    b_vec = [
-        (vs[1][r] - sum(l_mat[r][c] * vs[0][c] for c in range(dim))) & _MASK32
+    # General exact modular linear system: D^T L^T ≡ (D')^T (mod 2^32) across sliding windows
+    for start in range(0, len(diffs) - dim):
+        a_rows = [list(diffs[start + k]) for k in range(dim)]
+        b_rows = [list(diffs[start + k + 1]) for k in range(dim)]
+        l_trans = _solve_linear_mod32(a_rows, b_rows)
+        if l_trans is None:
+            continue
+        l_mat = [[l_trans[c][r] for c in range(dim)] for r in range(dim)]
+        b_vec = [
+            (vs[start + 1][r] - sum(l_mat[r][c] * vs[start][c] for c in range(dim))) & _MASK32
+            for r in range(dim)
+        ]
+        mat = [l_mat[r] + [b_vec[r]] for r in range(dim)]
+        mat.append([0] * dim + [1])
+        if _certify(mat):
+            return mat
+
+    # Fallback: exact decoupled per-coordinate LCG lifting (handles independent channels with even steps)
+    diag_params: list[tuple[int, int]] = []
+    for coord in range(dim):
+        solved_c = _solve_lcg_mod32([v[coord] for v in vs])
+        if solved_c is None:
+            return None
+        diag_params.append(solved_c)
+    mat_diag = [
+        [diag_params[r][0] if r == c else 0 for c in range(dim)] + [diag_params[r][1]]
         for r in range(dim)
     ]
-    mat = [l_mat[r] + [b_vec[r]] for r in range(dim)]
-    mat.append([0] * dim + [1])
-
-    # Certify zero residual across EVERY transition in `vs`!
-    for i in range(len(vs) - 1):
-        hom = list(vs[i]) + [1]
-        nxt = [sum(mat[r][c] * hom[c] for c in range(dim + 1)) & _MASK32 for r in range(dim)]
-        if tuple(nxt) != vs[i + 1]:
-            return None
-    return mat
+    mat_diag.append([0] * dim + [1])
+    return mat_diag if _certify(mat_diag) else None
 
 
 def _step_affine_z32_vec(mat: Sequence[Sequence[int]], vec: tuple[int, ...]) -> tuple[int, ...]:
@@ -707,7 +784,9 @@ class LiveStreamCapsuleLifter:
         if observer is not None:
             self.observer = observer
         else:
-            obs_cap = max(2048, min(max_local_bytes // 2, 16_384))
+            ring_b = int(getattr(mount, "ring_capacity_bytes", 0))
+            avail = max(2048, int(max_local_bytes) - ring_b - int(max_record_bytes))
+            obs_cap = max(2048, min(avail, int(max_local_bytes) // 2, 16_384))
             self.observer = NativeStreamingVisionObserver(
                 stream_id=str(mount.space_id),
                 dimension=64,
@@ -830,12 +909,12 @@ class LiveStreamCapsuleLifter:
             self._recent_frames.append((idx, vec))
             return
 
-        anchors = self._build_live_anchor()
         if dim == 1 and len(self._recent_frames) >= self.cert_window + 2:
             xs = [v[0] for _, v in self._recent_frames]
             solved = _solve_lcg_mod32(xs)
             if solved is not None:
                 a, c = solved
+                anchors = self._build_live_anchor()
                 cap = KeyStateCapsule.from_lcg(
                     capsule_id=f"live.{self.mount.space_id}.lcg.{self._total_lifts + 1}",
                     a=a,
@@ -863,6 +942,7 @@ class LiveStreamCapsuleLifter:
             vecs = [v for _, v in self._recent_frames]
             mat = _solve_affine_z32(vecs)
             if mat is not None:
+                anchors = self._build_live_anchor()
                 cap = KeyStateCapsule.from_affine_z32(
                     capsule_id=f"live.{self.mount.space_id}.affine.{self._total_lifts + 1}",
                     values=[*vecs[-1], 1],
@@ -949,35 +1029,44 @@ class LiveStreamCapsuleLifter:
                         self._process_frame_vector(vec, chunk_start_offset + nl + 1)
                 pos = nl + 1
         elif self.frame_mode == "u32_le":
-            prev_carry_len = len(self._carry)
-            self._carry.extend(chunk)
             magic = self.frame_magic
             rec_len = len(magic) + 4 * self.frame_dim
             if rec_len > self.max_record_bytes:
                 raise StreamVisionError("Binary record size exceeds max_record_bytes.")
-            consumed = 0
+            slice_cap = max(rec_len, min(self.max_record_bytes, 512))
             buf = self._carry
-            while consumed + rec_len <= len(buf):
-                if magic:
-                    idx = buf.find(magic, consumed)
-                    if idx < 0:
-                        keep = max(0, len(buf) - len(magic) + 1)
-                        consumed = keep
-                        break
-                    if idx + rec_len > len(buf):
-                        consumed = idx
-                        break
-                    consumed = idx + len(magic)
-                vals = struct.unpack_from(f"<{self.frame_dim}I", buf, consumed)
-                consumed += 4 * self.frame_dim
-                self._process_frame_vector(
-                    tuple(int(v) for v in vals),
-                    max(0, chunk_start_offset - prev_carry_len + consumed),
-                )
-            if consumed > 0:
-                del buf[:consumed]
-            if len(buf) > self.max_record_bytes:
-                del buf[: len(buf) - self.max_record_bytes]
+            for slice_off in range(0, len(chunk), slice_cap):
+                part = chunk[slice_off : slice_off + slice_cap]
+                prev_carry_len = len(buf)
+                buf.extend(part)
+                cur_local_mid = self.current_local_bytes
+                if cur_local_mid > self.max_local_bytes:
+                    raise StreamVisionError(
+                        f"LiveStreamCapsuleLifter local RAM {cur_local_mid} B exceeded max_local_bytes={self.max_local_bytes} B."
+                    )
+                self._peak_total_local_bytes = max(self._peak_total_local_bytes, cur_local_mid)
+                consumed = 0
+                while consumed + rec_len <= len(buf):
+                    if magic:
+                        idx = buf.find(magic, consumed)
+                        if idx < 0:
+                            keep = max(0, len(buf) - len(magic) + 1)
+                            consumed = keep
+                            break
+                        if idx + rec_len > len(buf):
+                            consumed = idx
+                            break
+                        consumed = idx + len(magic)
+                    vals = struct.unpack_from(f"<{self.frame_dim}I", buf, consumed)
+                    consumed += 4 * self.frame_dim
+                    self._process_frame_vector(
+                        tuple(int(v) for v in vals),
+                        max(0, chunk_start_offset + slice_off - prev_carry_len + consumed),
+                    )
+                if consumed > 0:
+                    del buf[:consumed]
+                if len(buf) > self.max_record_bytes:
+                    del buf[: len(buf) - self.max_record_bytes]
 
     def pump_once(self, max_bytes: int = 4096) -> StreamVisionBatchReport:
         """Pump ONE live chunk from the mounted process/socket stream through Vision + Lifter."""
@@ -1021,6 +1110,14 @@ class LiveStreamCapsuleLifter:
                     break
             else:
                 idle = 0
+
+        # Flush final unterminated NDJSON line at clean EOF
+        if self.frame_mode == "ndjson" and self._carry and not self._discard_until_newline:
+            tail_line = bytes(self._carry)
+            self._carry.clear()
+            vec = self._parse_ndjson_line(tail_line)
+            if vec is not None:
+                self._process_frame_vector(vec, int(self.mount.total_bytes))
 
         if self.observer._carry:
             self.observer.ingest_chunk(b"", flush_partial=True)

@@ -179,7 +179,12 @@ function scanStrictJsonTokens(text, v1Mode = false) {
         skipWs();
         if (text[pos] !== ":") throw new AuditError("Expected ':'");
         pos++;
-        obj[k] = parseValue(depth + 1);
+        Object.defineProperty(obj, k, {
+          configurable: true,
+          enumerable: true,
+          value: parseValue(depth + 1),
+          writable: true,
+        });
         skipWs();
         if (text[pos] === "}") {
           pos++;

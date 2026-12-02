@@ -364,7 +364,7 @@ def test_m101_post_dns_ip_pinning_and_dns_rebinding_ssrf_defense() -> None:
     assert pin.host_header == "api.example.test:8443"
     assert flip_calls[0] == 1
 
-    # 5. CRLF header injection & unsupported methods refused
+    # 5. CRLF header injection, Host spoofing, URL spaces/control chars, unsupported methods, & HTTPS pool SSRF refused
     with pytest.raises(AuthorityRefusedError):
         pinned_http_request(
             "http://127.0.0.1:9/x",
@@ -372,7 +372,37 @@ def test_m101_post_dns_ip_pinning_and_dns_rebinding_ssrf_defense() -> None:
             allowed_hosts=("127.0.0.1",),
         )
     with pytest.raises(AuthorityRefusedError):
+        pinned_http_request(
+            "http://127.0.0.1:9/x",
+            headers={"Host": "evil.example.test"},
+            allowed_hosts=("127.0.0.1",),
+        )
+    with pytest.raises(AuthorityRefusedError):
+        pinned_http_request(
+            "http://127.0.0.1:9/x",
+            headers={"Bad Header": "1"},
+            allowed_hosts=("127.0.0.1",),
+        )
+    for bad_u in ("http://127.0.0.1/foo bar", "http://127.0.0.1/a\tb", "http://127.0.0.1/\x7f"):
+        with pytest.raises(AuthorityRefusedError):
+            resolve_and_pin_url(bad_u, allowed_hosts=("127.0.0.1",))
+    with pytest.raises(AuthorityRefusedError):
         pinned_http_request("http://127.0.0.1:9/x", method="DELETE", allowed_hosts=("127.0.0.1",))
+
+    from adapters.intelligence.inference import _KeepAliveHttpsPool
+
+    pool_ssrf = _KeepAliveHttpsPool(resolver=_mk_resolver(["169.254.169.254"])[0])
+    try:
+        for bad_target in (
+            "https://127.0.0.1/secret",
+            "https://10.0.0.1/secret",
+            "https://169.254.169.254/latest",
+            "https://rebind.huggingface.co/model.safetensors",
+        ):
+            with pytest.raises(AuthorityRefusedError):
+                pool_ssrf.get(bad_target)
+    finally:
+        pool_ssrf.close()
 
 
 def test_m101_authenticated_tls_and_mtls_federation(tmp_path: Path) -> None:
@@ -690,6 +720,23 @@ def test_m102_browser_executable_zero_import_wasm_and_auditor(tmp_path: Path) ->
         "let unsafeIntRefused = false;\n"
         "try { rt.auditJsonText('{\"n\":9007199254740993}'); } catch (e) { if (e instanceof BrowserAuditError) unsafeIntRefused = true; }\n"
         "if (!unsafeIntRefused) throw new Error('Failed to refuse unsafe JSON integer');\n"
+        "// Adversarial parser hardening: malformed escapes, lone surrogates, depth>32, and __proto__ smuggling MUST throw BrowserAuditError!\n"
+        "for (const badJson of ['\"\\\\u00\"', '{\"a\":\"\\\\u00\",\"b\":1}', '\"\\\\x41\"', '\"\\\\uZZZZ\"', '\"\\\\uD800\"', '\"\\\\uDC00\"', '['.repeat(33) + '1' + ']'.repeat(33)]) {\n"
+        "  let okBad = false;\n"
+        "  try { rt.auditJsonText(badJson); } catch (e) { if (e instanceof BrowserAuditError) okBad = true; }\n"
+        "  if (!okBad) throw new Error('Failed to refuse malformed JSON with BrowserAuditError: ' + badJson);\n"
+        "}\n"
+        "const poisonedProto = '{\"__proto__\":{\"evil\":true},' + JSON.stringify(vec.cases[0].capsule).slice(1);\n"
+        "let protoRefused = false;\n"
+        "try { rt.auditJsonText(poisonedProto); } catch (e) { if (e instanceof BrowserAuditError) protoRefused = true; }\n"
+        "if (!protoRefused) throw new Error('Failed to refuse __proto__ key smuggling');\n"
+        "// Streaming SHA-256 boundary sizes (63/64/65/65535/65536/65537)\n"
+        "const cryptoMod = await import('node:crypto');\n"
+        "for (const sz of [0, 63, 64, 65, 65535, 65536, 65537]) {\n"
+        "  const b = new Uint8Array(sz); for (let i = 0; i < sz; i++) b[i] = (i * 29 + 3) & 0xff;\n"
+        "  const expH = cryptoMod.default.createHash('sha256').update(b).digest('hex');\n"
+        "  if (rt.sha256Hex(b) !== expH) throw new Error('SHA256 boundary mismatch at ' + sz);\n"
+        "}\n"
         "const c11Results = [];\n"
         "for (const c11 of (vec.c11_vlkc_cases || [])) {\n"
         "  const raw = new Uint8Array(Buffer.from(c11.wire_in_hex, 'hex'));\n"
@@ -988,6 +1035,51 @@ def test_m103_live_subprocess_and_socket_stream_mounting_with_realtime_capsule_l
     ap_a, aj_a = _audit_both(aff_cap.to_dict(), tmp_path, "m103_tcp_affine")
     assert ap_a["capsule_digest"] == aj_a["capsule_digest"]
 
+    # 3. Adversarial stream-lifting & mount edge cases:
+    #    (a) Even-pivot decoupled & coupled 2D affine lifting over Z/2^32Z
+    from vl.stream_vision import _solve_affine_z32
+
+    even_decoupled = [(1, 0)]
+    for _ in range(8):
+        xv, yv = even_decoupled[-1]
+        even_decoupled.append(((3 * xv + 1) & 0xFFFF_FFFF, (5 * yv + 2) & 0xFFFF_FFFF))
+    assert _solve_affine_z32(even_decoupled) == [[3, 0, 1], [0, 5, 2], [0, 0, 1]]
+
+    even_coupled = [(1, 3)]
+    for _ in range(8):
+        xv, yv = even_coupled[-1]
+        even_coupled.append(((2 * xv + 4 * yv + 2) & 0xFFFF_FFFF, (2 * yv + 6) & 0xFFFF_FFFF))
+    mat_ec = _solve_affine_z32(even_coupled)
+    assert mat_ec is not None
+    for idx_ec in range(len(even_coupled) - 1):
+        hom_ec = [*even_coupled[idx_ec], 1]
+        pred_ec = tuple(sum(mat_ec[r][c] * hom_ec[c] for c in range(3)) & 0xFFFF_FFFF for r in range(2))
+        assert pred_ec == even_coupled[idx_ec + 1]
+
+    #    (b) Unterminated final NDJSON line at EOF + invalid UTF-8 bytes safely ignored + clean hang termination
+    eof_code = (
+        "import sys\n"
+        "w = sys.stdout.buffer.write\n"
+        "w(b'\\xff\\xfeinvalid-utf8\\n')\n"
+        "for i in range(8):\n"
+        "    sep = b'\\n' if i < 7 else b''\n"
+        "    w(f'{{\"s\":{100 + i * 17}}}'.encode() + sep)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    with SubprocessStreamSpaceMount("live.eof.tail", [sys.executable, "-u", "-c", eof_code], ring_capacity_bytes=4096) as m_eof:
+        l_eof = LiveStreamCapsuleLifter(m_eof, frame_mode="ndjson", state_fields=("s",), cert_window=3, max_local_bytes=16_384)
+        rep_eof = l_eof.pump_until_eof(chunk_bytes=7)  # Tiny 7-byte chunks splitting UTF-8 & JSON mid-token!
+    assert rep_eof["frames_parsed"] == 8
+    assert rep_eof["total_lifts"] == 1
+    assert rep_eof["active_law_capsule"]["law"]["c_dec"] == "17"
+
+    #    (c) Constructor validation fails BEFORE spawning child; hanging child terminates cleanly on close()
+    with pytest.raises(ExternalBusError):
+        SubprocessStreamSpaceMount("bad.cap", [sys.executable, "-c", "pass"], ring_capacity_bytes=16)
+    hang_mount = SubprocessStreamSpaceMount("live.hang", [sys.executable, "-c", "import time; time.sleep(60)"], ring_capacity_bytes=256)
+    hang_mount.close()
+    assert hang_mount.returncode is not None
+
 
 def _write_safetensors_file(path: Path, tensors: dict[str, Any]) -> None:
     import numpy as np
@@ -1115,6 +1207,7 @@ def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rt
             "num_experts_per_tok": top_k,
             "num_hidden_layers": n_layers,
             "num_key_value_heads": n_kv_heads,
+            "output_gate_type": "sigmoid",
             "rms_norm_eps": 1e-6,
             "rope_parameters": {"partial_rotary_factor": 0.5, "rope_theta": 10000.0},
             "shared_expert_intermediate_size": inter,
@@ -1160,12 +1253,13 @@ def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rt
                 sh_tensors[f"{lp}.linear_attn.norm.weight"] = np.ones(dv_gdn, dtype=np.float32)
                 sh_tensors[f"{lp}.linear_attn.out_proj.weight"] = (rng48.standard_normal((d, v_gdn)) * 0.08).astype(np.float32)
             else:
-                sh_tensors[f"{lp}.self_attn.q_proj.weight"] = (rng48.standard_normal((n_heads * head_dim, d)) * 0.1).astype(np.float32)
+                # Exact Qwen3.8 Layer 3/7/../47 gated Q+gate projection `[2 * n_heads * head_dim, d]` + zero-centered q/k norm!
+                sh_tensors[f"{lp}.self_attn.q_proj.weight"] = (rng48.standard_normal((2 * n_heads * head_dim, d)) * 0.1).astype(np.float32)
                 sh_tensors[f"{lp}.self_attn.k_proj.weight"] = (rng48.standard_normal((n_kv_heads * head_dim, d)) * 0.1).astype(np.float32)
                 sh_tensors[f"{lp}.self_attn.v_proj.weight"] = (rng48.standard_normal((n_kv_heads * head_dim, d)) * 0.1).astype(np.float32)
                 sh_tensors[f"{lp}.self_attn.o_proj.weight"] = (rng48.standard_normal((d, n_heads * head_dim)) * 0.08).astype(np.float32)
-                sh_tensors[f"{lp}.self_attn.q_norm.weight"] = np.ones(head_dim, dtype=np.float32)
-                sh_tensors[f"{lp}.self_attn.k_norm.weight"] = np.ones(head_dim, dtype=np.float32)
+                sh_tensors[f"{lp}.self_attn.q_norm.weight"] = (rng48.standard_normal(head_dim) * 0.25).astype(np.float32)
+                sh_tensors[f"{lp}.self_attn.k_norm.weight"] = (rng48.standard_normal(head_dim) * 0.25).astype(np.float32)
 
             sh_tensors[f"{lp}.mlp.gate.weight"] = (rng48.standard_normal((n_exp, d)) * 0.1).astype(np.float32)
             sh_tensors[f"{lp}.mlp.shared_expert.gate_proj.weight"] = (rng48.standard_normal((inter, d)) * 0.08).astype(np.float32)
@@ -1292,6 +1386,35 @@ def test_m104_dynamic_hc_lowrank_mhc_f64_oracle_and_full_48layer_external_bus_rt
     ap_m, aj_m = _audit_both(path_res["receipt"], tmp_path, "m104_birkhoff_path")
     assert ap_m["receipt_digest"] == aj_m["receipt_digest"]
 
+    # D. Verify ExternalBusSafetensorsWeightProvider.fetch_expert_slice decodes 3D fused FP8 + per-expert scale_inv!
+    fp8_raw = np.array([[[0x38, 0x40], [0x38, 0x40]], [[0x40, 0x38], [0x40, 0x38]]], dtype=np.uint8)  # E=2, [2, 2]
+    fp8_scales = np.array([[[2.0]], [[5.0]]], dtype=np.float32)  # E=2 distinct scales!
+    fp8_hdr = {
+        "model.layers.0.mlp.experts.gate_up_proj": {"data_offsets": [0, fp8_raw.nbytes], "dtype": "F8_E4M3", "shape": [2, 2, 2]},
+        "model.layers.0.mlp.experts.gate_up_proj_scale_inv": {
+            "data_offsets": [fp8_raw.nbytes, fp8_raw.nbytes + fp8_scales.nbytes],
+            "dtype": "F32",
+            "shape": [2, 1, 1],
+        },
+    }
+    fp8_hb = json.dumps(fp8_hdr, separators=(",", ":")).encode("utf-8")
+    fp8_hb += b" " * ((-len(fp8_hb)) % 8)
+    fp8_path = tmp_path / "fused_fp8.safetensors"
+    fp8_path.write_bytes(struct.pack("<Q", len(fp8_hb)) + fp8_hb + fp8_raw.tobytes() + fp8_scales.tobytes())
+    bus_fp8 = ExternalMemoryBus(max_local_bytes=4096)
+    bus_fp8.mount(FileRangeSpaceMount("fp8-shard", fp8_path))
+    prov_fp8 = ExternalBusSafetensorsWeightProvider(
+        model_id="vl-test/fp8-3d",
+        config={"hidden_size": 2, "model_type": "qwen4_exp", "num_hidden_layers": 1},
+        bus=bus_fp8,
+        shard_spaces={"s0": "fp8-shard"},
+    )
+    e0, _ = prov_fp8.fetch_expert_slice("model.layers.0.mlp.experts.gate_up_proj", 0)
+    e1, _ = prov_fp8.fetch_expert_slice("model.layers.0.mlp.experts.gate_up_proj", 1)
+    # 0x38 = 1.0, 0x40 = 2.0 in FP8 E4M3 -> scaled by 2.0 vs 5.0!
+    assert np.allclose(e0, np.array([[2.0, 4.0], [2.0, 4.0]], dtype=np.float32))
+    assert np.allclose(e1, np.array([[10.0, 5.0], [10.0, 5.0]], dtype=np.float32))
+
 
 def test_m105_origin_scoped_stateful_raw_navigation_cookie_jar_and_effect_ledger_replay(tmp_path: Path) -> None:
     """Verify strict origin-scoped `OriginCookieJar` security & multi-hop authenticated CSRF/session workflows
@@ -1334,10 +1457,27 @@ def test_m105_origin_scoped_stateful_raw_navigation_cookie_jar_and_effect_ledger
     assert jar.cookie_header_for_url("http://127.0.0.1:8001/app/sub")[0] == "scoped=ok"
     assert jar.cookie_header_for_url("http://127.0.0.1:8001/application")[0] is None
     assert jar.cookie_header_for_url("http://127.0.0.1:8002/app")[0] is None  # Different port = different origin!
-    # Max-Age=0 deletion
+    # Max-Age=0 deletion & RFC-6265 Max-Age precedence over earlier Expires!
     del_r = jar.ingest_set_cookie("http://127.0.0.1:8001/app", "scoped=gone; Max-Age=0; Path=/app")
     assert del_r["accepted"] is True and del_r["deleted"] is True
     assert jar.cookie_header_for_url("http://127.0.0.1:8001/app")[0] is None
+    assert jar.ingest_set_cookie(
+        "https://app.example.test/",
+        "prec=alive; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600; Secure",
+        now_ts=1000.0,
+    )["accepted"] is True
+    assert "prec=alive" in (jar.cookie_header_for_url("https://app.example.test/", now_ts=1001.0)[0] or "")
+    # SameSite=None without Secure refused; SameSite=Strict/Lax cross-origin enforcement + expiry pruning in jar_digest!
+    assert jar.ingest_set_cookie("http://app.example.test/", "ss_bad=1; SameSite=None")["reason"] == "samesite_none_requires_secure"
+    jar_ss = OriginCookieJar()
+    empty_dg = jar_ss.jar_digest(now_ts=1000.0)
+    jar_ss.ingest_set_cookie("https://b.example.test/", "st=1; Secure; SameSite=Strict; Max-Age=10", now_ts=1000.0)
+    jar_ss.ingest_set_cookie("https://b.example.test/", "lx=2; Secure; SameSite=Lax; Max-Age=10", now_ts=1000.0)
+    jar_ss.ingest_set_cookie("https://b.example.test/", "nn=3; Secure; SameSite=None; Max-Age=10", now_ts=1000.0)
+    assert set(jar_ss.cookie_header_for_url("https://b.example.test/", method="GET", source_origin="https://a.example.test/", now_ts=1001.0)[1]) == {"lx", "nn"}
+    assert set(jar_ss.cookie_header_for_url("https://b.example.test/", method="POST", source_origin="https://a.example.test/", now_ts=1001.0)[1]) == {"nn"}
+    assert jar_ss.jar_digest(now_ts=1015.0) == empty_dg
+    assert jar_ss.summary(now_ts=1015.0)["total_cookies"] == 0
     # Privacy check: jar summary never exposes raw secret value
     assert "topsecret" not in json.dumps(jar.summary())
 
@@ -1532,6 +1672,35 @@ def test_m105_origin_scoped_stateful_raw_navigation_cookie_jar_and_effect_ledger
         assert wf_replay["initial_fetch_receipt"]["effect_replayed"] is True
         assert wf_replay["steps"][0]["extracted"]["effect_replayed"] is True
         assert sorted(wf_replay["cookie_jar"]["origins"][orig_a_key]) == ["session_id", "theme"]
+
+        # Oversized (> 4096 B) multi-Set-Cookie CAS persistence & cold-restart EffectLedger replay!
+        big_sc_headers = [f"big_{i}={'v' * 900}; Path=/" for i in range(6)]  # > 5400 B (> PAGE_SIZE_BYTES = 4096!)
+        ps_big = DiskPageSpace(tmp_path / "m105_big_sc_ps")
+        led_big = EffectLedger(tmp_path / "m105_big_sc_wal.jsonl")
+        big_hits = [0]
+
+        def _big_sc_fetch(url: str, **kw: Any) -> tuple[int, dict[str, Any], bytes]:
+            big_hits[0] += 1
+            return 200, {"content-type": "application/json", "set-cookie": list(big_sc_headers)}, b'{"ok":true}'
+
+        auto_big1 = AutopoieticRawNavigator(
+            nav1, hypervisor=hyp, effect_ledger=led_big, approved_hosts=frozenset({"127.0.0.1"}),
+            http_fetcher=_big_sc_fetch, page_space=ps_big,
+        )
+        r_b1 = auto_big1.navigate_workflow("http://127.0.0.1:9191/big", intention_tag="extract ok", max_steps=1)
+        assert big_hits[0] == 1
+        assert len(r_b1["initial_fetch_receipt"]["set_cookie_page_digests"]) >= 2
+        assert r_b1["cookie_jar"]["total_cookies"] == 6
+
+        auto_big2 = AutopoieticRawNavigator(
+            nav2, hypervisor=hyp, effect_ledger=EffectLedger(tmp_path / "m105_big_sc_wal.jsonl"),
+            approved_hosts=frozenset({"127.0.0.1"}), http_fetcher=_big_sc_fetch, page_space=ps_big,
+        )
+        r_b2 = auto_big2.navigate_workflow("http://127.0.0.1:9191/big", intention_tag="extract ok", max_steps=1)
+        assert big_hits[0] == 1  # Zero network re-fetch on restart!
+        assert r_b2["initial_fetch_receipt"]["effect_replayed"] is True
+        assert r_b2["cookie_jar"]["total_cookies"] == 6
+        assert r_b2["cookie_jar"]["jar_digest"] == r_b1["cookie_jar"]["jar_digest"]
     finally:
         srv_a.shutdown()
         srv_b.shutdown()

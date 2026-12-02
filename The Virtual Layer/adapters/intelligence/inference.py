@@ -48,6 +48,7 @@ from adapters.intelligence import (
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, PageSpace
 from vl.canonical import Ed25519Keypair, domain_digest, parse_strict_json, sha256_hex
+from vl.net_guard import PinnedHTTPSConnection, ResolvedPin, resolve_and_pin_url
 from vl.store import DiskPageSpace
 from vl.transit import OnlineFlashStreamState
 from vl.triad import EpistemicStatus
@@ -87,30 +88,77 @@ def _fmt_q(q: Fraction) -> str:
 # ============================================================================
 
 class _KeepAliveHttpsPool:
-    """Zero-dependency thread-safe HTTPS keep-alive connection pool with 302 redirect caching.
+    """Zero-dependency thread-safe post-DNS IP-pinned HTTPS keep-alive connection pool with 302 redirect caching.
 
-    Eliminates redundant TCP+TLS handshakes and HuggingFace 302 redirect hops when streaming
-    hundreds of safetensors byte ranges from the same checkpoint shard.
+    Eliminates redundant TCP+TLS handshakes and HuggingFace 302 redirect hops while enforcing
+    strict global-only post-DNS IP pinning on EVERY initial host AND redirect target (zero SSRF).
     """
 
-    def __init__(self, *, timeout_seconds: float = 30.0, redirect_ttl_seconds: float = 180.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 30.0,
+        redirect_ttl_seconds: float = 180.0,
+        resolver: Callable[..., list[Any]] | None = None,
+    ) -> None:
         self.timeout_seconds = float(timeout_seconds)
         self.redirect_ttl_seconds = float(redirect_ttl_seconds)
+        self._resolver = resolver
         self._lock = threading.Lock()
-        self._conns: dict[tuple[str, int], list[http.client.HTTPSConnection]] = {}
+        self._conns: dict[tuple[str, int, str], list[PinnedHTTPSConnection]] = {}
         self._redirects: dict[str, tuple[str, float]] = {}
+        self._pin_cache: dict[tuple[str, int], tuple[ResolvedPin, float]] = {}
         self._ssl_ctx = ssl.create_default_context()
+        self._ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
-    def _acquire(self, host: str, port: int) -> http.client.HTTPSConnection:
+    def _pin_https_url(self, url: str) -> ResolvedPin:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise IntelligenceError(f"Only HTTPS URLs permitted in keep-alive pool, got {url!r}.")
+        host = parsed.hostname.strip().lower().strip("[]")
+        port = parsed.port or 443
         key = (host, port)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._pin_cache.get(key)
+        if cached is not None and now < cached[1]:
+            base_pin = cached[0]
+            target = parsed.path or "/"
+            if not target.startswith("/"):
+                target = "/" + target
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            return ResolvedPin(
+                scheme="https",
+                hostname=base_pin.hostname,
+                port=base_pin.port,
+                pinned_ip=base_pin.pinned_ip,
+                target=target,
+                host_header=base_pin.host_header,
+                is_ip_literal=base_pin.is_ip_literal,
+                pinned_ips=base_pin.pinned_ips,
+            )
+        pin = resolve_and_pin_url(
+            url,
+            allowed_hosts=(host,),
+            resolver=self._resolver,
+            allow_private_dns_ips=False,
+            allow_private_ip_literals=False,
+        )
+        with self._lock:
+            self._pin_cache[key] = (pin, now + 60.0)
+        return pin
+
+    def _acquire(self, pin: ResolvedPin) -> PinnedHTTPSConnection:
+        key = (pin.hostname, pin.port, pin.pinned_ip)
         with self._lock:
             bucket = self._conns.get(key)
             if bucket:
                 return bucket.pop()
-        return http.client.HTTPSConnection(host, port, timeout=self.timeout_seconds, context=self._ssl_ctx)
+        return PinnedHTTPSConnection(pin, timeout=self.timeout_seconds, context=self._ssl_ctx)
 
-    def _release(self, host: str, port: int, conn: http.client.HTTPSConnection) -> None:
-        key = (host, port)
+    def _release(self, pin: ResolvedPin, conn: PinnedHTTPSConnection) -> None:
+        key = (pin.hostname, pin.port, pin.pinned_ip)
         with self._lock:
             bucket = self._conns.setdefault(key, [])
             if len(bucket) < 8:
@@ -126,6 +174,7 @@ class _KeepAliveHttpsPool:
             all_conns = [c for bucket in self._conns.values() for c in bucket]
             self._conns.clear()
             self._redirects.clear()
+            self._pin_cache.clear()
         for conn in all_conns:
             try:
                 conn.close()
@@ -133,25 +182,25 @@ class _KeepAliveHttpsPool:
                 pass
 
     def _single_request(
-        self, url: str, headers: dict[str, str]
+        self, url: str, headers: dict[str, str], *, max_response_bytes: int | None = None
     ) -> tuple[int, dict[str, str], bytes]:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise IntelligenceError(f"Only HTTPS URLs permitted in keep-alive pool, got {url!r}.")
-        host = parsed.hostname
-        port = parsed.port or 443
-        target = parsed.path or "/"
-        if parsed.query:
-            target = f"{target}?{parsed.query}"
-
-        req_headers = {"Connection": "keep-alive", "Host": parsed.netloc, **headers}
+        pin = self._pin_https_url(url)
+        req_headers = {"Connection": "keep-alive", "Host": pin.host_header, **headers}
         last_exc: Exception | None = None
         for _attempt in range(2):
-            conn = self._acquire(host, port)
+            conn = self._acquire(pin)
             try:
-                conn.request("GET", target, headers=req_headers)
+                conn.request("GET", pin.target, headers=req_headers)
                 resp = conn.getresponse()
-                body = resp.read()
+                if max_response_bytes is not None:
+                    body = resp.read(int(max_response_bytes) + 1)
+                    if len(body) > int(max_response_bytes):
+                        conn.close()
+                        raise AuthorityRefusedError(
+                            f"HTTPS response from {url!r} exceeded max_response_bytes={max_response_bytes}."
+                        )
+                else:
+                    body = resp.read()
                 status = int(resp.status)
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 conn_hdr = resp_headers.get("connection", "").lower()
@@ -161,8 +210,10 @@ class _KeepAliveHttpsPool:
                     except (http.client.HTTPException, OSError):
                         pass
                 else:
-                    self._release(host, port, conn)
+                    self._release(pin, conn)
                 return status, resp_headers, body
+            except AuthorityRefusedError:
+                raise
             except (http.client.HTTPException, OSError) as exc:
                 last_exc = exc
                 try:
@@ -173,7 +224,12 @@ class _KeepAliveHttpsPool:
         raise IntelligenceError(f"HTTPS keep-alive request failed for {url!r}: {last_exc}") from last_exc
 
     def get(
-        self, url: str, *, range_header: str | None = None, cache_redirect: bool = True
+        self,
+        url: str,
+        *,
+        range_header: str | None = None,
+        cache_redirect: bool = True,
+        max_response_bytes: int | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         headers = {"User-Agent": "TheVirtualLayer/0.1"}
         if range_header is not None:
@@ -187,7 +243,9 @@ class _KeepAliveHttpsPool:
                 if entry is not None and time.monotonic() < entry[1]:
                     cached_target = entry[0]
         if cached_target is not None:
-            status, hdrs, body = self._single_request(cached_target, headers)
+            status, hdrs, body = self._single_request(
+                cached_target, headers, max_response_bytes=max_response_bytes
+            )
             if status in (200, 206):
                 return status, hdrs, body
             # Signed redirect expired or changed -> invalidate and resolve freshly
@@ -196,14 +254,16 @@ class _KeepAliveHttpsPool:
 
         cur_url = url
         for _hop in range(6):
-            status, hdrs, body = self._single_request(cur_url, headers)
+            status, hdrs, body = self._single_request(
+                cur_url, headers, max_response_bytes=max_response_bytes
+            )
             if status in (301, 302, 303, 307, 308):
                 loc = hdrs.get("location")
                 if not loc:
                     raise IntelligenceError(f"HTTP {status} redirect missing Location header for {cur_url!r}.")
                 nxt_url = urllib.parse.urljoin(cur_url, loc)
                 if urllib.parse.urlparse(nxt_url).scheme != "https":
-                    raise IntelligenceError(f"Refused non-HTTPS redirect target {nxt_url!r}.")
+                    raise AuthorityRefusedError(f"Refused non-HTTPS redirect target {nxt_url!r}.")
                 cur_url = nxt_url
                 continue
             if cache_redirect and cur_url != url and status in (200, 206):
@@ -1401,8 +1461,12 @@ class StreamingTransformerEngine:
             str(raw_lt_cfg[i]).strip().lower()
             if (isinstance(raw_lt_cfg, Sequence) and not isinstance(raw_lt_cfg, (str, bytes)) and i < len(raw_lt_cfg))
             else "full_attention"
-            for i in range(self.n_layers)
+            for i in range(self.n_layers_total)
         ]
+        self.output_gate_type: str = str(self.cfg.get("output_gate_type") or "sigmoid").strip().lower()
+        self._zero_centered_qk_norm: bool = self.model_type.startswith(
+            ("qwen4_exp", "qwen3_5", "qwen3_next", "gemma")
+        )
         self.layer_types: list[str] = [self._resolve_layer_type(i) for i in range(self.n_layers)]
         self.use_mhc: bool = bool(
             self.cfg.get("use_mhc")
@@ -1612,8 +1676,31 @@ class StreamingTransformerEngine:
         self.active_routes[r] = self.active_routes.get(r, 0) + 1
         return r
 
-    def _rms_norm(self, x: np.ndarray, w: np.ndarray) -> np.ndarray:
+    def _rms_norm(self, x: np.ndarray, w: np.ndarray, *, zero_centered: bool = False) -> np.ndarray:
+        if zero_centered:
+            return BRIDGE.rms_norm_f32(x, np.ascontiguousarray(1.0 + np.asarray(w, dtype=np.float32), dtype=np.float32), self.eps)
         return BRIDGE.rms_norm_f32(x, w, self.eps)
+
+    def _split_optional_q_gate(
+        self, q_raw: np.ndarray, seq_len: int
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Split fused Q+gate projection (`[T, 2*H*d_h]` -> `(q[T,H,d_h], gate[T,H,d_h])`) used by Qwen3.5/Qwen3.8."""
+        q_dim = self.n_heads * self.head_dim
+        if q_raw.shape[-1] == 2 * q_dim:
+            qg = q_raw.reshape(seq_len, self.n_heads, 2 * self.head_dim)
+            return (
+                np.ascontiguousarray(qg[:, :, : self.head_dim], dtype=np.float32),
+                np.ascontiguousarray(qg[:, :, self.head_dim :], dtype=np.float32),
+            )
+        return q_raw.reshape(seq_len, self.n_heads, self.head_dim), None
+
+    def _apply_q_output_gate(self, attn_cat: np.ndarray, q_gate: np.ndarray | None) -> np.ndarray:
+        if q_gate is None:
+            return attn_cat
+        g64 = q_gate.reshape(attn_cat.shape).astype(np.float64)
+        sig = 1.0 / (1.0 + np.exp(-np.clip(g64, -60.0, 60.0)))
+        gate = (g64 * sig) if self.output_gate_type == "silu" else sig
+        return np.ascontiguousarray(attn_cat.astype(np.float64) * gate, dtype=np.float32)
 
     def _load_mhc_branch_weights(
         self,
@@ -2253,12 +2340,20 @@ class StreamingTransformerEngine:
                 k = k + ld["bk"]
                 v = v + ld["bv"]
 
-            q = q.reshape(seq_len, self.n_heads, self.head_dim)
+            q, q_gate = self._split_optional_q_gate(q, seq_len)
             k = k.reshape(seq_len, self.n_kv_heads, self.head_dim)
             v = v.reshape(seq_len, self.n_kv_heads, self.head_dim)
             if "q_norm" in ld:
-                q = self._rms_norm(q.reshape(-1, self.head_dim), ld["q_norm"]).reshape(seq_len, self.n_heads, self.head_dim)
-                k = self._rms_norm(k.reshape(-1, self.head_dim), ld["k_norm"]).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                q = self._rms_norm(
+                    q.reshape(-1, self.head_dim),
+                    ld["q_norm"],
+                    zero_centered=self._zero_centered_qk_norm,
+                ).reshape(seq_len, self.n_heads, self.head_dim)
+                k = self._rms_norm(
+                    k.reshape(-1, self.head_dim),
+                    ld["k_norm"],
+                    zero_centered=self._zero_centered_qk_norm,
+                ).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
             raw_lt = str(ld.get("raw_layer_type", "full_attention"))
             rp = self.rope_parameters.get(raw_lt)
@@ -2304,7 +2399,8 @@ class StreamingTransformerEngine:
                 g_raw = ld["attn_gate"].linear_f32(h).astype(np.float64)
                 g_sig = (1.0 / (1.0 + np.exp(-np.clip(g_raw, -60.0, 60.0)))).astype(np.float32)
                 attn_heads = [attn_heads[hd] * g_sig[:, hd : hd + 1] for hd in range(self.n_heads)]
-            return ld["wo"].linear_f32(np.concatenate(attn_heads, axis=-1))
+            attn_cat = self._apply_q_output_gate(np.concatenate(attn_heads, axis=-1), q_gate)
+            return ld["wo"].linear_f32(attn_cat)
 
         if mixer == "gdn":
             return self._exec_gdn_mixer(layer_idx, ld, h)
@@ -3008,17 +3104,33 @@ class StreamingTransformerEngine:
                     layer_slots.extend([wq_s, wk_s, wv_s, wo_s])
                     cuda_used = cuda_used or wq_s.on_gpu
 
-                    q = wq_s.linear_f32(h).reshape(seq_len, self.n_heads, self.head_dim)
+                    q, q_gate = self._split_optional_q_gate(wq_s.linear_f32(h), seq_len)
                     k = wk_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
                     v = wv_s.linear_f32(h).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
                     if q_norm is not None and k_norm is not None:
                         if q_norm.shape[0] == self.head_dim:
-                            q = self._rms_norm(q.reshape(-1, self.head_dim), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
-                            k = self._rms_norm(k.reshape(-1, self.head_dim), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                            q = self._rms_norm(
+                                q.reshape(-1, self.head_dim),
+                                q_norm,
+                                zero_centered=self._zero_centered_qk_norm,
+                            ).reshape(seq_len, self.n_heads, self.head_dim)
+                            k = self._rms_norm(
+                                k.reshape(-1, self.head_dim),
+                                k_norm,
+                                zero_centered=self._zero_centered_qk_norm,
+                            ).reshape(seq_len, self.n_kv_heads, self.head_dim)
                         else:
-                            q = self._rms_norm(q.reshape(seq_len, -1), q_norm).reshape(seq_len, self.n_heads, self.head_dim)
-                            k = self._rms_norm(k.reshape(seq_len, -1), k_norm).reshape(seq_len, self.n_kv_heads, self.head_dim)
+                            q = self._rms_norm(
+                                q.reshape(seq_len, -1),
+                                q_norm,
+                                zero_centered=self._zero_centered_qk_norm,
+                            ).reshape(seq_len, self.n_heads, self.head_dim)
+                            k = self._rms_norm(
+                                k.reshape(seq_len, -1),
+                                k_norm,
+                                zero_centered=self._zero_centered_qk_norm,
+                            ).reshape(seq_len, self.n_kv_heads, self.head_dim)
 
                     raw_lt = self.raw_layer_types[l_idx] if l_idx < len(self.raw_layer_types) else "full_attention"
                     rp = self.rope_parameters.get(raw_lt)
@@ -3053,7 +3165,8 @@ class StreamingTransformerEngine:
                         scores = (q[:, hd, :].astype(np.float64) @ k_rep[:, hd, :].astype(np.float64).T) * scale + causal
                         flash_st = OnlineFlashStreamState.from_scores_and_values(scores, v_rep[:, hd, :].astype(np.float64))
                         attn_heads.append(flash_st.normalize().astype(np.float32))
-                    return wo_s.linear_f32(np.concatenate(attn_heads, axis=-1))
+                    attn_cat = self._apply_q_output_gate(np.concatenate(attn_heads, axis=-1), q_gate)
+                    return wo_s.linear_f32(attn_cat)
 
                 def _exec_moe_ffn_branch(branch_in: np.ndarray) -> np.ndarray:
                     nonlocal cuda_used, is_fused_3d, layer0_f64_max_diff

@@ -45,7 +45,7 @@ import urllib.parse
 from vl.authority import AuthorityRefusedError
 from vl.canonical import GENESIS_DIGEST, MAX_SAFE_INTEGER, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
-from vl.net_guard import pinned_http_request, resolve_and_pin_url
+from vl.net_guard import connect_pinned_socket, pinned_http_request, resolve_and_pin_url
 from vl.sheaf import CellularSheaf
 from vl.stream_vision import NativeStreamingVisionObserver
 from vl.transit import OnlineFlashStreamState, VirtualMemoryMovementView
@@ -502,7 +502,7 @@ class PeerDaemonSpaceMount:
         self._client_keyfile = client_keyfile
         self._total_bytes = self._probe_remote_size()
 
-    def _get_json(self, path: str) -> dict[str, Any]:
+    def _get_json(self, path: str, *, max_response_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
         headers = {"User-Agent": "VLExternalBus/0.1"}
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
@@ -513,6 +513,7 @@ class PeerDaemonSpaceMount:
                 headers=headers,
                 allowed_hosts=self._allowed_hosts,
                 timeout_seconds=self._timeout,
+                max_response_bytes=max_response_bytes,
                 refuse_redirects=True,
                 ca_file=self._ca_file,
                 ssl_context=self._ssl_context,
@@ -566,7 +567,9 @@ class PeerDaemonSpaceMount:
         q = urllib.parse.urlencode(
             {"length": length, "offset": offset, "space_id": self._remote_space_id}
         )
-        doc = self._get_json(f"/v1/ext/window?{q}")
+        # Base64 expands payload by ~4/3; enforce strict bounded response ceiling.
+        max_resp = max(256 * 1024, (length * 4) // 3 + 65_536)
+        doc = self._get_json(f"/v1/ext/window?{q}", max_response_bytes=max_resp)
         raw = base64.b64decode(str(doc["data_b64"]).encode("ascii"), validate=True)
         if len(raw) != length or sha256_hex(raw) != str(doc["sha256"]):
             raise AuthorityRefusedError("PeerDaemonSpaceMount SHA-256 or length verification failed!")
@@ -756,6 +759,9 @@ class SubprocessStreamSpaceMount(LiveStreamSpaceMount):
         cwd: str | Path | None = None,
         env: Mapping[str, str] | None = None,
     ) -> None:
+        if not isinstance(space_id, str) or not space_id.strip():
+            raise ExternalBusError("SubprocessStreamSpaceMount space_id must be a non-empty string.")
+        cap = _req_non_bool_int(ring_capacity_bytes, "ring_capacity_bytes", lo=64)
         cmd = [str(a) for a in args]
         if not cmd or not cmd[0].strip():
             raise ExternalBusError("SubprocessStreamSpaceMount requires a non-empty command list.")
@@ -782,7 +788,7 @@ class SubprocessStreamSpaceMount(LiveStreamSpaceMount):
                 if callable(read1):
                     return bytes(read1(n))
                 return bytes(self._stdout.read(n))
-            except ValueError:
+            except (ValueError, OSError):
                 return b""
 
         def _close_proc() -> None:
@@ -801,13 +807,17 @@ class SubprocessStreamSpaceMount(LiveStreamSpaceMount):
                     pass
             self._returncode = self._proc.poll()
 
-        super().__init__(
-            space_id=space_id,
-            reader=_read_pipe,
-            ring_capacity_bytes=ring_capacity_bytes,
-            locator=f"proc://{Path(cmd[0]).name}#pid={self._proc.pid}",
-            closer=_close_proc,
-        )
+        try:
+            super().__init__(
+                space_id=space_id,
+                reader=_read_pipe,
+                ring_capacity_bytes=cap,
+                locator=f"proc://{Path(cmd[0]).name}#pid={self._proc.pid}",
+                closer=_close_proc,
+            )
+        except BaseException:
+            _close_proc()
+            raise
 
     @property
     def pid(self) -> int:
@@ -879,7 +889,10 @@ class SocketStreamSpaceMount(LiveStreamSpaceMount):
         allow_private_dns_ips: bool = False,
     ) -> SocketStreamSpaceMount:
         """Connect to a live TCP byte stream through zero-TOCTOU post-DNS IP-pinning."""
-        host_s = str(host).strip()
+        if not isinstance(space_id, str) or not space_id.strip():
+            raise ExternalBusError("SocketStreamSpaceMount space_id must be a non-empty string.")
+        cap = _req_non_bool_int(ring_capacity_bytes, "ring_capacity_bytes", lo=64)
+        host_s = str(host).strip().strip("[]")
         port_i = _req_non_bool_int(port, "port", lo=1, hi=65535)
         host_fmt = f"[{host_s}]" if ":" in host_s else host_s
         pin = resolve_and_pin_url(
@@ -888,15 +901,22 @@ class SocketStreamSpaceMount(LiveStreamSpaceMount):
             resolver=resolver,
             allow_private_dns_ips=allow_private_dns_ips,
         )
-        sock = socket.create_connection((pin.pinned_ip, pin.port), timeout=float(timeout_seconds))
-        return cls(
-            space_id=space_id,
-            sock=sock,
-            ring_capacity_bytes=ring_capacity_bytes,
-            locator=f"tcp://{pin.host_header}",
-            timeout_seconds=timeout_seconds,
-            close_socket=True,
-        )
+        sock, _connected_ip = connect_pinned_socket(pin, timeout=float(timeout_seconds))
+        try:
+            return cls(
+                space_id=space_id,
+                sock=sock,
+                ring_capacity_bytes=cap,
+                locator=f"tcp://{pin.host_header}",
+                timeout_seconds=timeout_seconds,
+                close_socket=True,
+            )
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
 
 # ============================================================================
@@ -1702,6 +1722,7 @@ class ActivePathComputeFabric:
                 body=raw,
                 allowed_hosts=self.allowed_peer_hosts,
                 timeout_seconds=self.timeout_seconds,
+                max_response_bytes=8 * 1024 * 1024,
                 refuse_redirects=True,
                 ca_file=eff_ca,
                 ssl_context=(None if ca_file is not None else self.ssl_context),

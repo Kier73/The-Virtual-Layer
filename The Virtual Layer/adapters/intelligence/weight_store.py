@@ -695,9 +695,10 @@ def realize_dynamic_hc_lowrank_mhc(
        $$\mathbf{u}_t = \operatorname{SiLU}(\mathbf{W}_{\text{down}} \hat{\mathbf{z}}_t) \in \mathbb{R}^{r},
          \qquad \mathbf{G}_t = \operatorname{reshape}(\mathbf{W}_{\text{up}} \mathbf{u}_t, [S, d]).$$
     3. Per-token dynamic Birkhoff doubly-stochastic projection via native Rust `vl-core` `sinkhorn_birkhoff_f32`:
-       $$L_{t,ij} = \frac{1}{\sqrt{d}}\langle \hat{\mathbf{X}}_{t,i}, \mathbf{G}_{t,j}\rangle + \gamma \delta_{ij}, \quad
-         p_{t,s} = \frac{1}{\sqrt{d}}\langle \hat{\mathbf{X}}_{t,s}, \mathbf{G}_{t,s}\rangle, \quad
-         q_{t,s} = \frac{(\mathbf{W}_{\text{inj}} \hat{\mathbf{z}}_t)_s}{S},$$
+       $$A_{t,ij} = 6\tanh\!\left(\frac{\langle \hat{\mathbf{X}}_{t,i}, \mathbf{G}_{t,j}\rangle}{6d}\right), \quad
+         L_{t,ij} = A_{t,ij} + \gamma \delta_{ij}, \quad
+         p_{t,s} = A_{t,ss}, \quad
+         q_{t,s} = \operatorname{clip}\!\left(\frac{(\mathbf{W}_{\text{inj}} \hat{\mathbf{z}}_t)_s}{S}, -12, 12\right),$$
        $$\bigl(\mathbf{h}_{\text{pre}}(t),\; \mathbf{h}_{\text{post}}(t),\; \mathbf{H}_{\text{res}}(t)\bigr)
          = \operatorname{SinkhornBirkhoff}_{T}(p_t, q_t, L_t), \qquad \mathbf{H}_{\text{res}}(t) \in \mathcal{B}_S.$$
     4. Branch execution and Birkhoff-constrained $S$-stream residual injection:
@@ -1000,7 +1001,17 @@ class ExternalBusSafetensorsWeightProvider:
             raise IntelligenceError(f"Expert index {expert_idx} out of bounds for {name!r}.")
         exp_bytes = n_bytes // n_exp
         raw = self._read_bus_span(space_id, abs_off + expert_idx * exp_bytes, exp_bytes)
-        arr = decode_wire_tensor(raw, dt, (shape[1], shape[2]))
+        scales: np.ndarray | None = None
+        if dt in ("F8_E4M3", "FP8_E4M3", "FP8"):
+            scale_name = None
+            for cand in (f"{name}_scale_inv", f"{name}.scale_inv", f"{name}_scale"):
+                if self.has_tensor(cand):
+                    scale_name = cand
+                    break
+            if scale_name is not None:
+                sc_all, _ = self.fetch_weight(scale_name)
+                scales = sc_all[expert_idx] if (sc_all.ndim >= 1 and sc_all.shape[0] == n_exp) else sc_all
+        arr = decode_wire_tensor(raw, dt, (shape[1], shape[2]), scales=scales, scale_dtype="F32")
         self._tensor_fetches += 1
         self._bytes_read_via_bus += exp_bytes
         return arr, {"bytes_read": exp_bytes, "expert_idx": expert_idx, "space_id": space_id}

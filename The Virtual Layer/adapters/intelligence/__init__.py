@@ -11,7 +11,6 @@ import json
 import math
 import struct
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -23,10 +22,51 @@ from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, PageSpace, ReceiverHypervisor
 from vl.canonical import domain_digest, parse_strict_json, sha256_hex
 from vl.ground import NavigationCostVector
+from vl.net_guard import pinned_http_request
 from vl.transit import OnlineFlashStreamState
 from vl.triad import EpistemicStatus, MooreMachine
 
 MAX_SAFETENSORS_HEADER_BYTES: int = 16 * 1024 * 1024
+
+
+def _pinned_https_get_with_redirects(
+    url: str,
+    *,
+    approved_hosts: set[str] | frozenset[str],
+    headers: Mapping[str, str] | None = None,
+    timeout_seconds: float = 20.0,
+    max_response_bytes: int = 64 * 1024 * 1024,
+) -> tuple[int, dict[str, str], bytes]:
+    """Post-DNS IP-pinned HTTPS GET following up to 6 strictly-HTTPS global-IP redirects (zero SSRF)."""
+    cur_url = url
+    for hop in range(6):
+        parsed = urllib.parse.urlparse(cur_url)
+        host = (parsed.hostname or "").strip().lower().strip("[]")
+        if parsed.scheme.lower() != "https" or not host:
+            raise AuthorityRefusedError(f"Only HTTPS URLs permitted, got {cur_url!r}.")
+        eff_hosts = approved_hosts if hop == 0 else (host,)
+        resp = pinned_http_request(
+            cur_url,
+            method="GET",
+            headers=headers,
+            allowed_hosts=eff_hosts,
+            timeout_seconds=timeout_seconds,
+            max_response_bytes=max_response_bytes,
+            refuse_redirects=False,
+            allow_private_dns_ips=False,
+            allow_private_ip_literals=False,
+        )
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location")
+            if not loc:
+                raise IntelligenceError(f"HTTP {resp.status} redirect missing Location for {cur_url!r}.")
+            nxt = urllib.parse.urljoin(cur_url, loc)
+            if urllib.parse.urlparse(nxt).scheme.lower() != "https":
+                raise AuthorityRefusedError(f"Refused non-HTTPS redirect target {nxt!r}.")
+            cur_url = nxt
+            continue
+        return resp.status, dict(resp.headers), resp.body
+    raise IntelligenceError(f"Too many HTTPS redirects resolving {url!r}.")
 
 
 class IntelligenceError(ValueError):
@@ -158,6 +198,7 @@ class HttpSafetensorsRangeMemory:
             if parsed_url.scheme != "https" or (parsed_url.hostname or "") not in approved_hosts:
                 raise IntelligenceError(f"Unapproved remote host or scheme for safetensors URL: {url!r}")
         self.url = url
+        self.approved_hosts = frozenset(h.strip().lower() for h in approved_hosts)
         self.url_digest = sha256_hex(url.encode("utf-8"))
         self.page_space = page_space if page_space is not None else PageSpace()
         self.max_single_range_bytes = max_single_range_bytes
@@ -190,24 +231,26 @@ class HttpSafetensorsRangeMemory:
             self.tensors[k] = {"dtype": dt, "offsets": (lo, hi), "shape": shape}
 
     def _raw_http_range(self, lo: int, hi_exclusive: int) -> tuple[bytes, int | None]:
-        req = urllib.request.Request(
+        span = hi_exclusive - lo
+        status, hdrs, data = _pinned_https_get_with_redirects(
             self.url,
+            approved_hosts=self.approved_hosts,
             headers={"Range": f"bytes={lo}-{hi_exclusive - 1}", "User-Agent": "TheVirtualLayer/0.1"},
+            timeout_seconds=self.timeout_seconds,
+            max_response_bytes=max(span, self.max_single_range_bytes),
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            if resp.status not in (200, 206):
-                raise IntelligenceError(f"Unexpected HTTP status {resp.status} for Range [{lo}, {hi_exclusive}).")
-            data = resp.read()
-            total_sz: int | None = None
-            cr = resp.headers.get("Content-Range", "")
-            if "/" in cr:
-                tail = cr.rsplit("/", 1)[-1].strip()
-                if tail.isdigit():
-                    total_sz = int(tail)
-            if resp.status == 200:
-                total_sz = len(data)
-                data = data[lo:hi_exclusive]
-            return data, total_sz
+        if status not in (200, 206):
+            raise IntelligenceError(f"Unexpected HTTP status {status} for Range [{lo}, {hi_exclusive}).")
+        total_sz: int | None = None
+        cr = hdrs.get("content-range", "")
+        if "/" in cr:
+            tail = cr.rsplit("/", 1)[-1].strip()
+            if tail.isdigit():
+                total_sz = int(tail)
+        if status == 200:
+            total_sz = len(data)
+            data = data[lo:hi_exclusive]
+        return data, total_sz
 
     def _fetch_range_cached(self, lo: int, hi_exclusive: int) -> tuple[bytes, str]:
         span = hi_exclusive - lo
@@ -861,9 +904,16 @@ def inspect_hf_layer0_live(
     n_heads, n_kv_heads = 9, 3
     if range_memory is None:
         cfg_url = f"https://huggingface.co/{repo_id}/resolve/main/config.json"
-        req = urllib.request.Request(cfg_url, headers={"User-Agent": "TheVirtualLayer/0.1"})
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            cfg = json.loads(resp.read().decode("utf-8"))
+        status_cfg, _, raw_cfg = _pinned_https_get_with_redirects(
+            cfg_url,
+            approved_hosts=frozenset({"huggingface.co"}),
+            headers={"User-Agent": "TheVirtualLayer/0.1"},
+            timeout_seconds=15.0,
+            max_response_bytes=4 * 1024 * 1024,
+        )
+        if status_cfg != 200:
+            raise IntelligenceError(f"Failed to fetch config.json for {repo_id!r}: HTTP {status_cfg}.")
+        cfg = json.loads(raw_cfg.decode("utf-8"))
         n_heads = int(cfg["num_attention_heads"])
         n_kv_heads = int(cfg.get("num_key_value_heads", n_heads))
         eps = float(cfg.get("rms_norm_eps", eps))

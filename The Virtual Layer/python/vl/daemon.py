@@ -518,15 +518,19 @@ class VLDaemonRuntime:
                 approved_hosts=approved_hosts,
                 min_confidence=min_conf,
                 page_space=self.page_space,
+                ca_file=self.tls_ca_file,
             )
 
             if payload.get("url"):
                 max_steps_raw = payload.get("max_steps", 4)
                 if isinstance(max_steps_raw, bool) or not isinstance(max_steps_raw, int) or not (1 <= max_steps_raw <= 12):
                     raise VLRouterError("navigate_raw 'max_steps' must be an integer in [1, 12].")
+                raw_si = payload.get("step_intentions")
+                step_intents = [str(s) for s in raw_si] if isinstance(raw_si, list) else None
                 wf = auto.navigate_workflow(
                     str(payload["url"]),
                     intention_tag=intention_tag,
+                    step_intentions=step_intents,
                     max_steps=max_steps_raw,
                     online_adapt=bool(payload.get("online_adapt", False)),
                 )
