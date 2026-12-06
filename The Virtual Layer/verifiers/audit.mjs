@@ -1146,9 +1146,174 @@ export function runSelftest(vectorsPath = null) {
     stage9Checks++;
   }
 
+  // Stage 11 selftest: vl.gcpu-relay.v1, vl.workspace-coherence.v1, vl.hardware-realizer.v1
+  let stage11Checks = 0;
+  const gcpuBody = {
+    delta_steps: 100,
+    direction: "vl1_step_roundtrip",
+    hop_count: 2,
+    input_vl1_digest: "a".repeat(64),
+    input_vlkc_digest: "b".repeat(64),
+    interpreter_used: "rust-vl-core",
+    max_local_bytes: 4096,
+    output_vl1_digest: "c".repeat(64),
+    output_vlkc_digest: "d".repeat(64),
+    peak_resident_bytes: 512,
+    relay_id: "selftest-gcpu-relay",
+    schema: "vl.gcpu-relay.v1",
+    signed_verified: true,
+    vlkc_wire_sha256: "e".repeat(64),
+    workspace_anchors: [
+      {
+        length: 128,
+        locator: "gdrive://file/selftest",
+        offset: 0,
+        sha256: "f".repeat(64),
+        space_id: "gcpu:selftest",
+      },
+    ],
+  };
+  const gcpuOk = { ...gcpuBody, receipt_digest: domainDigest("vl.gcpu-relay.v1", gcpuBody) };
+  if (auditGcpuRelayReceipt(gcpuOk).status !== "PASS") throw new AuditError("Selftest gcpu relay failed");
+  stage11Checks++;
+  for (const badGcpu of [
+    { ...gcpuOk, receipt_digest: "0".repeat(64) },
+    { ...gcpuOk, peak_resident_bytes: 8192 },
+  ]) {
+    let rejected = false;
+    try {
+      auditGcpuRelayReceipt(badGcpu);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.gcpu-relay.v1 unexpectedly accepted");
+    stage11Checks++;
+  }
+
+  const sheafBodyS11 = {
+    cochain_c: ["0"],
+    consistent: true,
+    delta0: [
+      [0, 0, "-1"],
+      [0, 1, "1"],
+    ],
+    global_section: ["20", "20"],
+    modulus: null,
+    n0_dim: 2,
+    n1_dim: 1,
+    obstruction_y: null,
+    schema: "vl.sheaf-bundle.v1",
+  };
+  const sheafS11 = { ...sheafBodyS11, bundle_digest: domainDigest("vl.sheaf-bundle.v1", sheafBodyS11) };
+  const cohBody = {
+    coalesce_plan: {
+      missing_registry_tabs: [],
+      requires_ed25519_signing: false,
+      step_count: 0,
+      steps: [],
+      target_generation: 25,
+      unsealed_proposal_count: 0,
+      unsealed_proposals: [],
+    },
+    coherent: true,
+    constraint_count: 1,
+    h1_obstruction_count: 0,
+    integrity_alu_verdict: "ALL_INVARIANTS_GREEN",
+    local_git_heads: { "VL-E": "a236518" },
+    missing_registry_tabs: [],
+    obstructions: [],
+    quarantined_surfaces: [],
+    registry_tab_count: 14,
+    schema: "vl.workspace-coherence.v1",
+    sheaf_bundle: sheafS11,
+    source_mode: "offline_fixture",
+    stale_clock_actor_count: 0,
+    surface_count: 2,
+    surfaces: [
+      {
+        detail: "ok",
+        generation: 20,
+        lamport_tick: 100,
+        plane: "registry",
+        state_digest: "a".repeat(64),
+        status: "OK",
+        surface_id: "s0",
+      },
+      {
+        detail: "ok",
+        generation: 20,
+        lamport_tick: 100,
+        plane: "manifest",
+        state_digest: "a".repeat(64),
+        status: "OK",
+        surface_id: "s1",
+      },
+    ],
+  };
+  const cohOk = { ...cohBody, receipt_digest: domainDigest("vl.workspace-coherence.v1", cohBody) };
+  if (auditWorkspaceCoherenceReceipt(cohOk).status !== "PASS") {
+    throw new AuditError("Selftest workspace coherence failed");
+  }
+  stage11Checks++;
+  for (const badCoh of [
+    { ...cohOk, receipt_digest: "0".repeat(64) },
+    { ...cohOk, coherent: false },
+  ]) {
+    let rejected = false;
+    try {
+      auditWorkspaceCoherenceReceipt(badCoh);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.workspace-coherence.v1 unexpectedly accepted");
+    stage11Checks++;
+  }
+
+  const hwBody = {
+    artifact_kind: "moore_quotient",
+    backend_mode: "wsl",
+    bit_identical: true,
+    compression_ratio: "4",
+    cycles_verified: 9,
+    epistemic_status: "certified_ground",
+    interpreters_verified: ["python_quotient", "python_source", "verilog_iverilog"],
+    module_name: "vl_moore_parity",
+    quotient_fingerprint: "a".repeat(64),
+    quotient_states: 2,
+    register_bits: 1,
+    rtl_sha256: "b".repeat(64),
+    schema: "vl.hardware-realizer.v1",
+    source_fingerprint: "c".repeat(64),
+    source_states: 8,
+    substrate: "moore_quotient",
+    tb_sha256: "d".repeat(64),
+    trace_digest: "e".repeat(64),
+    verified_pairs: 28,
+  };
+  const hwOk = { ...hwBody, receipt_digest: domainDigest("vl.hardware-realizer.v1", hwBody) };
+  if (auditHardwareRealizerReceipt(hwOk).status !== "PASS") {
+    throw new AuditError("Selftest hardware realizer failed");
+  }
+  stage11Checks++;
+  for (const badHw of [
+    { ...hwOk, receipt_digest: "0".repeat(64) },
+    { ...hwOk, interpreters_verified: "verilog_iverilog" },
+    { ...hwOk, compression_ratio: 4.0 },
+  ]) {
+    let rejected = false;
+    try {
+      auditHardwareRealizerReceipt(badHw);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.hardware-realizer.v1 unexpectedly accepted");
+    stage11Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
+    stage11_checks: stage11Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -2585,6 +2750,401 @@ export function auditPathComputeReceipt(bundle) {
   };
 }
 
+const GCPU_RELAY_DIRECTIONS = new Set([
+  "vlkc_to_vl1",
+  "vl1_to_vlkc",
+  "vl1_step_roundtrip",
+  "workspace_path_hop",
+]);
+const COHERENCE_SOURCE_MODES = new Set(["live_readonly", "offline_fixture"]);
+const HARDWARE_BACKEND_MODES = new Set(["wsl", "native"]);
+const EXACT_POS_RAT_RE = /^[1-9][0-9]*(?:\/[1-9][0-9]*)?$/;
+
+function reqStage11IntJs(val, label, lo = null, hi = null) {
+  if (typeof val !== "number" || !Number.isInteger(val) || !Number.isSafeInteger(val)) {
+    throw new AuditError(`${label} must be a safe integer`);
+  }
+  if (lo !== null && val < lo) throw new AuditError(`${label} must be >= ${lo}`);
+  if (hi !== null && val > hi) throw new AuditError(`${label} must be <= ${hi}`);
+  return val;
+}
+
+export function auditGcpuRelayReceipt(bundle) {
+  const expectedKeys = [
+    "delta_steps",
+    "direction",
+    "hop_count",
+    "input_vl1_digest",
+    "input_vlkc_digest",
+    "interpreter_used",
+    "max_local_bytes",
+    "output_vl1_digest",
+    "output_vlkc_digest",
+    "peak_resident_bytes",
+    "receipt_digest",
+    "relay_id",
+    "schema",
+    "signed_verified",
+    "vlkc_wire_sha256",
+    "workspace_anchors",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("GcpuRelayReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.gcpu-relay.v1") throw new AuditError("Invalid GcpuRelayReceipt schema");
+  if (typeof bundle.relay_id !== "string" || !bundle.relay_id.trim()) {
+    throw new AuditError("GcpuRelayReceipt relay_id must be non-empty string");
+  }
+  if (typeof bundle.direction !== "string" || !GCPU_RELAY_DIRECTIONS.has(bundle.direction)) {
+    throw new AuditError(`GcpuRelayReceipt unsupported direction ${bundle.direction}`);
+  }
+  if (typeof bundle.interpreter_used !== "string" || !bundle.interpreter_used.trim()) {
+    throw new AuditError("GcpuRelayReceipt interpreter_used must be non-empty string");
+  }
+  if (typeof bundle.signed_verified !== "boolean") {
+    throw new AuditError("GcpuRelayReceipt signed_verified must be boolean");
+  }
+  reqStage11IntJs(bundle.delta_steps, "delta_steps");
+  const hopCount = reqStage11IntJs(bundle.hop_count, "hop_count", 1);
+  const maxLocal = reqStage11IntJs(bundle.max_local_bytes, "max_local_bytes", 1);
+  const peakRes = reqStage11IntJs(bundle.peak_resident_bytes, "peak_resident_bytes", 0, maxLocal);
+
+  for (const df of ["input_vl1_digest", "output_vl1_digest", "input_vlkc_digest", "output_vlkc_digest"]) {
+    requireSha256HexJs(bundle[df], df);
+  }
+  if (bundle.vlkc_wire_sha256 !== null) {
+    requireSha256HexJs(bundle.vlkc_wire_sha256, "vlkc_wire_sha256");
+  }
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  if (!Array.isArray(bundle.workspace_anchors)) {
+    throw new AuditError("GcpuRelayReceipt workspace_anchors must be array");
+  }
+  const anchorKeys = ["length", "locator", "offset", "sha256", "space_id"];
+  for (let i = 0; i < bundle.workspace_anchors.length; i++) {
+    const anc = bundle.workspace_anchors[i];
+    if (!hasExactKeysJs(anc, anchorKeys)) {
+      throw new AuditError(`GcpuRelayReceipt workspace_anchors[${i}] invalid keys`);
+    }
+    if (typeof anc.space_id !== "string" || !anc.space_id.trim()) {
+      throw new AuditError(`workspace_anchors[${i}].space_id invalid`);
+    }
+    if (typeof anc.locator !== "string" || !anc.locator.trim()) {
+      throw new AuditError(`workspace_anchors[${i}].locator invalid`);
+    }
+    reqStage11IntJs(anc.offset, `workspace_anchors[${i}].offset`, 0);
+    reqStage11IntJs(anc.length, `workspace_anchors[${i}].length`, 0);
+    requireSha256HexJs(anc.sha256, `workspace_anchors[${i}].sha256`);
+  }
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.gcpu-relay.v1", body);
+  if (declRdg !== expRdg) throw new AuditError("GcpuRelayReceipt receipt_digest mismatch");
+  return {
+    direction: bundle.direction,
+    hop_count: hopCount,
+    peak_resident_bytes: peakRes,
+    receipt_digest: expRdg,
+    relay_id: bundle.relay_id,
+    status: "PASS",
+  };
+}
+
+export function auditWorkspaceCoherenceReceipt(bundle) {
+  const expectedKeys = [
+    "coalesce_plan",
+    "coherent",
+    "constraint_count",
+    "h1_obstruction_count",
+    "integrity_alu_verdict",
+    "local_git_heads",
+    "missing_registry_tabs",
+    "obstructions",
+    "quarantined_surfaces",
+    "receipt_digest",
+    "registry_tab_count",
+    "schema",
+    "sheaf_bundle",
+    "source_mode",
+    "stale_clock_actor_count",
+    "surface_count",
+    "surfaces",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("WorkspaceCoherenceReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.workspace-coherence.v1") {
+    throw new AuditError("Invalid WorkspaceCoherenceReceipt schema");
+  }
+  if (typeof bundle.source_mode !== "string" || !COHERENCE_SOURCE_MODES.has(bundle.source_mode)) {
+    throw new AuditError(`Unsupported source_mode ${bundle.source_mode}`);
+  }
+  if (typeof bundle.coherent !== "boolean") throw new AuditError("coherent must be boolean");
+  if (typeof bundle.integrity_alu_verdict !== "string") {
+    throw new AuditError("integrity_alu_verdict must be string");
+  }
+  const surfaceCount = reqStage11IntJs(bundle.surface_count, "surface_count", 0);
+  const constraintCount = reqStage11IntJs(bundle.constraint_count, "constraint_count", 0);
+  const h1Count = reqStage11IntJs(bundle.h1_obstruction_count, "h1_obstruction_count", 0);
+  reqStage11IntJs(bundle.registry_tab_count, "registry_tab_count", 0);
+  reqStage11IntJs(bundle.stale_clock_actor_count, "stale_clock_actor_count", 0);
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  for (const lf of ["missing_registry_tabs", "quarantined_surfaces"]) {
+    if (!Array.isArray(bundle[lf]) || !bundle[lf].every((x) => typeof x === "string")) {
+      throw new AuditError(`${lf} must be array of strings`);
+    }
+  }
+  if (
+    !bundle.local_git_heads ||
+    typeof bundle.local_git_heads !== "object" ||
+    Array.isArray(bundle.local_git_heads) ||
+    !Object.values(bundle.local_git_heads).every((v) => typeof v === "string")
+  ) {
+    throw new AuditError("local_git_heads must be object of string -> string");
+  }
+
+  if (!Array.isArray(bundle.surfaces) || bundle.surfaces.length !== surfaceCount) {
+    throw new AuditError("surfaces length must equal surface_count");
+  }
+  const surfKeys = ["detail", "generation", "lamport_tick", "plane", "state_digest", "status", "surface_id"];
+  for (let i = 0; i < bundle.surfaces.length; i++) {
+    const s = bundle.surfaces[i];
+    if (!hasExactKeysJs(s, surfKeys)) throw new AuditError(`surfaces[${i}] invalid keys`);
+    if (typeof s.surface_id !== "string" || !s.surface_id.trim()) {
+      throw new AuditError(`surfaces[${i}].surface_id invalid`);
+    }
+    reqStage11IntJs(s.generation, `surfaces[${i}].generation`, 0);
+    reqStage11IntJs(s.lamport_tick, `surfaces[${i}].lamport_tick`, 0);
+    if (typeof s.state_digest !== "string") throw new AuditError(`surfaces[${i}].state_digest invalid`);
+  }
+
+  if (!Array.isArray(bundle.obstructions) || bundle.obstructions.length !== h1Count) {
+    throw new AuditError("obstructions length must equal h1_obstruction_count");
+  }
+  const obsKeys = [
+    "description",
+    "dst_generation",
+    "dst_state_digest",
+    "dst_surface",
+    "edge_id",
+    "enforce_digest",
+    "fredholm_pairing",
+    "generation_delta",
+    "obstruction_witness_y",
+    "src_generation",
+    "src_state_digest",
+    "src_surface",
+  ];
+  for (let i = 0; i < bundle.obstructions.length; i++) {
+    const ob = bundle.obstructions[i];
+    if (!hasExactKeysJs(ob, obsKeys)) throw new AuditError(`obstructions[${i}] invalid keys`);
+    if (typeof ob.enforce_digest !== "boolean") throw new AuditError(`obstructions[${i}].enforce_digest invalid`);
+    if (!Array.isArray(ob.obstruction_witness_y)) {
+      throw new AuditError(`obstructions[${i}].obstruction_witness_y must be array`);
+    }
+  }
+
+  const plan = bundle.coalesce_plan;
+  const planKeys = [
+    "missing_registry_tabs",
+    "requires_ed25519_signing",
+    "step_count",
+    "steps",
+    "target_generation",
+    "unsealed_proposal_count",
+    "unsealed_proposals",
+  ];
+  if (!hasExactKeysJs(plan, planKeys)) throw new AuditError("coalesce_plan invalid keys");
+  if (typeof plan.requires_ed25519_signing !== "boolean") {
+    throw new AuditError("coalesce_plan.requires_ed25519_signing must be boolean");
+  }
+  const stepCount = reqStage11IntJs(plan.step_count, "coalesce_plan.step_count", 0);
+  reqStage11IntJs(plan.target_generation, "coalesce_plan.target_generation", 0);
+  const unsealedCnt = reqStage11IntJs(plan.unsealed_proposal_count, "coalesce_plan.unsealed_proposal_count", 0);
+  if (!Array.isArray(plan.steps) || plan.steps.length !== stepCount) {
+    throw new AuditError("coalesce_plan.steps length mismatch");
+  }
+  if (!Array.isArray(plan.unsealed_proposals) || plan.unsealed_proposals.length !== unsealedCnt) {
+    throw new AuditError("coalesce_plan.unsealed_proposals length mismatch");
+  }
+
+  // Exact-Q CellularSheaf verification
+  if (!bundle.sheaf_bundle || typeof bundle.sheaf_bundle !== "object" || Array.isArray(bundle.sheaf_bundle)) {
+    throw new AuditError("sheaf_bundle must be object");
+  }
+  if (bundle.sheaf_bundle.modulus !== null) {
+    throw new AuditError("WorkspaceCoherenceReceipt sheaf_bundle must be over exact Q (modulus=null)");
+  }
+  const sheafRes = auditSheafBundle(bundle.sheaf_bundle);
+  if (Boolean(sheafRes.consistent) !== bundle.coherent) {
+    throw new AuditError("WorkspaceCoherenceReceipt coherent disagrees with exact-Q sheaf_bundle");
+  }
+  if (bundle.coherent && h1Count !== 0) {
+    throw new AuditError("Coherent receipt cannot declare non-zero h1_obstruction_count");
+  }
+  if (!bundle.coherent && h1Count < 1) {
+    throw new AuditError("Incoherent receipt must declare at least one h1 obstruction");
+  }
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.workspace-coherence.v1", body);
+  if (declRdg !== expRdg) throw new AuditError("WorkspaceCoherenceReceipt receipt_digest mismatch");
+  return {
+    coherent: bundle.coherent,
+    constraint_count: constraintCount,
+    h1_obstruction_count: h1Count,
+    receipt_digest: expRdg,
+    status: "PASS",
+    surface_count: surfaceCount,
+  };
+}
+
+export function auditHardwareRealizerReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("HardwareRealizerReceipt must be object");
+  }
+  if (bundle.schema !== "vl.hardware-realizer.v1") {
+    throw new AuditError("Invalid HardwareRealizerReceipt schema");
+  }
+  const kind = bundle.artifact_kind;
+  let expectedKeys;
+  let digestFields;
+  if (kind === "moore_quotient") {
+    expectedKeys = [
+      "artifact_kind",
+      "backend_mode",
+      "bit_identical",
+      "compression_ratio",
+      "cycles_verified",
+      "epistemic_status",
+      "interpreters_verified",
+      "module_name",
+      "quotient_fingerprint",
+      "quotient_states",
+      "receipt_digest",
+      "register_bits",
+      "rtl_sha256",
+      "schema",
+      "source_fingerprint",
+      "source_states",
+      "substrate",
+      "tb_sha256",
+      "trace_digest",
+      "verified_pairs",
+    ];
+    digestFields = [
+      "quotient_fingerprint",
+      "receipt_digest",
+      "rtl_sha256",
+      "source_fingerprint",
+      "tb_sha256",
+      "trace_digest",
+    ];
+  } else if (kind === "vlkc_capsule") {
+    expectedKeys = [
+      "artifact_kind",
+      "backend_mode",
+      "bit_identical",
+      "capsule_digest_in",
+      "capsule_digest_out",
+      "cycles_verified",
+      "epistemic_status",
+      "interpreters_verified",
+      "module_name",
+      "receipt_digest",
+      "rtl_sha256",
+      "schema",
+      "steps",
+      "substrate",
+      "tb_sha256",
+      "trace_digest",
+      "wire_sha256_out",
+    ];
+    digestFields = [
+      "capsule_digest_in",
+      "capsule_digest_out",
+      "receipt_digest",
+      "rtl_sha256",
+      "tb_sha256",
+      "trace_digest",
+      "wire_sha256_out",
+    ];
+  } else {
+    throw new AuditError(`Unsupported HardwareRealizerReceipt artifact_kind ${kind}`);
+  }
+
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("HardwareRealizerReceipt missing or unexpected top-level keys");
+  }
+  if (typeof bundle.backend_mode !== "string" || !HARDWARE_BACKEND_MODES.has(bundle.backend_mode)) {
+    throw new AuditError(`Invalid backend_mode ${bundle.backend_mode}`);
+  }
+  if (bundle.bit_identical !== true) {
+    throw new AuditError("HardwareRealizerReceipt bit_identical must be true");
+  }
+  if (bundle.epistemic_status !== "certified_ground") {
+    throw new AuditError("HardwareRealizerReceipt epistemic_status must be 'certified_ground'");
+  }
+  if (typeof bundle.module_name !== "string" || !bundle.module_name.trim()) {
+    throw new AuditError("HardwareRealizerReceipt module_name invalid");
+  }
+  if (typeof bundle.substrate !== "string" || !bundle.substrate.trim()) {
+    throw new AuditError("HardwareRealizerReceipt substrate invalid");
+  }
+  const interps = bundle.interpreters_verified;
+  if (!Array.isArray(interps) || !interps.every((x) => typeof x === "string")) {
+    throw new AuditError("HardwareRealizerReceipt interpreters_verified must be array of strings");
+  }
+  if (!interps.includes("verilog_iverilog")) {
+    throw new AuditError("HardwareRealizerReceipt interpreters_verified must include 'verilog_iverilog'");
+  }
+
+  const cycles = reqStage11IntJs(bundle.cycles_verified, "cycles_verified", 1);
+  for (const df of digestFields) {
+    requireSha256HexJs(bundle[df], df);
+  }
+
+  if (kind === "moore_quotient") {
+    const srcS = reqStage11IntJs(bundle.source_states, "source_states", 1);
+    const quotS = reqStage11IntJs(bundle.quotient_states, "quotient_states", 1);
+    reqStage11IntJs(bundle.register_bits, "register_bits", 1);
+    reqStage11IntJs(bundle.verified_pairs, "verified_pairs", 0);
+    const cr = bundle.compression_ratio;
+    if (typeof cr !== "string" || !EXACT_POS_RAT_RE.test(cr)) {
+      throw new AuditError("HardwareRealizerReceipt compression_ratio must be exact rational string");
+    }
+    const parts = cr.split("/");
+    const num = BigInt(parts[0]);
+    const den = parts.length === 2 ? BigInt(parts[1]) : 1n;
+    if (num * BigInt(quotS) !== BigInt(srcS) * den) {
+      throw new AuditError("HardwareRealizerReceipt compression_ratio disagrees with source_states/quotient_states");
+    }
+  } else {
+    const steps = reqStage11IntJs(bundle.steps, "steps", 0);
+    if (cycles !== steps + 1) {
+      throw new AuditError("HardwareRealizerReceipt cycles_verified must equal steps + 1");
+    }
+  }
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.hardware-realizer.v1", body);
+  if (bundle.receipt_digest !== expRdg) {
+    throw new AuditError("HardwareRealizerReceipt receipt_digest mismatch");
+  }
+  return {
+    artifact_kind: kind,
+    cycles_verified: cycles,
+    interpreters_verified: [...interps],
+    receipt_digest: expRdg,
+    status: "PASS",
+    substrate: bundle.substrate,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -2615,6 +3175,12 @@ export function auditAnyBundle(bundle) {
       return auditKeyStateCapsule(bundle);
     case "vl.path-compute-receipt.v1":
       return auditPathComputeReceipt(bundle);
+    case "vl.gcpu-relay.v1":
+      return auditGcpuRelayReceipt(bundle);
+    case "vl.workspace-coherence.v1":
+      return auditWorkspaceCoherenceReceipt(bundle);
+    case "vl.hardware-realizer.v1":
+      return auditHardwareRealizerReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

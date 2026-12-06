@@ -2110,6 +2110,373 @@ def audit_path_compute_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7D. Stage 11 Standalone Auditors (`vl.gcpu-relay.v1`,
+#     `vl.workspace-coherence.v1`, `vl.hardware-realizer.v1`)
+# ============================================================================
+
+_GCPU_RELAY_DIRECTIONS: frozenset[str] = frozenset(
+    {"vlkc_to_vl1", "vl1_to_vlkc", "vl1_step_roundtrip", "workspace_path_hop"}
+)
+_COHERENCE_SOURCE_MODES: frozenset[str] = frozenset({"live_readonly", "offline_fixture"})
+_HARDWARE_BACKEND_MODES: frozenset[str] = frozenset({"wsl", "native"})
+_EXACT_POS_RAT_RE = re.compile(r"\A[1-9][0-9]*(?:/[1-9][0-9]*)?\Z")
+
+
+def _req_stage11_int(val: Any, label: str, lo: int | None = None, hi: int | None = None) -> int:
+    if type(val) is not int or abs(val) > MAX_SAFE_INTEGER:
+        raise AuditError(f"{label} must be a safe integer (not bool).")
+    if lo is not None and val < lo:
+        raise AuditError(f"{label} must be >= {lo}, got {val}.")
+    if hi is not None and val > hi:
+        raise AuditError(f"{label} must be <= {hi}, got {val}.")
+    return val
+
+
+def audit_gcpu_relay_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.gcpu-relay.v1`: G-CPU <-> VL-E bidirectional transport receipt with bounded RAM."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("GcpuRelayReceipt must be a JSON object.")
+    expected_keys = {
+        "delta_steps",
+        "direction",
+        "hop_count",
+        "input_vl1_digest",
+        "input_vlkc_digest",
+        "interpreter_used",
+        "max_local_bytes",
+        "output_vl1_digest",
+        "output_vlkc_digest",
+        "peak_resident_bytes",
+        "receipt_digest",
+        "relay_id",
+        "schema",
+        "signed_verified",
+        "vlkc_wire_sha256",
+        "workspace_anchors",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("GcpuRelayReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.gcpu-relay.v1":
+        raise AuditError("Invalid GcpuRelayReceipt schema.")
+    relay_id = bundle["relay_id"]
+    if type(relay_id) is not str or not relay_id.strip():
+        raise AuditError("GcpuRelayReceipt relay_id must be a non-empty string.")
+    direction = bundle["direction"]
+    if type(direction) is not str or direction not in _GCPU_RELAY_DIRECTIONS:
+        raise AuditError(f"GcpuRelayReceipt unsupported direction {direction!r}.")
+    interp = bundle["interpreter_used"]
+    if type(interp) is not str or not interp.strip():
+        raise AuditError("GcpuRelayReceipt interpreter_used must be a non-empty string.")
+    if type(bundle["signed_verified"]) is not bool:
+        raise AuditError("GcpuRelayReceipt signed_verified must be a boolean.")
+
+    _req_stage11_int(bundle["delta_steps"], "delta_steps")
+    hop_count = _req_stage11_int(bundle["hop_count"], "hop_count", lo=1)
+    max_local = _req_stage11_int(bundle["max_local_bytes"], "max_local_bytes", lo=1)
+    peak_res = _req_stage11_int(bundle["peak_resident_bytes"], "peak_resident_bytes", lo=0, hi=max_local)
+
+    for df in ("input_vl1_digest", "output_vl1_digest", "input_vlkc_digest", "output_vlkc_digest"):
+        _require_sha256_hex(bundle[df], df)
+    wire_sha = bundle["vlkc_wire_sha256"]
+    if wire_sha is not None:
+        _require_sha256_hex(wire_sha, "vlkc_wire_sha256")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    anchors = bundle["workspace_anchors"]
+    if not isinstance(anchors, list):
+        raise AuditError("GcpuRelayReceipt workspace_anchors must be a list.")
+    anchor_keys = {"length", "locator", "offset", "sha256", "space_id"}
+    for idx, anc in enumerate(anchors):
+        if not isinstance(anc, Mapping) or set(anc.keys()) != anchor_keys:
+            raise AuditError(f"GcpuRelayReceipt workspace_anchors[{idx}] invalid keys.")
+        if type(anc["space_id"]) is not str or not anc["space_id"].strip():
+            raise AuditError(f"workspace_anchors[{idx}].space_id must be non-empty string.")
+        if type(anc["locator"]) is not str or not anc["locator"].strip():
+            raise AuditError(f"workspace_anchors[{idx}].locator must be non-empty string.")
+        _req_stage11_int(anc["offset"], f"workspace_anchors[{idx}].offset", lo=0)
+        _req_stage11_int(anc["length"], f"workspace_anchors[{idx}].length", lo=0)
+        _require_sha256_hex(anc["sha256"], f"workspace_anchors[{idx}].sha256")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.gcpu-relay.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("GcpuRelayReceipt receipt_digest mismatch.")
+    return {
+        "direction": direction,
+        "hop_count": hop_count,
+        "peak_resident_bytes": peak_res,
+        "receipt_digest": exp_rdg,
+        "relay_id": relay_id,
+        "status": "PASS",
+    }
+
+
+def audit_workspace_coherence_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.workspace-coherence.v1`: cross-cloud exact-Q CellularSheaf coherence receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("WorkspaceCoherenceReceipt must be a JSON object.")
+    expected_keys = {
+        "coalesce_plan",
+        "coherent",
+        "constraint_count",
+        "h1_obstruction_count",
+        "integrity_alu_verdict",
+        "local_git_heads",
+        "missing_registry_tabs",
+        "obstructions",
+        "quarantined_surfaces",
+        "receipt_digest",
+        "registry_tab_count",
+        "schema",
+        "sheaf_bundle",
+        "source_mode",
+        "stale_clock_actor_count",
+        "surface_count",
+        "surfaces",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("WorkspaceCoherenceReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.workspace-coherence.v1":
+        raise AuditError("Invalid WorkspaceCoherenceReceipt schema.")
+    source_mode = bundle["source_mode"]
+    if type(source_mode) is not str or source_mode not in _COHERENCE_SOURCE_MODES:
+        raise AuditError(f"Unsupported source_mode {source_mode!r}.")
+    coherent = bundle["coherent"]
+    if type(coherent) is not bool:
+        raise AuditError("coherent must be a boolean.")
+    if type(bundle["integrity_alu_verdict"]) is not str:
+        raise AuditError("integrity_alu_verdict must be a string.")
+
+    surface_count = _req_stage11_int(bundle["surface_count"], "surface_count", lo=0)
+    constraint_count = _req_stage11_int(bundle["constraint_count"], "constraint_count", lo=0)
+    h1_count = _req_stage11_int(bundle["h1_obstruction_count"], "h1_obstruction_count", lo=0)
+    _req_stage11_int(bundle["registry_tab_count"], "registry_tab_count", lo=0)
+    _req_stage11_int(bundle["stale_clock_actor_count"], "stale_clock_actor_count", lo=0)
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    for list_field in ("missing_registry_tabs", "quarantined_surfaces"):
+        vals = bundle[list_field]
+        if not isinstance(vals, list) or not all(type(x) is str for x in vals):
+            raise AuditError(f"{list_field} must be a list of strings.")
+
+    git_heads = bundle["local_git_heads"]
+    if not isinstance(git_heads, Mapping) or not all(
+        type(k) is str and type(v) is str for k, v in git_heads.items()
+    ):
+        raise AuditError("local_git_heads must be a mapping of string -> string.")
+
+    surfaces = bundle["surfaces"]
+    if not isinstance(surfaces, list) or len(surfaces) != surface_count:
+        raise AuditError("surfaces length must equal surface_count.")
+    surface_keys = {"detail", "generation", "lamport_tick", "plane", "state_digest", "status", "surface_id"}
+    for idx, surf in enumerate(surfaces):
+        if not isinstance(surf, Mapping) or set(surf.keys()) != surface_keys:
+            raise AuditError(f"surfaces[{idx}] invalid keys.")
+        if type(surf["surface_id"]) is not str or not surf["surface_id"].strip():
+            raise AuditError(f"surfaces[{idx}].surface_id must be non-empty string.")
+        _req_stage11_int(surf["generation"], f"surfaces[{idx}].generation", lo=0)
+        _req_stage11_int(surf["lamport_tick"], f"surfaces[{idx}].lamport_tick", lo=0)
+        if type(surf["state_digest"]) is not str:
+            raise AuditError(f"surfaces[{idx}].state_digest must be a string.")
+
+    obstructions = bundle["obstructions"]
+    if not isinstance(obstructions, list) or len(obstructions) != h1_count:
+        raise AuditError("obstructions length must equal h1_obstruction_count.")
+    obs_keys = {
+        "description",
+        "dst_generation",
+        "dst_state_digest",
+        "dst_surface",
+        "edge_id",
+        "enforce_digest",
+        "fredholm_pairing",
+        "generation_delta",
+        "obstruction_witness_y",
+        "src_generation",
+        "src_state_digest",
+        "src_surface",
+    }
+    for idx, ob in enumerate(obstructions):
+        if not isinstance(ob, Mapping) or set(ob.keys()) != obs_keys:
+            raise AuditError(f"obstructions[{idx}] invalid keys.")
+        if type(ob["enforce_digest"]) is not bool:
+            raise AuditError(f"obstructions[{idx}].enforce_digest must be a boolean.")
+        if not isinstance(ob["obstruction_witness_y"], list):
+            raise AuditError(f"obstructions[{idx}].obstruction_witness_y must be a list.")
+
+    plan = bundle["coalesce_plan"]
+    plan_keys = {
+        "missing_registry_tabs",
+        "requires_ed25519_signing",
+        "step_count",
+        "steps",
+        "target_generation",
+        "unsealed_proposal_count",
+        "unsealed_proposals",
+    }
+    if not isinstance(plan, Mapping) or set(plan.keys()) != plan_keys:
+        raise AuditError("coalesce_plan invalid keys.")
+    if type(plan["requires_ed25519_signing"]) is not bool:
+        raise AuditError("coalesce_plan.requires_ed25519_signing must be a boolean.")
+    step_count = _req_stage11_int(plan["step_count"], "coalesce_plan.step_count", lo=0)
+    _req_stage11_int(plan["target_generation"], "coalesce_plan.target_generation", lo=0)
+    unsealed_cnt = _req_stage11_int(plan["unsealed_proposal_count"], "coalesce_plan.unsealed_proposal_count", lo=0)
+    if not isinstance(plan["steps"], list) or len(plan["steps"]) != step_count:
+        raise AuditError("coalesce_plan.steps length mismatch.")
+    if not isinstance(plan["unsealed_proposals"], list) or len(plan["unsealed_proposals"]) != unsealed_cnt:
+        raise AuditError("coalesce_plan.unsealed_proposals length mismatch.")
+
+    # Exact-Q CellularSheaf verification
+    sheaf_b = bundle["sheaf_bundle"]
+    if not isinstance(sheaf_b, Mapping):
+        raise AuditError("sheaf_bundle must be a JSON object.")
+    if sheaf_b.get("modulus") is not None:
+        raise AuditError("WorkspaceCoherenceReceipt sheaf_bundle must be over exact Q (modulus=null).")
+    sheaf_res = audit_sheaf_bundle(sheaf_b)
+    if bool(sheaf_res["consistent"]) != coherent:
+        raise AuditError("WorkspaceCoherenceReceipt coherent flag disagrees with exact-Q sheaf_bundle.")
+    if coherent and h1_count != 0:
+        raise AuditError("Coherent receipt cannot declare non-zero h1_obstruction_count.")
+    if not coherent and h1_count < 1:
+        raise AuditError("Incoherent receipt must declare at least one h1 obstruction.")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.workspace-coherence.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("WorkspaceCoherenceReceipt receipt_digest mismatch.")
+    return {
+        "coherent": coherent,
+        "constraint_count": constraint_count,
+        "h1_obstruction_count": h1_count,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "surface_count": surface_count,
+    }
+
+
+def audit_hardware_realizer_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.hardware-realizer.v1`: zero-float RTL & multi-interpreter hardware parity receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("HardwareRealizerReceipt must be a JSON object.")
+    if bundle.get("schema") != "vl.hardware-realizer.v1":
+        raise AuditError("Invalid HardwareRealizerReceipt schema.")
+    kind = bundle.get("artifact_kind")
+    if kind == "moore_quotient":
+        expected_keys = {
+            "artifact_kind",
+            "backend_mode",
+            "bit_identical",
+            "compression_ratio",
+            "cycles_verified",
+            "epistemic_status",
+            "interpreters_verified",
+            "module_name",
+            "quotient_fingerprint",
+            "quotient_states",
+            "receipt_digest",
+            "register_bits",
+            "rtl_sha256",
+            "schema",
+            "source_fingerprint",
+            "source_states",
+            "substrate",
+            "tb_sha256",
+            "trace_digest",
+            "verified_pairs",
+        }
+        digest_fields = (
+            "quotient_fingerprint",
+            "receipt_digest",
+            "rtl_sha256",
+            "source_fingerprint",
+            "tb_sha256",
+            "trace_digest",
+        )
+    elif kind == "vlkc_capsule":
+        expected_keys = {
+            "artifact_kind",
+            "backend_mode",
+            "bit_identical",
+            "capsule_digest_in",
+            "capsule_digest_out",
+            "cycles_verified",
+            "epistemic_status",
+            "interpreters_verified",
+            "module_name",
+            "receipt_digest",
+            "rtl_sha256",
+            "schema",
+            "steps",
+            "substrate",
+            "tb_sha256",
+            "trace_digest",
+            "wire_sha256_out",
+        }
+        digest_fields = (
+            "capsule_digest_in",
+            "capsule_digest_out",
+            "receipt_digest",
+            "rtl_sha256",
+            "tb_sha256",
+            "trace_digest",
+            "wire_sha256_out",
+        )
+    else:
+        raise AuditError(f"Unsupported HardwareRealizerReceipt artifact_kind {kind!r}.")
+
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("HardwareRealizerReceipt missing or unexpected top-level keys.")
+    if bundle["backend_mode"] not in _HARDWARE_BACKEND_MODES:
+        raise AuditError(f"Invalid backend_mode {bundle['backend_mode']!r}.")
+    if bundle["bit_identical"] is not True:
+        raise AuditError("HardwareRealizerReceipt bit_identical must be true.")
+    if bundle["epistemic_status"] != "certified_ground":
+        raise AuditError("HardwareRealizerReceipt epistemic_status must be 'certified_ground'.")
+    if type(bundle["module_name"]) is not str or not bundle["module_name"].strip():
+        raise AuditError("HardwareRealizerReceipt module_name must be non-empty string.")
+    if type(bundle["substrate"]) is not str or not bundle["substrate"].strip():
+        raise AuditError("HardwareRealizerReceipt substrate must be non-empty string.")
+
+    interps = bundle["interpreters_verified"]
+    if not isinstance(interps, list) or not all(type(x) is str for x in interps):
+        raise AuditError("HardwareRealizerReceipt interpreters_verified must be a list of strings.")
+    if "verilog_iverilog" not in interps:
+        raise AuditError("HardwareRealizerReceipt interpreters_verified must include 'verilog_iverilog'.")
+
+    cycles = _req_stage11_int(bundle["cycles_verified"], "cycles_verified", lo=1)
+    for df in digest_fields:
+        _require_sha256_hex(bundle[df], df)
+
+    if kind == "moore_quotient":
+        src_s = _req_stage11_int(bundle["source_states"], "source_states", lo=1)
+        quot_s = _req_stage11_int(bundle["quotient_states"], "quotient_states", lo=1)
+        _req_stage11_int(bundle["register_bits"], "register_bits", lo=1)
+        _req_stage11_int(bundle["verified_pairs"], "verified_pairs", lo=0)
+        cr = bundle["compression_ratio"]
+        if type(cr) is not str or _EXACT_POS_RAT_RE.fullmatch(cr) is None:
+            raise AuditError("HardwareRealizerReceipt compression_ratio must be a zero-float exact rational string.")
+        if Fraction(cr) != Fraction(src_s, quot_s):
+            raise AuditError("HardwareRealizerReceipt compression_ratio disagrees with source_states/quotient_states.")
+    else:
+        steps = _req_stage11_int(bundle["steps"], "steps", lo=0)
+        if cycles != steps + 1:
+            raise AuditError("HardwareRealizerReceipt cycles_verified must equal steps + 1.")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.hardware-realizer.v1", body)
+    if bundle["receipt_digest"] != exp_rdg:
+        raise AuditError("HardwareRealizerReceipt receipt_digest mismatch.")
+    return {
+        "artifact_kind": kind,
+        "cycles_verified": cycles,
+        "interpreters_verified": list(interps),
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "substrate": bundle["substrate"],
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -2404,8 +2771,157 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.path-compute-receipt.v1 unexpectedly accepted!")
 
+    # Stage 11 selftest: vl.gcpu-relay.v1, vl.workspace-coherence.v1, vl.hardware-realizer.v1
+    stage11_checks = 0
+    gcpu_body: dict[str, Any] = {
+        "delta_steps": 100,
+        "direction": "vl1_step_roundtrip",
+        "hop_count": 2,
+        "input_vl1_digest": "a" * 64,
+        "input_vlkc_digest": "b" * 64,
+        "interpreter_used": "rust-vl-core",
+        "max_local_bytes": 4096,
+        "output_vl1_digest": "c" * 64,
+        "output_vlkc_digest": "d" * 64,
+        "peak_resident_bytes": 512,
+        "relay_id": "selftest-gcpu-relay",
+        "schema": "vl.gcpu-relay.v1",
+        "signed_verified": True,
+        "vlkc_wire_sha256": "e" * 64,
+        "workspace_anchors": [
+            {
+                "length": 128,
+                "locator": "gdrive://file/selftest",
+                "offset": 0,
+                "sha256": "f" * 64,
+                "space_id": "gcpu:selftest",
+            }
+        ],
+    }
+    gcpu_ok = {**gcpu_body, "receipt_digest": domain_digest("vl.gcpu-relay.v1", gcpu_body)}
+    assert audit_gcpu_relay_receipt(gcpu_ok)["status"] == "PASS"
+    stage11_checks += 1
+    for bad_gcpu in (
+        {**gcpu_ok, "receipt_digest": "0" * 64},
+        {**gcpu_ok, "peak_resident_bytes": 8192},
+    ):
+        try:
+            audit_gcpu_relay_receipt(bad_gcpu)
+        except AuditError:
+            stage11_checks += 1
+        else:
+            raise AuditError("Forged vl.gcpu-relay.v1 unexpectedly accepted!")
+
+    sheaf_body_s11: dict[str, Any] = {
+        "cochain_c": ["0"],
+        "consistent": True,
+        "delta0": [[0, 0, "-1"], [0, 1, "1"]],
+        "global_section": ["20", "20"],
+        "modulus": None,
+        "n0_dim": 2,
+        "n1_dim": 1,
+        "obstruction_y": None,
+        "schema": "vl.sheaf-bundle.v1",
+    }
+    sheaf_s11 = {**sheaf_body_s11, "bundle_digest": domain_digest("vl.sheaf-bundle.v1", sheaf_body_s11)}
+    coh_body: dict[str, Any] = {
+        "coalesce_plan": {
+            "missing_registry_tabs": [],
+            "requires_ed25519_signing": False,
+            "step_count": 0,
+            "steps": [],
+            "target_generation": 25,
+            "unsealed_proposal_count": 0,
+            "unsealed_proposals": [],
+        },
+        "coherent": True,
+        "constraint_count": 1,
+        "h1_obstruction_count": 0,
+        "integrity_alu_verdict": "ALL_INVARIANTS_GREEN",
+        "local_git_heads": {"VL-E": "a236518"},
+        "missing_registry_tabs": [],
+        "obstructions": [],
+        "quarantined_surfaces": [],
+        "registry_tab_count": 14,
+        "schema": "vl.workspace-coherence.v1",
+        "sheaf_bundle": sheaf_s11,
+        "source_mode": "offline_fixture",
+        "stale_clock_actor_count": 0,
+        "surface_count": 2,
+        "surfaces": [
+            {
+                "detail": "ok",
+                "generation": 20,
+                "lamport_tick": 100,
+                "plane": "registry",
+                "state_digest": "a" * 64,
+                "status": "OK",
+                "surface_id": "s0",
+            },
+            {
+                "detail": "ok",
+                "generation": 20,
+                "lamport_tick": 100,
+                "plane": "manifest",
+                "state_digest": "a" * 64,
+                "status": "OK",
+                "surface_id": "s1",
+            },
+        ],
+    }
+    coh_ok = {**coh_body, "receipt_digest": domain_digest("vl.workspace-coherence.v1", coh_body)}
+    assert audit_workspace_coherence_receipt(coh_ok)["status"] == "PASS"
+    stage11_checks += 1
+    for bad_coh in (
+        {**coh_ok, "receipt_digest": "0" * 64},
+        {**coh_ok, "coherent": False},
+    ):
+        try:
+            audit_workspace_coherence_receipt(bad_coh)
+        except AuditError:
+            stage11_checks += 1
+        else:
+            raise AuditError("Forged vl.workspace-coherence.v1 unexpectedly accepted!")
+
+    hw_body: dict[str, Any] = {
+        "artifact_kind": "moore_quotient",
+        "backend_mode": "wsl",
+        "bit_identical": True,
+        "compression_ratio": "4",
+        "cycles_verified": 9,
+        "epistemic_status": "certified_ground",
+        "interpreters_verified": ["python_quotient", "python_source", "verilog_iverilog"],
+        "module_name": "vl_moore_parity",
+        "quotient_fingerprint": "a" * 64,
+        "quotient_states": 2,
+        "register_bits": 1,
+        "rtl_sha256": "b" * 64,
+        "schema": "vl.hardware-realizer.v1",
+        "source_fingerprint": "c" * 64,
+        "source_states": 8,
+        "substrate": "moore_quotient",
+        "tb_sha256": "d" * 64,
+        "trace_digest": "e" * 64,
+        "verified_pairs": 28,
+    }
+    hw_ok = {**hw_body, "receipt_digest": domain_digest("vl.hardware-realizer.v1", hw_body)}
+    assert audit_hardware_realizer_receipt(hw_ok)["status"] == "PASS"
+    stage11_checks += 1
+    for bad_hw in (
+        {**hw_ok, "receipt_digest": "0" * 64},
+        {**hw_ok, "interpreters_verified": "verilog_iverilog"},
+        {**hw_ok, "compression_ratio": 4.0},
+    ):
+        try:
+            audit_hardware_realizer_receipt(bad_hw)
+        except AuditError:
+            stage11_checks += 1
+        else:
+            raise AuditError("Forged vl.hardware-realizer.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
+        "stage11_checks": stage11_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -2452,6 +2968,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_key_state_capsule(bundle)
         elif schema == "vl.path-compute-receipt.v1":
             res = audit_path_compute_receipt(bundle)
+        elif schema == "vl.gcpu-relay.v1":
+            res = audit_gcpu_relay_receipt(bundle)
+        elif schema == "vl.workspace-coherence.v1":
+            res = audit_workspace_coherence_receipt(bundle)
+        elif schema == "vl.hardware-realizer.v1":
+            res = audit_hardware_realizer_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
