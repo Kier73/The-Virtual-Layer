@@ -259,6 +259,33 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         },
         "name": "vl_path_compute",
     },
+    {
+        "description": "Inspect live ContinuousFleetEngine metrics (fleet_id, tick_seq, wal_entry_count, wal_head_digest, pending_count, last_receipt_digest, source_channels, sink_channels).",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "vl_fleet_status",
+    },
+    {
+        "description": "Validate and enqueue a FleetTask into the daemon's ContinuousFleetEngine with fail-closed validation and WAL idempotency.",
+        "inputSchema": {
+            "properties": {
+                "created_utc": {"default": "", "type": "string"},
+                "idempotency_key": {"type": "string"},
+                "kind": {"type": "string"},
+                "payload": {"type": "object"},
+                "priority": {"default": 50, "type": "integer"},
+                "source_channel": {"default": "http_daemon", "type": "string"},
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id", "kind", "idempotency_key"],
+            "type": "object",
+        },
+        "name": "vl_fleet_submit",
+    },
+    {
+        "description": "Execute one deterministic ContinuousFleetEngine dispatch tick and return the verified vl.fleet-dispatch.v1 receipt.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "vl_fleet_tick",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -325,6 +352,12 @@ class VLMcpServer:
             if not isinstance(bundle, Mapping):
                 raise VLRouterError("vl_audit_bundle requires object argument 'bundle'.")
             return self.backend.audit_bundle(bundle)
+        if name == "vl_fleet_status":
+            return self.backend.fleet_status()
+        if name == "vl_fleet_submit":
+            return self.backend.fleet_submit_task(args)
+        if name == "vl_fleet_tick":
+            return self.backend.fleet_tick(args)
         raise KeyError(f"Unknown MCP tool {name!r}.")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:

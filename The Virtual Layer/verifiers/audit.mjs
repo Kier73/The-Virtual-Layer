@@ -1310,10 +1310,74 @@ export function runSelftest(vectorsPath = null) {
     stage11Checks++;
   }
 
+  // Stage 12 selftest: `vl.fleet-dispatch.v1` positive + negative forgery controls
+  let stage12Checks = 0;
+  const fdBody = {
+    fleet_id: "selftest-fleet",
+    schema: "vl.fleet-dispatch.v1",
+    sink_channels: ["local_status"],
+    sink_receipts: [
+      {
+        content_sha256: "a".repeat(64),
+        sink_channel: "local_status",
+        status: "SYNCED",
+        target_ref: "fleet_status.json",
+      },
+    ],
+    source_channels: ["http_daemon", "local_file"],
+    task_results: [
+      {
+        kind: "status_sync",
+        output_digest: "b".repeat(64),
+        source_channel: "http_daemon",
+        status: "EXECUTED",
+        task_id: "t-001",
+      },
+      {
+        kind: "status_sync",
+        output_digest: "b".repeat(64),
+        source_channel: "http_daemon",
+        status: "DEDUPLICATED",
+        task_id: "t-002",
+      },
+    ],
+    tasks_deduplicated: 1,
+    tasks_executed: 1,
+    tasks_ingested: 2,
+    tasks_refused: 0,
+    tick_seq: 1,
+    wal_entry_count: 1,
+    wal_head_digest: "c".repeat(64),
+  };
+  const fdOk = { ...fdBody, receipt_digest: domainDigest("vl.fleet-dispatch.v1", fdBody) };
+  if (auditFleetDispatchReceipt(fdOk).status !== "PASS") {
+    throw new AuditError("Selftest fleet dispatch failed");
+  }
+  stage12Checks++;
+  for (const badFd of [
+    { ...fdOk, receipt_digest: "0".repeat(64) },
+    { ...fdOk, tasks_executed: 2 },
+    { ...fdOk, tasks_ingested: 1 },
+    { ...fdOk, wal_head_digest: "not-a-hex64" },
+    { ...fdOk, source_channels: ["local_file", "http_daemon"] },
+    { ...fdOk, task_results: [{ ...fdBody.task_results[0], status: "BOGUS" }, fdBody.task_results[1]] },
+    { ...fdOk, sink_receipts: [{ ...fdBody.sink_receipts[0], status: "BOGUS" }] },
+  ]) {
+    let rejected = false;
+    try {
+      auditFleetDispatchReceipt(badFd);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.fleet-dispatch.v1 unexpectedly accepted");
+    stage12Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
     stage11_checks: stage11Checks,
+    stage12_checks: stage12Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3145,6 +3209,161 @@ export function auditHardwareRealizerReceipt(bundle) {
   };
 }
 
+const FLEET_SOURCE_CHANNELS = new Set([
+  "gdrive_mailbox",
+  "gsheets_queue",
+  "gcalendar_event",
+  "gdocs_directive",
+  "gmail_inbox",
+  "http_daemon",
+  "local_file",
+]);
+const FLEET_TASK_KINDS = new Set([
+  "vlkc_step",
+  "sheaf_audit",
+  "verilog_synth",
+  "gcpu_hop",
+  "agent_build",
+  "status_sync",
+  "custom_directive",
+]);
+const FLEET_TASK_STATUSES = new Set(["EXECUTED", "DEDUPLICATED", "REFUSED"]);
+const FLEET_SINK_STATUSES = new Set(["SYNCED", "SKIPPED", "FAILED"]);
+
+export function auditFleetDispatchReceipt(bundle) {
+  const expectedKeys = [
+    "fleet_id",
+    "receipt_digest",
+    "schema",
+    "sink_channels",
+    "sink_receipts",
+    "source_channels",
+    "task_results",
+    "tasks_deduplicated",
+    "tasks_executed",
+    "tasks_ingested",
+    "tasks_refused",
+    "tick_seq",
+    "wal_entry_count",
+    "wal_head_digest",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("FleetDispatchReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.fleet-dispatch.v1") {
+    throw new AuditError("Invalid FleetDispatchReceipt schema");
+  }
+  if (typeof bundle.fleet_id !== "string" || !bundle.fleet_id.trim()) {
+    throw new AuditError("FleetDispatchReceipt fleet_id must be non-empty string");
+  }
+
+  const tickSeq = reqStage11IntJs(bundle.tick_seq, "tick_seq", 0);
+  const tasksIngested = reqStage11IntJs(bundle.tasks_ingested, "tasks_ingested", 0);
+  const tasksDeduplicated = reqStage11IntJs(bundle.tasks_deduplicated, "tasks_deduplicated", 0);
+  const tasksExecuted = reqStage11IntJs(bundle.tasks_executed, "tasks_executed", 0);
+  const tasksRefused = reqStage11IntJs(bundle.tasks_refused, "tasks_refused", 0);
+  const walEntryCount = reqStage11IntJs(bundle.wal_entry_count, "wal_entry_count", 0);
+
+  requireSha256HexJs(bundle.wal_head_digest, "wal_head_digest");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  for (const chField of ["source_channels", "sink_channels"]) {
+    const chList = bundle[chField];
+    if (!Array.isArray(chList) || !chList.every((x) => typeof x === "string" && x.trim())) {
+      throw new AuditError(`FleetDispatchReceipt ${chField} must be array of non-empty strings`);
+    }
+    const sorted = [...chList].sort(compareCodePoints);
+    if (!chList.every((v, i) => v === sorted[i])) {
+      throw new AuditError(`FleetDispatchReceipt ${chField} must be sorted`);
+    }
+  }
+
+  const taskResults = bundle.task_results;
+  if (!Array.isArray(taskResults)) {
+    throw new AuditError("FleetDispatchReceipt task_results must be array");
+  }
+  const trKeys = ["kind", "output_digest", "source_channel", "status", "task_id"];
+  let cntExec = 0;
+  let cntDedup = 0;
+  let cntRef = 0;
+  for (let i = 0; i < taskResults.length; i++) {
+    const tr = taskResults[i];
+    if (!hasExactKeysJs(tr, trKeys)) {
+      throw new AuditError(`FleetDispatchReceipt task_results[${i}] invalid keys`);
+    }
+    if (typeof tr.task_id !== "string" || !tr.task_id.trim()) {
+      throw new AuditError(`task_results[${i}].task_id must be non-empty string`);
+    }
+    if (typeof tr.source_channel !== "string" || !FLEET_SOURCE_CHANNELS.has(tr.source_channel)) {
+      throw new AuditError(`task_results[${i}].source_channel invalid: ${tr.source_channel}`);
+    }
+    if (typeof tr.kind !== "string" || !FLEET_TASK_KINDS.has(tr.kind)) {
+      throw new AuditError(`task_results[${i}].kind invalid: ${tr.kind}`);
+    }
+    if (typeof tr.status !== "string" || !FLEET_TASK_STATUSES.has(tr.status)) {
+      throw new AuditError(`task_results[${i}].status invalid: ${tr.status}`);
+    }
+    requireSha256HexJs(tr.output_digest, `task_results[${i}].output_digest`);
+    if (tr.status === "EXECUTED") cntExec++;
+    else if (tr.status === "DEDUPLICATED") cntDedup++;
+    else cntRef++;
+  }
+
+  if (cntExec !== tasksExecuted) {
+    throw new AuditError(`tasks_executed mismatch: declared ${tasksExecuted} !== counted ${cntExec}`);
+  }
+  if (cntDedup !== tasksDeduplicated) {
+    throw new AuditError(`tasks_deduplicated mismatch: declared ${tasksDeduplicated} !== counted ${cntDedup}`);
+  }
+  if (cntRef !== tasksRefused) {
+    throw new AuditError(`tasks_refused mismatch: declared ${tasksRefused} !== counted ${cntRef}`);
+  }
+  if (tasksIngested !== taskResults.length) {
+    throw new AuditError(`tasks_ingested mismatch: declared ${tasksIngested} !== task_results.length ${taskResults.length}`);
+  }
+
+  const sinkReceipts = bundle.sink_receipts;
+  if (!Array.isArray(sinkReceipts)) {
+    throw new AuditError("FleetDispatchReceipt sink_receipts must be array");
+  }
+  const srKeys = ["content_sha256", "sink_channel", "status", "target_ref"];
+  for (let i = 0; i < sinkReceipts.length; i++) {
+    const sr = sinkReceipts[i];
+    if (!hasExactKeysJs(sr, srKeys)) {
+      throw new AuditError(`FleetDispatchReceipt sink_receipts[${i}] invalid keys`);
+    }
+    if (typeof sr.sink_channel !== "string" || !sr.sink_channel.trim()) {
+      throw new AuditError(`sink_receipts[${i}].sink_channel must be non-empty string`);
+    }
+    if (typeof sr.target_ref !== "string") {
+      throw new AuditError(`sink_receipts[${i}].target_ref must be string`);
+    }
+    if (typeof sr.status !== "string" || !FLEET_SINK_STATUSES.has(sr.status)) {
+      throw new AuditError(`sink_receipts[${i}].status invalid: ${sr.status}`);
+    }
+    requireSha256HexJs(sr.content_sha256, `sink_receipts[${i}].content_sha256`);
+  }
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.fleet-dispatch.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("FleetDispatchReceipt receipt_digest mismatch");
+  }
+  return {
+    fleet_id: bundle.fleet_id,
+    receipt_digest: expRdg,
+    sink_receipts_count: sinkReceipts.length,
+    status: "PASS",
+    tasks_deduplicated: tasksDeduplicated,
+    tasks_executed: tasksExecuted,
+    tasks_ingested: tasksIngested,
+    tasks_refused: tasksRefused,
+    tick_seq: tickSeq,
+    wal_entry_count: walEntryCount,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -3181,6 +3400,8 @@ export function auditAnyBundle(bundle) {
       return auditWorkspaceCoherenceReceipt(bundle);
     case "vl.hardware-realizer.v1":
       return auditHardwareRealizerReceipt(bundle);
+    case "vl.fleet-dispatch.v1":
+      return auditFleetDispatchReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

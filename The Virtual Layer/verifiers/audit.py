@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` (11 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 12 `vl.fleet-dispatch.v1` (18 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -2477,6 +2477,150 @@ def audit_hardware_realizer_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
 
 
 # ============================================================================
+# 7E. Stage 12 Standalone Auditor (`vl.fleet-dispatch.v1`)
+# ============================================================================
+
+_FLEET_SOURCE_CHANNELS: frozenset[str] = frozenset(
+    {
+        "gdrive_mailbox",
+        "gsheets_queue",
+        "gcalendar_event",
+        "gdocs_directive",
+        "gmail_inbox",
+        "http_daemon",
+        "local_file",
+    }
+)
+_FLEET_TASK_KINDS: frozenset[str] = frozenset(
+    {
+        "vlkc_step",
+        "sheaf_audit",
+        "verilog_synth",
+        "gcpu_hop",
+        "agent_build",
+        "status_sync",
+        "custom_directive",
+    }
+)
+_FLEET_TASK_STATUSES: frozenset[str] = frozenset({"EXECUTED", "DEDUPLICATED", "REFUSED"})
+_FLEET_SINK_STATUSES: frozenset[str] = frozenset({"SYNCED", "SKIPPED", "FAILED"})
+
+
+def audit_fleet_dispatch_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.fleet-dispatch.v1`: deterministic continuous fleet dispatch receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("FleetDispatchReceipt must be a JSON object.")
+    expected_keys = {
+        "fleet_id",
+        "receipt_digest",
+        "schema",
+        "sink_channels",
+        "sink_receipts",
+        "source_channels",
+        "task_results",
+        "tasks_deduplicated",
+        "tasks_executed",
+        "tasks_ingested",
+        "tasks_refused",
+        "tick_seq",
+        "wal_entry_count",
+        "wal_head_digest",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("FleetDispatchReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.fleet-dispatch.v1":
+        raise AuditError("Invalid FleetDispatchReceipt schema.")
+    fleet_id = bundle["fleet_id"]
+    if type(fleet_id) is not str or not fleet_id.strip():
+        raise AuditError("FleetDispatchReceipt fleet_id must be a non-empty string.")
+
+    tick_seq = _req_stage11_int(bundle["tick_seq"], "tick_seq", lo=0)
+    tasks_ingested = _req_stage11_int(bundle["tasks_ingested"], "tasks_ingested", lo=0)
+    tasks_deduplicated = _req_stage11_int(bundle["tasks_deduplicated"], "tasks_deduplicated", lo=0)
+    tasks_executed = _req_stage11_int(bundle["tasks_executed"], "tasks_executed", lo=0)
+    tasks_refused = _req_stage11_int(bundle["tasks_refused"], "tasks_refused", lo=0)
+    wal_entry_count = _req_stage11_int(bundle["wal_entry_count"], "wal_entry_count", lo=0)
+
+    _require_sha256_hex(bundle["wal_head_digest"], "wal_head_digest")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    for ch_field in ("source_channels", "sink_channels"):
+        ch_list = bundle[ch_field]
+        if not isinstance(ch_list, list) or not all(type(x) is str and x.strip() for x in ch_list):
+            raise AuditError(f"FleetDispatchReceipt {ch_field} must be a list of non-empty strings.")
+        if ch_list != sorted(ch_list):
+            raise AuditError(f"FleetDispatchReceipt {ch_field} must be sorted.")
+
+    task_results = bundle["task_results"]
+    if not isinstance(task_results, list):
+        raise AuditError("FleetDispatchReceipt task_results must be a list.")
+    tr_keys = {"kind", "output_digest", "source_channel", "status", "task_id"}
+    cnt_exec = 0
+    cnt_dedup = 0
+    cnt_ref = 0
+    for idx, tr in enumerate(task_results):
+        if not isinstance(tr, Mapping) or set(tr.keys()) != tr_keys:
+            raise AuditError(f"FleetDispatchReceipt task_results[{idx}] invalid keys.")
+        if type(tr["task_id"]) is not str or not tr["task_id"].strip():
+            raise AuditError(f"task_results[{idx}].task_id must be a non-empty string.")
+        if type(tr["source_channel"]) is not str or tr["source_channel"] not in _FLEET_SOURCE_CHANNELS:
+            raise AuditError(f"task_results[{idx}].source_channel invalid: {tr['source_channel']!r}.")
+        if type(tr["kind"]) is not str or tr["kind"] not in _FLEET_TASK_KINDS:
+            raise AuditError(f"task_results[{idx}].kind invalid: {tr['kind']!r}.")
+        st = tr["status"]
+        if type(st) is not str or st not in _FLEET_TASK_STATUSES:
+            raise AuditError(f"task_results[{idx}].status invalid: {st!r}.")
+        _require_sha256_hex(tr["output_digest"], f"task_results[{idx}].output_digest")
+        if st == "EXECUTED":
+            cnt_exec += 1
+        elif st == "DEDUPLICATED":
+            cnt_dedup += 1
+        else:
+            cnt_ref += 1
+
+    if cnt_exec != tasks_executed:
+        raise AuditError(f"tasks_executed mismatch: declared {tasks_executed} != counted {cnt_exec}.")
+    if cnt_dedup != tasks_deduplicated:
+        raise AuditError(f"tasks_deduplicated mismatch: declared {tasks_deduplicated} != counted {cnt_dedup}.")
+    if cnt_ref != tasks_refused:
+        raise AuditError(f"tasks_refused mismatch: declared {tasks_refused} != counted {cnt_ref}.")
+    if tasks_ingested != len(task_results):
+        raise AuditError(f"tasks_ingested mismatch: declared {tasks_ingested} != len(task_results) {len(task_results)}.")
+
+    sink_receipts = bundle["sink_receipts"]
+    if not isinstance(sink_receipts, list):
+        raise AuditError("FleetDispatchReceipt sink_receipts must be a list.")
+    sr_keys = {"content_sha256", "sink_channel", "status", "target_ref"}
+    for idx, sr in enumerate(sink_receipts):
+        if not isinstance(sr, Mapping) or set(sr.keys()) != sr_keys:
+            raise AuditError(f"FleetDispatchReceipt sink_receipts[{idx}] invalid keys.")
+        if type(sr["sink_channel"]) is not str or not sr["sink_channel"].strip():
+            raise AuditError(f"sink_receipts[{idx}].sink_channel must be a non-empty string.")
+        if type(sr["target_ref"]) is not str:
+            raise AuditError(f"sink_receipts[{idx}].target_ref must be a string.")
+        if type(sr["status"]) is not str or sr["status"] not in _FLEET_SINK_STATUSES:
+            raise AuditError(f"sink_receipts[{idx}].status invalid: {sr['status']!r}.")
+        _require_sha256_hex(sr["content_sha256"], f"sink_receipts[{idx}].content_sha256")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.fleet-dispatch.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("FleetDispatchReceipt receipt_digest mismatch.")
+    return {
+        "fleet_id": fleet_id,
+        "receipt_digest": exp_rdg,
+        "sink_receipts_count": len(sink_receipts),
+        "status": "PASS",
+        "tasks_deduplicated": tasks_deduplicated,
+        "tasks_executed": tasks_executed,
+        "tasks_ingested": tasks_ingested,
+        "tasks_refused": tasks_refused,
+        "tick_seq": tick_seq,
+        "wal_entry_count": wal_entry_count,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -2919,9 +3063,68 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.hardware-realizer.v1 unexpectedly accepted!")
 
+    # Stage 12 selftest: `vl.fleet-dispatch.v1` positive + negative forgery controls
+    stage12_checks = 0
+    fd_body: dict[str, Any] = {
+        "fleet_id": "selftest-fleet",
+        "schema": "vl.fleet-dispatch.v1",
+        "sink_channels": ["local_status"],
+        "sink_receipts": [
+            {
+                "content_sha256": "a" * 64,
+                "sink_channel": "local_status",
+                "status": "SYNCED",
+                "target_ref": "fleet_status.json",
+            }
+        ],
+        "source_channels": ["http_daemon", "local_file"],
+        "task_results": [
+            {
+                "kind": "status_sync",
+                "output_digest": "b" * 64,
+                "source_channel": "http_daemon",
+                "status": "EXECUTED",
+                "task_id": "t-001",
+            },
+            {
+                "kind": "status_sync",
+                "output_digest": "b" * 64,
+                "source_channel": "http_daemon",
+                "status": "DEDUPLICATED",
+                "task_id": "t-002",
+            },
+        ],
+        "tasks_deduplicated": 1,
+        "tasks_executed": 1,
+        "tasks_ingested": 2,
+        "tasks_refused": 0,
+        "tick_seq": 1,
+        "wal_entry_count": 1,
+        "wal_head_digest": "c" * 64,
+    }
+    fd_ok = {**fd_body, "receipt_digest": domain_digest("vl.fleet-dispatch.v1", fd_body)}
+    assert audit_fleet_dispatch_receipt(fd_ok)["status"] == "PASS"
+    stage12_checks += 1
+    for bad_fd in (
+        {**fd_ok, "receipt_digest": "0" * 64},
+        {**fd_ok, "tasks_executed": 2},
+        {**fd_ok, "tasks_ingested": 1},
+        {**fd_ok, "wal_head_digest": "not-a-hex64"},
+        {**fd_ok, "source_channels": ["local_file", "http_daemon"]},
+        {**fd_ok, "task_results": [{**fd_body["task_results"][0], "status": "BOGUS"}, fd_body["task_results"][1]]},
+        {**fd_ok, "sink_receipts": [{**fd_body["sink_receipts"][0], "status": "BOGUS"}]},
+    ):
+        try:
+            audit_fleet_dispatch_receipt(bad_fd)
+        except AuditError:
+            stage12_checks += 1
+        else:
+            raise AuditError("Forged vl.fleet-dispatch.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
+        "stage12_checks": stage12_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -2974,6 +3177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_workspace_coherence_receipt(bundle)
         elif schema == "vl.hardware-realizer.v1":
             res = audit_hardware_realizer_receipt(bundle)
+        elif schema == "vl.fleet-dispatch.v1":
+            res = audit_fleet_dispatch_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

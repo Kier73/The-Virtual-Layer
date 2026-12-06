@@ -159,6 +159,8 @@ class VLDaemonRuntime:
         self._nav_lock_path = self.data_dir / ".raw_navigator_head.lock"
         self._raw_navigator: Any | None = None
         self._raw_navigator_digest: str | None = None
+        self._fleet_lock = threading.RLock()
+        self._fleet_engine: Any | None = None
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -695,6 +697,84 @@ class VLDaemonRuntime:
     def scan_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self.router.route({"kind": "stream_vision", "payload": dict(payload)}).to_dict()
 
+    # --- Stage 12: Continuous Autonomous Fleet Control Plane (lazy-imported `vl.fleet`) ---
+
+    def _get_fleet_engine(self) -> Any:
+        if self._fleet_engine is None:
+            from vl.fleet import ContinuousFleetEngine
+
+            self._fleet_engine = ContinuousFleetEngine(
+                fleet_id=f"vl-daemon:{self.data_dir.name or 'default'}",
+                wal_path=self.data_dir / "fleet_wal.jsonl",
+            )
+        return self._fleet_engine
+
+    def fleet_status(self) -> dict[str, Any]:
+        with self._fleet_lock:
+            return dict(self._get_fleet_engine().status_snapshot())
+
+    def fleet_submit_task(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("fleet_submit_task requires a JSON object.")
+        from vl.fleet import FleetTask, validate_fleet_task
+
+        task_id = payload.get("task_id")
+        if type(task_id) is not str or not task_id.strip():
+            raise VLRouterError("fleet_submit_task requires non-empty string 'task_id'.")
+        source_channel = payload.get("source_channel", "http_daemon")
+        if type(source_channel) is not str or not source_channel.strip():
+            raise VLRouterError("fleet_submit_task 'source_channel' must be a non-empty string.")
+        kind = payload.get("kind")
+        if type(kind) is not str or not kind.strip():
+            raise VLRouterError("fleet_submit_task requires non-empty string 'kind'.")
+        idempotency_key = payload.get("idempotency_key")
+        if type(idempotency_key) is not str or not idempotency_key.strip():
+            raise VLRouterError("fleet_submit_task requires non-empty string 'idempotency_key'.")
+        task_payload = payload.get("payload", {})
+        if not isinstance(task_payload, Mapping):
+            raise VLRouterError("fleet_submit_task 'payload' must be a JSON object.")
+        priority = payload.get("priority", 50)
+        if type(priority) is not int:
+            raise VLRouterError("fleet_submit_task 'priority' must be an integer (not bool).")
+        created_utc = payload.get("created_utc", "")
+        if type(created_utc) is not str:
+            raise VLRouterError("fleet_submit_task 'created_utc' must be a string.")
+
+        task = FleetTask(
+            task_id=task_id,
+            source_channel=source_channel,
+            kind=kind,
+            payload=dict(task_payload),
+            idempotency_key=idempotency_key,
+            priority=priority,
+            created_utc=created_utc,
+        )
+        validate_fleet_task(task)
+        with self._fleet_lock:
+            engine = self._get_fleet_engine()
+            engine.submit_task(task)
+            snap = engine.status_snapshot()
+        return {
+            "accepted": True,
+            "idempotency_key": task.idempotency_key,
+            "kind": task.kind,
+            "pending_count": int(snap["pending_count"]),
+            "source_channel": task.source_channel,
+            "task_id": task.task_id,
+        }
+
+    def fleet_tick(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if payload is not None and not isinstance(payload, Mapping):
+            raise VLRouterError("fleet_tick body must be a JSON object.")
+        from vl.fleet import verify_fleet_dispatch_receipt
+
+        with self._fleet_lock:
+            receipt = self._get_fleet_engine().tick()
+        ok, errs = verify_fleet_dispatch_receipt(receipt)
+        if not ok:
+            raise AuthorityRefusedError(f"Fleet dispatch receipt verification failed: {errs}")
+        return dict(receipt)
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -912,6 +992,8 @@ class VLDaemonHTTPServer:
                         off = int((qs.get("offset") or ["0"])[0])
                         ln = int((qs.get("length") or ["0"])[0])
                         self._send_json(200, rt.read_external_window(sid, off, ln))
+                    elif path == "/v1/fleet/status":
+                        self._send_json(200, rt.fleet_status())
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
@@ -957,6 +1039,10 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.scan_stream(body))
                     elif path == "/v1/audit":
                         self._send_json(200, rt.audit_bundle(body))
+                    elif path == "/v1/fleet/tasks":
+                        self._send_json(200, rt.fleet_submit_task(body))
+                    elif path == "/v1/fleet/tick":
+                        self._send_json(200, rt.fleet_tick(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
@@ -1201,3 +1287,12 @@ class VLDaemonClient:
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/audit", bundle)
+
+    def fleet_status(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/fleet/status")
+
+    def fleet_submit_task(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/fleet/tasks", payload)
+
+    def fleet_tick(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._req("POST", "/v1/fleet/tick", {} if payload is None else payload)

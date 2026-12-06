@@ -1,0 +1,61 @@
+"""Stage 12 Pillar 2 — Omnichannel Workspace, Calendar, Docs, Local & Agent-Spawner I/O."""
+
+from adapters.fleet_io.agent_spawner import (
+    AntigravityConversationSpawner,
+    LocalSubprocessSpawner,
+    validate_loopback_address,
+)
+from adapters.fleet_io.runner import (
+    build_default_engine,
+    main as runner_main,
+    run_continuous_loop,
+    run_fleet_tick,
+)
+from adapters.fleet_io.workspace_io import (
+    DEFAULT_GCPU_FOLDER_ID,
+    DEFAULT_GCPU_MAILBOX_FOLDER_ID,
+    DEFAULT_GCPU_REGISTRY_ID,
+    CalendarScheduleIngress,
+    DocsDirectiveIngress,
+    DriveMailboxIngress,
+    DriveReceiptSink,
+    GmailIngress,
+    GoogleDocStatusSink,
+    LocalQueueIngress,
+    LocalStatusSink,
+    SheetsQueueIngress,
+    create_fleet_status_doc,
+    parse_vl_task_directives,
+    render_fleet_status_markdown,
+    validate_a1_range,
+    validate_calendar_id,
+    validate_workspace_id,
+)
+
+__all__ = [
+    "AntigravityConversationSpawner",
+    "CalendarScheduleIngress",
+    "DEFAULT_GCPU_FOLDER_ID",
+    "DEFAULT_GCPU_MAILBOX_FOLDER_ID",
+    "DEFAULT_GCPU_REGISTRY_ID",
+    "DocsDirectiveIngress",
+    "DriveMailboxIngress",
+    "DriveReceiptSink",
+    "GmailIngress",
+    "GoogleDocStatusSink",
+    "LocalQueueIngress",
+    "LocalStatusSink",
+    "LocalSubprocessSpawner",
+    "SheetsQueueIngress",
+    "build_default_engine",
+    "create_fleet_status_doc",
+    "parse_vl_task_directives",
+    "render_fleet_status_markdown",
+    "run_continuous_loop",
+    "run_fleet_tick",
+    "runner_main",
+    "validate_a1_range",
+    "validate_calendar_id",
+    "validate_loopback_address",
+    "validate_workspace_id",
+]
