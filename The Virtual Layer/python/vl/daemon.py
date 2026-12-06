@@ -13,7 +13,9 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +37,7 @@ from typing import Any
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
 from vl.canonical import CanonicalError, domain_digest, parse_strict_json
-from vl.capsule import CapsuleError
+from vl.capsule import CapsuleError, decode_vlkc_binary
 from vl.external_bus import (
     ActivePathComputeFabric,
     DEFAULT_ALLOWED_HOSTS,
@@ -58,6 +60,248 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 _ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_MESH_ADDRESS_SPACE_SIZE: int = 16_777_216
+_MESH_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9._:@/-]{1,128}\Z")
+_MESH_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_MESH_ALLOWED_SUBSTRATES: frozenset[str] = frozenset(
+    {
+        "browser_wasm",
+        "node_wasm",
+        "rust_native",
+        "python_exact",
+        "wsl2_loopback",
+        "gpu_cuda",
+        "gcpu_drive",
+        "remote_peer",
+    }
+)
+
+
+class MeshVerificationError(ValueError):
+    """Raised when a mesh worker submits tampered or mismatched VLKC output (HTTP 422)."""
+
+    def __init__(self, message: str, detail: Mapping[str, Any]) -> None:
+        super().__init__(message)
+        self.detail: dict[str, Any] = dict(detail)
+
+
+def _validate_mesh_id(val: Any, label: str) -> str:
+    if type(val) is not str or _MESH_SAFE_ID_RE.fullmatch(val) is None or ".." in val:
+        raise VLRouterError(f"{label} must be a safe non-empty ASCII identifier (1..128 chars, no '..').")
+    return val
+
+
+class MeshBroker:
+    """Thread-safe zero-trust heterogeneous compute mesh broker for Stage 14 (`FAB-16M`)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._nodes: dict[str, dict[str, Any]] = {}
+        self._pending: deque[str] = deque()
+        self._slices: dict[str, dict[str, Any]] = {}
+        self._verified_slices: int = 0
+        self._refused_slices: int = 0
+
+    def register(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("mesh register requires a JSON object.")
+        node_id = _validate_mesh_id(payload.get("node_id"), "node_id")
+        substrate = payload.get("substrate")
+        if type(substrate) is not str or substrate not in _MESH_ALLOWED_SUBSTRATES:
+            raise VLRouterError(
+                f"Invalid mesh substrate {substrate!r}; expected one of {sorted(_MESH_ALLOWED_SUBSTRATES)}."
+            )
+        raw_caps = payload.get("capabilities", [])
+        if (
+            isinstance(raw_caps, (str, bytes))
+            or not isinstance(raw_caps, list)
+            or any(type(c) is not str or not c.strip() for c in raw_caps)
+        ):
+            raise VLRouterError("capabilities must be a list of non-empty strings.")
+        caps = sorted(set(raw_caps))
+        with self._lock:
+            prev = self._nodes.get(node_id)
+            record = {
+                "capabilities": caps,
+                "node_id": node_id,
+                "registered_at": round(time.time(), 3),
+                "slices_refused": int(prev["slices_refused"]) if prev else 0,
+                "slices_verified": int(prev["slices_verified"]) if prev else 0,
+                "substrate": substrate,
+            }
+            self._nodes[node_id] = record
+            return {
+                "node": dict(record),
+                "registered": True,
+                "registered_nodes": len(self._nodes),
+            }
+
+    def enqueue(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("mesh enqueue requires a JSON object.")
+        slice_id = _validate_mesh_id(payload.get("slice_id"), "slice_id")
+        locus_id = payload.get("locus_id")
+        if isinstance(locus_id, bool) or not isinstance(locus_id, int) or not (0 <= locus_id < _MESH_ADDRESS_SPACE_SIZE):
+            raise VLRouterError(f"locus_id must be an integer in [0, {_MESH_ADDRESS_SPACE_SIZE - 1}].")
+        delta_steps = payload.get("delta_steps")
+        if isinstance(delta_steps, bool) or not isinstance(delta_steps, int) or not (1 <= delta_steps < (1 << 63)):
+            raise VLRouterError("delta_steps must be an integer >= 1 (int64).")
+        vlkc_wire_b64 = payload.get("vlkc_wire_b64")
+        if type(vlkc_wire_b64) is not str or not vlkc_wire_b64.strip():
+            raise VLRouterError("vlkc_wire_b64 must be a non-empty base64 string.")
+        try:
+            raw_wire = base64.b64decode(vlkc_wire_b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise VLRouterError(f"Invalid base64 vlkc_wire_b64: {exc}") from exc
+        decoded = decode_vlkc_binary(raw_wire)
+        wire_sha = str(decoded["wire_sha256"])
+        norm_b64 = base64.b64encode(raw_wire).decode("ascii")
+        with self._lock:
+            if slice_id in self._slices:
+                raise VLRouterError(f"Duplicate mesh slice_id {slice_id!r}.")
+            self._slices[slice_id] = {
+                "claimed_by": None,
+                "delta_steps": delta_steps,
+                "locus_id": locus_id,
+                "output_wire_b64": None,
+                "output_wire_sha256": None,
+                "slice_id": slice_id,
+                "status": "PENDING",
+                "substrate": str(decoded["substrate"]),
+                "verified": False,
+                "vlkc_wire_b64": norm_b64,
+                "vlkc_wire_bytes": raw_wire,
+                "vlkc_wire_sha256": wire_sha,
+            }
+            self._pending.append(slice_id)
+            return {
+                "delta_steps": delta_steps,
+                "enqueued": True,
+                "locus_id": locus_id,
+                "pending_slices": len(self._pending),
+                "slice_id": slice_id,
+                "vlkc_wire_sha256": wire_sha,
+            }
+
+    def claim(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("mesh claim requires a JSON object.")
+        node_id = _validate_mesh_id(payload.get("node_id"), "node_id")
+        with self._lock:
+            if node_id not in self._nodes:
+                raise VLRouterError(f"Unregistered mesh node_id {node_id!r}.")
+            while self._pending:
+                sid = self._pending.popleft()
+                rec = self._slices.get(sid)
+                if rec is not None and rec["status"] == "PENDING":
+                    rec["status"] = "CLAIMED"
+                    rec["claimed_by"] = node_id
+                    return {
+                        "slice": {
+                            "delta_steps": rec["delta_steps"],
+                            "locus_id": rec["locus_id"],
+                            "slice_id": rec["slice_id"],
+                            "vlkc_wire_b64": rec["vlkc_wire_b64"],
+                            "vlkc_wire_sha256": rec["vlkc_wire_sha256"],
+                        }
+                    }
+            return {"slice": None}
+
+    def submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("mesh submit requires a JSON object.")
+        node_id = _validate_mesh_id(payload.get("node_id"), "node_id")
+        slice_id = _validate_mesh_id(payload.get("slice_id"), "slice_id")
+        output_wire_b64 = payload.get("output_wire_b64")
+        output_wire_sha256 = payload.get("output_wire_sha256")
+        if type(output_wire_b64) is not str:
+            raise VLRouterError("output_wire_b64 must be a string.")
+        if type(output_wire_sha256) is not str:
+            raise VLRouterError("output_wire_sha256 must be a string.")
+
+        with self._lock:
+            if node_id not in self._nodes:
+                raise VLRouterError(f"Unregistered mesh node_id {node_id!r}.")
+            rec = self._slices.get(slice_id)
+            if rec is None:
+                raise VLRouterError(f"Unknown mesh slice_id {slice_id!r}.")
+            if rec["status"] == "VERIFIED":
+                raise VLRouterError(f"Mesh slice_id {slice_id!r} is already verified.")
+            orig_wire: bytes = rec["vlkc_wire_bytes"]
+            delta_steps: int = int(rec["delta_steps"])
+            locus_id: int = int(rec["locus_id"])
+
+        # Zero-trust independent verification outside the lock (CPU-bound Rust/Python exact step)
+        expected_wire, expected_sha = BRIDGE.capsule_step_binary(orig_wire, delta_steps, force_python=False)
+
+        sub_wire: bytes | None = None
+        decode_ok = True
+        try:
+            sub_wire = base64.b64decode(output_wire_b64.encode("ascii"), validate=True)
+        except Exception:
+            decode_ok = False
+
+        sha_format_ok = _MESH_HEX64_RE.fullmatch(output_wire_sha256) is not None
+        actual_sub_sha = hashlib.sha256(sub_wire).hexdigest() if (decode_ok and sub_wire is not None) else ""
+        is_bit_identical = (
+            decode_ok
+            and sub_wire is not None
+            and sha_format_ok
+            and sub_wire == expected_wire
+            and hmac.compare_digest(actual_sub_sha, expected_sha)
+            and hmac.compare_digest(output_wire_sha256, expected_sha)
+        )
+
+        with self._lock:
+            node = self._nodes[node_id]
+            rec = self._slices[slice_id]
+            if not is_bit_identical:
+                self._refused_slices += 1
+                node["slices_refused"] = int(node["slices_refused"]) + 1
+                rec["status"] = "REFUSED"
+                rec["verified"] = False
+                detail = {
+                    "error": "Zero-trust VLKC verification failed: submitted output does not match independent daemon step.",
+                    "expected_wire_sha256": expected_sha,
+                    "locus_id": locus_id,
+                    "node_id": node_id,
+                    "slice_id": slice_id,
+                    "status": "REFUSED",
+                    "submitted_wire_sha256": output_wire_sha256,
+                    "verified": False,
+                }
+                raise MeshVerificationError(detail["error"], detail)
+
+            if rec["status"] != "VERIFIED":
+                self._verified_slices += 1
+                node["slices_verified"] = int(node["slices_verified"]) + 1
+            rec["status"] = "VERIFIED"
+            rec["verified"] = True
+            rec["claimed_by"] = node_id
+            rec["output_wire_b64"] = base64.b64encode(expected_wire).decode("ascii")
+            rec["output_wire_sha256"] = expected_sha
+            return {
+                "expected_wire_sha256": expected_sha,
+                "locus_id": locus_id,
+                "node_id": node_id,
+                "slice_id": slice_id,
+                "status": "VERIFIED",
+                "submitted_wire_sha256": output_wire_sha256,
+                "verified": True,
+            }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            active_loci = sorted({int(s["locus_id"]) for s in self._slices.values()})
+            nodes = [dict(self._nodes[k]) for k in sorted(self._nodes.keys())]
+            return {
+                "active_loci": active_loci,
+                "nodes": nodes,
+                "pending_slices": len(self._pending),
+                "refused_slices": self._refused_slices,
+                "registered_nodes": len(self._nodes),
+                "verified_slices": self._verified_slices,
+            }
 
 
 def _validate_auth_token(auth_token: str | None) -> str | None:
@@ -161,6 +405,7 @@ class VLDaemonRuntime:
         self._raw_navigator_digest: str | None = None
         self._fleet_lock = threading.RLock()
         self._fleet_engine: Any | None = None
+        self.mesh_broker = MeshBroker()
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -775,6 +1020,23 @@ class VLDaemonRuntime:
             raise AuthorityRefusedError(f"Fleet dispatch receipt verification failed: {errs}")
         return dict(receipt)
 
+    # --- Stage 14: Zero-Trust Heterogeneous Mesh Broker (`/v1/mesh/*`) ---
+
+    def mesh_register(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.mesh_broker.register(payload)
+
+    def mesh_enqueue(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.mesh_broker.enqueue(payload)
+
+    def mesh_claim(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.mesh_broker.claim(payload)
+
+    def mesh_submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.mesh_broker.submit(payload)
+
+    def mesh_status(self) -> dict[str, Any]:
+        return self.mesh_broker.status()
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -966,6 +1228,28 @@ class VLDaemonHTTPServer:
                             self._send_json(404, {"error": "vl_browser_runtime.mjs not found."})
                         else:
                             self._send_bytes(200, js_p.read_bytes(), "application/javascript; charset=utf-8")
+                    elif path == "/web/mesh_node.html":
+                        html_p = WORKSPACE_ROOT / "web" / "mesh_node.html"
+                        if not html_p.is_file():
+                            self._send_json(404, {"error": "mesh_node.html not found."})
+                        else:
+                            self._send_bytes(
+                                200,
+                                html_p.read_bytes(),
+                                "text/html; charset=utf-8",
+                                extra_headers={
+                                    "Content-Security-Policy": (
+                                        "default-src 'self' 'unsafe-inline'; "
+                                        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"
+                                    )
+                                },
+                            )
+                    elif path == "/web/vl_worker_node.mjs":
+                        js_p = WORKSPACE_ROOT / "web" / "vl_worker_node.mjs"
+                        if not js_p.is_file():
+                            self._send_json(404, {"error": "vl_worker_node.mjs not found."})
+                        else:
+                            self._send_bytes(200, js_p.read_bytes(), "application/javascript; charset=utf-8")
                     elif path == "/web/vl_wasm.wasm":
                         wasm_p = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
                         if not wasm_p.is_file():
@@ -994,6 +1278,8 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.read_external_window(sid, off, ln))
                     elif path == "/v1/fleet/status":
                         self._send_json(200, rt.fleet_status())
+                    elif path == "/v1/mesh/status":
+                        self._send_json(200, rt.mesh_status())
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
@@ -1043,8 +1329,18 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.fleet_submit_task(body))
                     elif path == "/v1/fleet/tick":
                         self._send_json(200, rt.fleet_tick(body))
+                    elif path == "/v1/mesh/register":
+                        self._send_json(200, rt.mesh_register(body))
+                    elif path == "/v1/mesh/enqueue":
+                        self._send_json(200, rt.mesh_enqueue(body))
+                    elif path == "/v1/mesh/claim":
+                        self._send_json(200, rt.mesh_claim(body))
+                    elif path == "/v1/mesh/submit":
+                        self._send_json(200, rt.mesh_submit(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
+                except MeshVerificationError as exc:
+                    self._send_json(422, exc.detail)
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
                 except (VLRouterError, CanonicalError, CapsuleError, ExternalBusError, ValueError, KeyError) as exc:
@@ -1296,3 +1592,18 @@ class VLDaemonClient:
 
     def fleet_tick(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self._req("POST", "/v1/fleet/tick", {} if payload is None else payload)
+
+    def mesh_register(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/mesh/register", payload)
+
+    def mesh_enqueue(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/mesh/enqueue", payload)
+
+    def mesh_claim(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/mesh/claim", payload)
+
+    def mesh_submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/mesh/submit", payload)
+
+    def mesh_status(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/mesh/status")

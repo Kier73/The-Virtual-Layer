@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Virtual Layer — FAB-16M Browser Compute Node (Zero-Import WASM)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f17;
+      --panel: #131a27;
+      --border: #263248;
+      --fg: #e6edf7;
+      --muted: #8fa3bf;
+      --ok: #34d399;
+      --err: #f87171;
+      --accent: #60a5fa;
+    }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.45;
+    }
+    main { max-width: 980px; margin: 0 auto; }
+    h1 { margin: 0 0 8px 0; font-size: 1.35rem; color: var(--accent); }
+    p.sub { margin: 0 0 14px 0; color: var(--muted); font-size: 0.88rem; }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 20px 0; }
+    .badge {
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--panel);
+      font-size: 0.85rem;
+    }
+    .ok { color: var(--ok); border-color: #1f6f54; }
+    .err { color: var(--err); border-color: #7f2f2f; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    input, button {
+      background: #0d1320;
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 0.85rem;
+      padding: 8px 10px;
+    }
+    button { cursor: pointer; background: #1e2d47; border-color: #3b5888; }
+    button:hover { background: #293e62; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .controls { display: flex; gap: 10px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .stat-card {
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+    }
+    .stat-label { color: var(--muted); font-size: 0.76rem; }
+    .stat-value { font-size: 1.15rem; margin-top: 4px; color: var(--fg); }
+    pre {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      max-height: 280px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>The Virtual Layer — FAB-16M Browser Compute Node</h1>
+    <p class="sub">Zero-import WebAssembly (`vl_wasm.wasm`) worker joining the 16,777,216-locus sparse VM mesh as `browser_wasm`.</p>
+    <div class="badge-row">
+      <span id="wasm-status" class="badge">Loading vl_wasm.wasm...</span>
+      <span id="wasm-imports" class="badge">Imports: pending</span>
+      <span id="wasm-bytes" class="badge">Size: pending</span>
+      <span id="mesh-status" class="badge">Mesh: disconnected</span>
+    </div>
+
+    <section>
+      <h2>1. Compute Node Connection</h2>
+      <div class="controls">
+        <label for="node-id">Node ID:</label>
+        <input id="node-id" type="text" value="browser-wasm-node" />
+        <label for="bearer-token">Bearer Token (optional):</label>
+        <input id="bearer-token" type="password" autocomplete="off" placeholder="Optional token (never logged)" />
+      </div>
+      <div class="controls">
+        <button id="btn-join" type="button" disabled>Join Mesh (Register)</button>
+        <button id="btn-step-one" type="button" disabled>Claim &amp; Execute 1 Slice</button>
+        <button id="btn-start" type="button" disabled>Start Continuous Loop</button>
+        <button id="btn-stop" type="button" disabled>Stop Loop</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Slices Claimed</div>
+          <div id="stat-claimed" class="stat-value">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Slices Verified</div>
+          <div id="stat-verified" class="stat-value">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Slices Refused</div>
+          <div id="stat-refused" class="stat-value">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Address Space</div>
+          <div id="stat-space" class="stat-value">16,777,216</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Live Slice Execution Telemetry</h2>
+      <pre id="telemetry-output">Initializing zero-import vl_wasm.wasm...</pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import {
+      ADDRESS_SPACE_SIZE,
+      MeshWorkerClient,
+      executeMeshSlice,
+      instantiateMeshWasm,
+    } from "./vl_worker_node.mjs";
+
+    const wasmStatusEl = document.getElementById("wasm-status");
+    const importsEl = document.getElementById("wasm-imports");
+    const bytesEl = document.getElementById("wasm-bytes");
+    const meshStatusEl = document.getElementById("mesh-status");
+    const nodeIdIn = document.getElementById("node-id");
+    const tokenIn = document.getElementById("bearer-token");
+    const btnJoin = document.getElementById("btn-join");
+    const btnStepOne = document.getElementById("btn-step-one");
+    const btnStart = document.getElementById("btn-start");
+    const btnStop = document.getElementById("btn-stop");
+    const statClaimedEl = document.getElementById("stat-claimed");
+    const statVerifiedEl = document.getElementById("stat-verified");
+    const statRefusedEl = document.getElementById("stat-refused");
+    const statSpaceEl = document.getElementById("stat-space");
+    const telOut = document.getElementById("telemetry-output");
+
+    statSpaceEl.textContent = ADDRESS_SPACE_SIZE.toLocaleString("en-US");
+
+    // Extract optional secret token & node config from URL hash, then clear hash immediately so token is never left in URL/history.
+    let hashToken = null;
+    let hashAutoStart = false;
+    let hashMaxSlices = Infinity;
+    if (window.location.hash && window.location.hash.length > 1) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      if (params.has("token")) {
+        hashToken = params.get("token");
+      }
+      if (params.has("node_id") && params.get("node_id").trim()) {
+        nodeIdIn.value = params.get("node_id").trim();
+      }
+      if (params.get("autostart") === "1" || params.get("autostart") === "true") {
+        hashAutoStart = true;
+      }
+      if (params.has("max_slices")) {
+        const parsedMax = Number(params.get("max_slices"));
+        if (Number.isInteger(parsedMax) && parsedMax >= 1) {
+          hashMaxSlices = parsedMax;
+        }
+      }
+      try {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_e) {
+        // Ignore history restrictions in sandboxed origins
+      }
+    }
+
+    let wasmRuntime = null;
+    let client = null;
+
+    function getActiveToken() {
+      const typed = tokenIn.value;
+      if (typed && typed.length > 0) return typed;
+      return hashToken;
+    }
+
+    function ensureClient(overrides = {}) {
+      const nodeId = (overrides.nodeId || nodeIdIn.value || "browser-wasm-node").trim();
+      const token = overrides.bearerToken !== undefined ? overrides.bearerToken : getActiveToken();
+      if (!client || client.nodeId !== nodeId || overrides.forceNew) {
+        client = new MeshWorkerClient({
+          baseUrl: overrides.baseUrl || window.location.origin,
+          bearerToken: token,
+          nodeId,
+          substrate: "browser_wasm",
+          capabilities: ["vlkc_v1", "sha256_streaming", "zero_import_wasm", "browser_ui"],
+          wasmRuntime,
+        });
+      }
+      return client;
+    }
+
+    function renderTelemetry(eventPayload) {
+      if (client) {
+        const st = client.getStats();
+        statClaimedEl.textContent = String(st.slicesClaimed);
+        statVerifiedEl.textContent = String(st.slicesVerified);
+        statRefusedEl.textContent = String(st.slicesRefused);
+        if (st.registered) {
+          meshStatusEl.textContent = st.running
+            ? `Mesh: running (${st.nodeId})`
+            : `Mesh: registered (${st.nodeId})`;
+          meshStatusEl.classList.add("ok");
+          meshStatusEl.classList.remove("err");
+        }
+      }
+      if (eventPayload !== undefined) {
+        telOut.textContent = JSON.stringify(eventPayload, null, 2);
+      }
+    }
+
+    async function boot() {
+      try {
+        wasmRuntime = await instantiateMeshWasm("./vl_wasm.wasm");
+        wasmStatusEl.textContent = "WASM Ready (0-import)";
+        wasmStatusEl.classList.add("ok");
+        importsEl.textContent = `Imports: ${wasmRuntime.importsCount}`;
+        importsEl.classList.add("ok");
+        bytesEl.textContent = `Size: ${wasmRuntime.wasmBytes} B`;
+
+        btnJoin.disabled = false;
+        btnStepOne.disabled = false;
+        btnStart.disabled = false;
+
+        const api = {
+          ready: true,
+          wasmRuntime,
+          importsCount: wasmRuntime.importsCount,
+          wasmBytes: wasmRuntime.wasmBytes,
+          executeMeshSlice: (slice) => executeMeshSlice(wasmRuntime, slice),
+          getClient: () => client,
+          async register(opts = {}) {
+            const c = ensureClient(opts);
+            const res = await c.register();
+            renderTelemetry({ event: "registered", node_id: c.nodeId, substrate: c.substrate, response: res });
+            return res;
+          },
+          async claimAndExecuteOnce(opts = {}) {
+            const c = ensureClient(opts);
+            if (!c.registered) await c.register();
+            const res = await c.claimAndExecuteOnce();
+            renderTelemetry({ event: "slice", result: res });
+            return res;
+          },
+          async runLoop(maxSlices = Infinity, opts = {}) {
+            const c = ensureClient(opts);
+            btnStart.disabled = true;
+            btnStop.disabled = false;
+            try {
+              const out = await c.runLoop(maxSlices, {
+                pollIntervalMs: opts.pollIntervalMs ?? 50,
+                idleStopCount: opts.idleStopCount ?? null,
+                onSlice: (sliceRes) => renderTelemetry({ event: "slice", result: sliceRes }),
+              });
+              renderTelemetry({ event: "loop_complete", summary: out });
+              return out;
+            } finally {
+              btnStart.disabled = false;
+              btnStop.disabled = true;
+            }
+          },
+          stop() {
+            if (client) client.stop();
+          },
+          getStatus() {
+            return {
+              ready: true,
+              importsCount: wasmRuntime.importsCount,
+              wasmBytes: wasmRuntime.wasmBytes,
+              ...(client
+                ? client.getStats()
+                : {
+                    nodeId: nodeIdIn.value.trim(),
+                    substrate: "browser_wasm",
+                    registered: false,
+                    running: false,
+                    slicesClaimed: 0,
+                    slicesExecuted: 0,
+                    slicesVerified: 0,
+                    slicesRefused: 0,
+                    lastSlice: null,
+                    lastError: null,
+                  }),
+            };
+          },
+        };
+
+        window.__VL_MESH_NODE__ = api;
+        window.__VL_MESH_NODE_READY__ = true;
+        renderTelemetry({
+          event: "wasm_ready",
+          imports: wasmRuntime.importsCount,
+          wasm_bytes: wasmRuntime.wasmBytes,
+          substrate: "browser_wasm",
+          address_space_size: ADDRESS_SPACE_SIZE,
+        });
+
+        btnJoin.addEventListener("click", async () => {
+          try {
+            await api.register({ forceNew: true });
+          } catch (err) {
+            meshStatusEl.textContent = "Mesh: error";
+            meshStatusEl.classList.add("err");
+            renderTelemetry({ event: "error", message: String(err.message || err) });
+          }
+        });
+
+        btnStepOne.addEventListener("click", async () => {
+          try {
+            await api.claimAndExecuteOnce();
+          } catch (err) {
+            renderTelemetry({ event: "error", message: String(err.message || err) });
+          }
+        });
+
+        btnStart.addEventListener("click", async () => {
+          try {
+            await api.runLoop(Infinity, { pollIntervalMs: 100 });
+          } catch (err) {
+            renderTelemetry({ event: "error", message: String(err.message || err) });
+          }
+        });
+
+        btnStop.addEventListener("click", () => {
+          api.stop();
+          btnStop.disabled = true;
+          btnStart.disabled = false;
+          renderTelemetry({ event: "stopped" });
+        });
+
+        if (hashAutoStart) {
+          await api.register({ forceNew: true });
+          const loopOpts = Number.isFinite(hashMaxSlices)
+            ? { pollIntervalMs: 25, idleStopCount: 3 }
+            : { pollIntervalMs: 100 };
+          await api.runLoop(hashMaxSlices, loopOpts);
+        }
+      } catch (err) {
+        window.__VL_MESH_NODE_ERROR__ = String(err);
+        wasmStatusEl.textContent = "WASM Init Failed";
+        wasmStatusEl.classList.add("err");
+        telOut.textContent = String(err);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

@@ -1422,12 +1422,66 @@ export function runSelftest(vectorsPath = null) {
     stage13Checks++;
   }
 
+  // Stage 14 selftest: `vl.fab16m-mesh.v1` positive + negative forgery controls
+  let stage14Checks = 0;
+  const fabBody = {
+    address_space_size: 16777216,
+    answer_digest: "b".repeat(64),
+    bit_identical: true,
+    hot_vm_count: 4,
+    max_hot_vms: 64,
+    merge_order_err_ppm: 0,
+    mesh_id: "selftest-fab16m-mesh",
+    mrl_coarse_dim: 128,
+    mrl_fine_dim: 256,
+    online_delta_applied: true,
+    query_digest: "a".repeat(64),
+    realizers_used: ["browser_wasm", "rust_native"],
+    routed_loci: [42, 1024, 16777215],
+    schema: "vl.fab16m-mesh.v1",
+    vm_steps_verified: 4000,
+  };
+  const fabOk = { ...fabBody, receipt_digest: domainDigest("vl.fab16m-mesh.v1", fabBody) };
+  if (auditFab16mMeshReceipt(fabOk).status !== "PASS") {
+    throw new AuditError("Valid vl.fab16m-mesh.v1 failed selftest");
+  }
+  stage14Checks++;
+  const forgedFab = (overrides) => {
+    const b = { ...fabBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.fab16m-mesh.v1", b) };
+  };
+  for (const badFab of [
+    { ...fabOk, receipt_digest: "0".repeat(64) },
+    forgedFab({ address_space_size: 65536 }),
+    forgedFab({ routed_loci: [] }),
+    forgedFab({ routed_loci: [1024, 42] }),
+    forgedFab({ routed_loci: [16777216] }),
+    forgedFab({ hot_vm_count: 65, max_hot_vms: 64 }),
+    forgedFab({ realizers_used: ["bogus_substrate"] }),
+    forgedFab({ realizers_used: ["rust_native", "browser_wasm"] }),
+    forgedFab({ bit_identical: false }),
+    forgedFab({ mrl_coarse_dim: 256, mrl_fine_dim: 128 }),
+    forgedFab({ merge_order_err_ppm: 1001 }),
+    forgedFab({ merge_order_err_ppm: 0.5 }),
+    forgedFab({ online_delta_applied: "yes" }),
+  ]) {
+    let rejected = false;
+    try {
+      auditFab16mMeshReceipt(badFab);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.fab16m-mesh.v1 unexpectedly accepted");
+    stage14Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
     stage11_checks: stage11Checks,
     stage12_checks: stage12Checks,
     stage13_checks: stage13Checks,
+    stage14_checks: stage14Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3510,6 +3564,129 @@ export function auditEg2FleetExpansionReceipt(bundle) {
   };
 }
 
+const FAB16M_ADDRESS_SPACE_SIZE = 16777216;
+const FAB16M_ALLOWED_REALIZERS = new Set([
+  "browser_wasm",
+  "node_wasm",
+  "rust_native",
+  "python_exact",
+  "wsl2_loopback",
+  "gpu_cuda",
+  "gcpu_drive",
+  "remote_peer",
+]);
+
+export function auditFab16mMeshReceipt(bundle) {
+  const expectedKeys = [
+    "address_space_size",
+    "answer_digest",
+    "bit_identical",
+    "hot_vm_count",
+    "max_hot_vms",
+    "merge_order_err_ppm",
+    "mesh_id",
+    "mrl_coarse_dim",
+    "mrl_fine_dim",
+    "online_delta_applied",
+    "query_digest",
+    "realizers_used",
+    "receipt_digest",
+    "routed_loci",
+    "schema",
+    "vm_steps_verified",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("Fab16mMeshReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.fab16m-mesh.v1") {
+    throw new AuditError("Invalid Fab16mMeshReceipt schema");
+  }
+  if (typeof bundle.mesh_id !== "string" || !bundle.mesh_id.trim()) {
+    throw new AuditError("Fab16mMeshReceipt mesh_id must be non-empty string");
+  }
+
+  const addrSpace = reqStage11IntJs(
+    bundle.address_space_size,
+    "address_space_size",
+    FAB16M_ADDRESS_SPACE_SIZE,
+    FAB16M_ADDRESS_SPACE_SIZE
+  );
+
+  const routedLoci = bundle.routed_loci;
+  if (!Array.isArray(routedLoci) || routedLoci.length === 0) {
+    throw new AuditError("Fab16mMeshReceipt routed_loci must be non-empty array of integers");
+  }
+  const checkedLoci = [];
+  for (let i = 0; i < routedLoci.length; i++) {
+    checkedLoci.push(reqStage11IntJs(routedLoci[i], `routed_loci[${i}]`, 0, FAB16M_ADDRESS_SPACE_SIZE - 1));
+  }
+  for (let i = 1; i < checkedLoci.length; i++) {
+    if (checkedLoci[i - 1] > checkedLoci[i]) {
+      throw new AuditError("Fab16mMeshReceipt routed_loci must be sorted");
+    }
+  }
+
+  const hotVmCount = reqStage11IntJs(bundle.hot_vm_count, "hot_vm_count", 1);
+  const maxHotVms = reqStage11IntJs(bundle.max_hot_vms, "max_hot_vms", hotVmCount);
+
+  const realizersUsed = bundle.realizers_used;
+  if (!Array.isArray(realizersUsed) || realizersUsed.length === 0) {
+    throw new AuditError("Fab16mMeshReceipt realizers_used must be non-empty array of strings");
+  }
+  for (let i = 0; i < realizersUsed.length; i++) {
+    const r = realizersUsed[i];
+    if (typeof r !== "string" || !FAB16M_ALLOWED_REALIZERS.has(r)) {
+      throw new AuditError(`Fab16mMeshReceipt realizers_used[${i}] invalid: ${r}`);
+    }
+  }
+  const sortedRealizers = [...realizersUsed].sort(compareCodePoints);
+  if (!realizersUsed.every((v, i) => v === sortedRealizers[i])) {
+    throw new AuditError("Fab16mMeshReceipt realizers_used must be sorted");
+  }
+
+  const vmStepsVerified = reqStage11IntJs(bundle.vm_steps_verified, "vm_steps_verified", 1);
+
+  if (bundle.bit_identical !== true) {
+    throw new AuditError("Fab16mMeshReceipt bit_identical must be true");
+  }
+
+  const mrlCoarseDim = reqStage11IntJs(bundle.mrl_coarse_dim, "mrl_coarse_dim", 1);
+  const mrlFineDim = reqStage11IntJs(bundle.mrl_fine_dim, "mrl_fine_dim", mrlCoarseDim);
+  const mergeOrderErrPpm = reqStage11IntJs(bundle.merge_order_err_ppm, "merge_order_err_ppm", 0, 1000);
+
+  if (typeof bundle.online_delta_applied !== "boolean") {
+    throw new AuditError("Fab16mMeshReceipt online_delta_applied must be boolean");
+  }
+
+  requireSha256HexJs(bundle.query_digest, "query_digest");
+  requireSha256HexJs(bundle.answer_digest, "answer_digest");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.fab16m-mesh.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("Fab16mMeshReceipt receipt_digest mismatch");
+  }
+
+  return {
+    address_space_size: addrSpace,
+    bit_identical: true,
+    hot_vm_count: hotVmCount,
+    max_hot_vms: maxHotVms,
+    merge_order_err_ppm: mergeOrderErrPpm,
+    mesh_id: bundle.mesh_id,
+    mrl_coarse_dim: mrlCoarseDim,
+    mrl_fine_dim: mrlFineDim,
+    online_delta_applied: bundle.online_delta_applied,
+    realizers_used: [...realizersUsed],
+    receipt_digest: expRdg,
+    routed_loci_count: checkedLoci.length,
+    status: "PASS",
+    vm_steps_verified: vmStepsVerified,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -3550,6 +3727,8 @@ export function auditAnyBundle(bundle) {
       return auditFleetDispatchReceipt(bundle);
     case "vl.eg2-fleet-expansion.v1":
       return auditEg2FleetExpansionReceipt(bundle);
+    case "vl.fab16m-mesh.v1":
+      return auditFab16mMeshReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

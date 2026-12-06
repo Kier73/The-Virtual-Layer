@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 13 `vl.eg2-fleet-expansion.v1` (19 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 14 `vl.fab16m-mesh.v1` (20 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -2720,6 +2720,129 @@ def audit_eg2_fleet_expansion_receipt(bundle: Mapping[str, Any]) -> dict[str, An
 
 
 # ============================================================================
+# 7G. Stage 14 Standalone Auditor (`vl.fab16m-mesh.v1`)
+# ============================================================================
+
+_FAB16M_ADDRESS_SPACE_SIZE: int = 16_777_216
+_FAB16M_ALLOWED_REALIZERS: frozenset[str] = frozenset(
+    {
+        "browser_wasm",
+        "node_wasm",
+        "rust_native",
+        "python_exact",
+        "wsl2_loopback",
+        "gpu_cuda",
+        "gcpu_drive",
+        "remote_peer",
+    }
+)
+
+
+def audit_fab16m_mesh_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.fab16m-mesh.v1`: 16,777,216-locus sparse VM conversational mesh receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("Fab16mMeshReceipt must be a JSON object.")
+    expected_keys = {
+        "address_space_size",
+        "answer_digest",
+        "bit_identical",
+        "hot_vm_count",
+        "max_hot_vms",
+        "merge_order_err_ppm",
+        "mesh_id",
+        "mrl_coarse_dim",
+        "mrl_fine_dim",
+        "online_delta_applied",
+        "query_digest",
+        "realizers_used",
+        "receipt_digest",
+        "routed_loci",
+        "schema",
+        "vm_steps_verified",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("Fab16mMeshReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.fab16m-mesh.v1":
+        raise AuditError("Invalid Fab16mMeshReceipt schema.")
+
+    mesh_id = bundle["mesh_id"]
+    if type(mesh_id) is not str or not mesh_id.strip():
+        raise AuditError("Fab16mMeshReceipt mesh_id must be a non-empty string.")
+
+    addr_space = _req_stage11_int(
+        bundle["address_space_size"],
+        "address_space_size",
+        lo=_FAB16M_ADDRESS_SPACE_SIZE,
+        hi=_FAB16M_ADDRESS_SPACE_SIZE,
+    )
+
+    routed_loci = bundle["routed_loci"]
+    if not isinstance(routed_loci, list) or len(routed_loci) == 0:
+        raise AuditError("Fab16mMeshReceipt routed_loci must be a non-empty list of integers.")
+    checked_loci: list[int] = []
+    for idx, loc in enumerate(routed_loci):
+        checked_loci.append(
+            _req_stage11_int(loc, f"routed_loci[{idx}]", lo=0, hi=_FAB16M_ADDRESS_SPACE_SIZE - 1)
+        )
+    if checked_loci != sorted(checked_loci):
+        raise AuditError("Fab16mMeshReceipt routed_loci must be sorted.")
+
+    hot_vm_count = _req_stage11_int(bundle["hot_vm_count"], "hot_vm_count", lo=1)
+    max_hot_vms = _req_stage11_int(bundle["max_hot_vms"], "max_hot_vms", lo=hot_vm_count)
+
+    realizers_used = bundle["realizers_used"]
+    if not isinstance(realizers_used, list) or len(realizers_used) == 0:
+        raise AuditError("Fab16mMeshReceipt realizers_used must be a non-empty list of strings.")
+    for idx, r in enumerate(realizers_used):
+        if type(r) is not str or r not in _FAB16M_ALLOWED_REALIZERS:
+            raise AuditError(f"Fab16mMeshReceipt realizers_used[{idx}] invalid: {r!r}.")
+    if realizers_used != sorted(realizers_used):
+        raise AuditError("Fab16mMeshReceipt realizers_used must be sorted.")
+
+    vm_steps_verified = _req_stage11_int(bundle["vm_steps_verified"], "vm_steps_verified", lo=1)
+
+    bit_identical = bundle["bit_identical"]
+    if type(bit_identical) is not bool or bit_identical is not True:
+        raise AuditError("Fab16mMeshReceipt bit_identical must be true.")
+
+    mrl_coarse_dim = _req_stage11_int(bundle["mrl_coarse_dim"], "mrl_coarse_dim", lo=1)
+    mrl_fine_dim = _req_stage11_int(bundle["mrl_fine_dim"], "mrl_fine_dim", lo=mrl_coarse_dim)
+    merge_order_err_ppm = _req_stage11_int(
+        bundle["merge_order_err_ppm"], "merge_order_err_ppm", lo=0, hi=1000
+    )
+
+    online_delta_applied = bundle["online_delta_applied"]
+    if type(online_delta_applied) is not bool:
+        raise AuditError("Fab16mMeshReceipt online_delta_applied must be a boolean.")
+
+    _require_sha256_hex(bundle["query_digest"], "query_digest")
+    _require_sha256_hex(bundle["answer_digest"], "answer_digest")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.fab16m-mesh.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("Fab16mMeshReceipt receipt_digest mismatch.")
+
+    return {
+        "address_space_size": addr_space,
+        "bit_identical": True,
+        "hot_vm_count": hot_vm_count,
+        "max_hot_vms": max_hot_vms,
+        "merge_order_err_ppm": merge_order_err_ppm,
+        "mesh_id": mesh_id,
+        "mrl_coarse_dim": mrl_coarse_dim,
+        "mrl_fine_dim": mrl_fine_dim,
+        "online_delta_applied": online_delta_applied,
+        "realizers_used": list(realizers_used),
+        "receipt_digest": exp_rdg,
+        "routed_loci_count": len(checked_loci),
+        "status": "PASS",
+        "vm_steps_verified": vm_steps_verified,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -3265,11 +3388,61 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.eg2-fleet-expansion.v1 unexpectedly accepted!")
 
+    # Stage 14 selftest: `vl.fab16m-mesh.v1` positive + negative forgery controls
+    stage14_checks = 0
+    fab_body: dict[str, Any] = {
+        "address_space_size": 16_777_216,
+        "answer_digest": "b" * 64,
+        "bit_identical": True,
+        "hot_vm_count": 4,
+        "max_hot_vms": 64,
+        "merge_order_err_ppm": 0,
+        "mesh_id": "selftest-fab16m-mesh",
+        "mrl_coarse_dim": 128,
+        "mrl_fine_dim": 256,
+        "online_delta_applied": True,
+        "query_digest": "a" * 64,
+        "realizers_used": ["browser_wasm", "rust_native"],
+        "routed_loci": [42, 1024, 16_777_215],
+        "schema": "vl.fab16m-mesh.v1",
+        "vm_steps_verified": 4000,
+    }
+    fab_ok = {**fab_body, "receipt_digest": domain_digest("vl.fab16m-mesh.v1", fab_body)}
+    assert audit_fab16m_mesh_receipt(fab_ok)["status"] == "PASS"
+    stage14_checks += 1
+
+    def _forged_fab(**overrides: Any) -> dict[str, Any]:
+        b = {**fab_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.fab16m-mesh.v1", b)}
+
+    for bad_fab in (
+        {**fab_ok, "receipt_digest": "0" * 64},
+        _forged_fab(address_space_size=65536),
+        _forged_fab(routed_loci=[]),
+        _forged_fab(routed_loci=[1024, 42]),
+        _forged_fab(routed_loci=[16_777_216]),
+        _forged_fab(hot_vm_count=65, max_hot_vms=64),
+        _forged_fab(realizers_used=["bogus_substrate"]),
+        _forged_fab(realizers_used=["rust_native", "browser_wasm"]),
+        _forged_fab(bit_identical=False),
+        _forged_fab(mrl_coarse_dim=256, mrl_fine_dim=128),
+        _forged_fab(merge_order_err_ppm=1001),
+        _forged_fab(merge_order_err_ppm=0.5),
+        _forged_fab(online_delta_applied="yes"),
+    ):
+        try:
+            audit_fab16m_mesh_receipt(bad_fab)
+        except AuditError:
+            stage14_checks += 1
+        else:
+            raise AuditError("Forged vl.fab16m-mesh.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
         "stage12_checks": stage12_checks,
         "stage13_checks": stage13_checks,
+        "stage14_checks": stage14_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -3326,6 +3499,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_fleet_dispatch_receipt(bundle)
         elif schema == "vl.eg2-fleet-expansion.v1":
             res = audit_eg2_fleet_expansion_receipt(bundle)
+        elif schema == "vl.fab16m-mesh.v1":
+            res = audit_fab16m_mesh_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
