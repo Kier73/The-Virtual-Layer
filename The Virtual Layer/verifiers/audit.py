@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 12 `vl.fleet-dispatch.v1` (18 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 13 `vl.eg2-fleet-expansion.v1` (19 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -2500,6 +2500,7 @@ _FLEET_TASK_KINDS: frozenset[str] = frozenset(
         "agent_build",
         "status_sync",
         "custom_directive",
+        "eg2_online_expand",
     }
 )
 _FLEET_TASK_STATUSES: frozenset[str] = frozenset({"EXECUTED", "DEDUPLICATED", "REFUSED"})
@@ -2617,6 +2618,104 @@ def audit_fleet_dispatch_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "tasks_refused": tasks_refused,
         "tick_seq": tick_seq,
         "wal_entry_count": wal_entry_count,
+    }
+
+
+# ============================================================================
+# 7F. Stage 13 Standalone Auditor (`vl.eg2-fleet-expansion.v1`)
+# ============================================================================
+
+_EG2_EXPANSION_KINDS: frozenset[str] = frozenset(
+    {
+        "rank_growth",
+        "mrl_lift",
+        "specialist_spawn",
+        "wh_superpose",
+        "online_lora_train",
+    }
+)
+
+
+def audit_eg2_fleet_expansion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.eg2-fleet-expansion.v1`: EmbeddingGemma procedural safetensors expansion receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("Eg2FleetExpansionReceipt must be a JSON object.")
+    expected_keys = {
+        "base_header_sha256",
+        "expansion_kind",
+        "fleet_id",
+        "loss_after_ppm",
+        "loss_before_ppm",
+        "mrl_dims",
+        "rank_after",
+        "rank_before",
+        "receipt_digest",
+        "safetensors_bytes",
+        "safetensors_sha256",
+        "schema",
+        "specialist_count_after",
+        "specialist_count_before",
+        "tensor_count",
+        "wh_min_cosine_ppm",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("Eg2FleetExpansionReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.eg2-fleet-expansion.v1":
+        raise AuditError("Invalid Eg2FleetExpansionReceipt schema.")
+
+    fleet_id = bundle["fleet_id"]
+    if type(fleet_id) is not str or not fleet_id.strip():
+        raise AuditError("Eg2FleetExpansionReceipt fleet_id must be a non-empty string.")
+
+    _require_sha256_hex(bundle["base_header_sha256"], "base_header_sha256")
+    expansion_kind = bundle["expansion_kind"]
+    if type(expansion_kind) is not str or expansion_kind not in _EG2_EXPANSION_KINDS:
+        raise AuditError(f"Eg2FleetExpansionReceipt invalid expansion_kind: {expansion_kind!r}.")
+
+    spec_before = _req_stage11_int(bundle["specialist_count_before"], "specialist_count_before", lo=1)
+    spec_after = _req_stage11_int(bundle["specialist_count_after"], "specialist_count_after", lo=spec_before)
+    rank_before = _req_stage11_int(bundle["rank_before"], "rank_before", lo=1)
+    rank_after = _req_stage11_int(bundle["rank_after"], "rank_after", lo=rank_before)
+
+    mrl_dims = bundle["mrl_dims"]
+    if not isinstance(mrl_dims, list) or len(mrl_dims) == 0:
+        raise AuditError("Eg2FleetExpansionReceipt mrl_dims must be a non-empty list of positive integers.")
+    checked_dims: list[int] = []
+    for idx, dim in enumerate(mrl_dims):
+        checked_dims.append(_req_stage11_int(dim, f"mrl_dims[{idx}]", lo=1))
+    if checked_dims != sorted(checked_dims):
+        raise AuditError("Eg2FleetExpansionReceipt mrl_dims must be sorted.")
+
+    loss_before_ppm = _req_stage11_int(bundle["loss_before_ppm"], "loss_before_ppm", lo=0)
+    loss_after_ppm = _req_stage11_int(bundle["loss_after_ppm"], "loss_after_ppm", lo=0)
+    wh_min_cosine_ppm = _req_stage11_int(
+        bundle["wh_min_cosine_ppm"], "wh_min_cosine_ppm", lo=0, hi=1_000_000
+    )
+
+    st_sha256 = _require_sha256_hex(bundle["safetensors_sha256"], "safetensors_sha256")
+    st_bytes = _req_stage11_int(bundle["safetensors_bytes"], "safetensors_bytes", lo=16)
+    tensor_count = _req_stage11_int(bundle["tensor_count"], "tensor_count", lo=1)
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.eg2-fleet-expansion.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("Eg2FleetExpansionReceipt receipt_digest mismatch.")
+    return {
+        "expansion_kind": expansion_kind,
+        "fleet_id": fleet_id,
+        "loss_after_ppm": loss_after_ppm,
+        "loss_before_ppm": loss_before_ppm,
+        "rank_after": rank_after,
+        "rank_before": rank_before,
+        "receipt_digest": exp_rdg,
+        "safetensors_bytes": st_bytes,
+        "safetensors_sha256": st_sha256,
+        "specialist_count_after": spec_after,
+        "specialist_count_before": spec_before,
+        "status": "PASS",
+        "tensor_count": tensor_count,
+        "wh_min_cosine_ppm": wh_min_cosine_ppm,
     }
 
 
@@ -3121,10 +3220,56 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.fleet-dispatch.v1 unexpectedly accepted!")
 
+    # Stage 13 selftest: `vl.eg2-fleet-expansion.v1` positive + negative forgery controls
+    stage13_checks = 0
+    eg2_body: dict[str, Any] = {
+        "base_header_sha256": "a" * 64,
+        "expansion_kind": "rank_growth",
+        "fleet_id": "selftest-eg2-fleet",
+        "loss_after_ppm": 240_000,
+        "loss_before_ppm": 680_000,
+        "mrl_dims": [128, 256],
+        "rank_after": 12,
+        "rank_before": 8,
+        "safetensors_bytes": 4560,
+        "safetensors_sha256": "b" * 64,
+        "schema": "vl.eg2-fleet-expansion.v1",
+        "specialist_count_after": 4,
+        "specialist_count_before": 2,
+        "tensor_count": 4,
+        "wh_min_cosine_ppm": 999_950,
+    }
+    eg2_ok = {**eg2_body, "receipt_digest": domain_digest("vl.eg2-fleet-expansion.v1", eg2_body)}
+    assert audit_eg2_fleet_expansion_receipt(eg2_ok)["status"] == "PASS"
+    stage13_checks += 1
+
+    def _forged_eg2(**overrides: Any) -> dict[str, Any]:
+        b = {**eg2_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.eg2-fleet-expansion.v1", b)}
+
+    for bad_eg2 in (
+        {**eg2_ok, "receipt_digest": "0" * 64},
+        _forged_eg2(rank_after=4),
+        _forged_eg2(specialist_count_after=1),
+        _forged_eg2(wh_min_cosine_ppm=1_000_001),
+        _forged_eg2(loss_after_ppm=240_000.5),
+        _forged_eg2(expansion_kind="bogus_kind"),
+        _forged_eg2(mrl_dims=[256, 128]),
+        _forged_eg2(safetensors_bytes=15),
+        _forged_eg2(tensor_count=0),
+    ):
+        try:
+            audit_eg2_fleet_expansion_receipt(bad_eg2)
+        except AuditError:
+            stage13_checks += 1
+        else:
+            raise AuditError("Forged vl.eg2-fleet-expansion.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
         "stage12_checks": stage12_checks,
+        "stage13_checks": stage13_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -3179,6 +3324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_hardware_realizer_receipt(bundle)
         elif schema == "vl.fleet-dispatch.v1":
             res = audit_fleet_dispatch_receipt(bundle)
+        elif schema == "vl.eg2-fleet-expansion.v1":
+            res = audit_eg2_fleet_expansion_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

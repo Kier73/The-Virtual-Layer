@@ -1373,11 +1373,61 @@ export function runSelftest(vectorsPath = null) {
     stage12Checks++;
   }
 
+  // Stage 13 selftest: `vl.eg2-fleet-expansion.v1` positive + negative forgery controls
+  let stage13Checks = 0;
+  const eg2Body = {
+    base_header_sha256: "a".repeat(64),
+    expansion_kind: "rank_growth",
+    fleet_id: "selftest-eg2-fleet",
+    loss_after_ppm: 240000,
+    loss_before_ppm: 680000,
+    mrl_dims: [128, 256],
+    rank_after: 12,
+    rank_before: 8,
+    safetensors_bytes: 4560,
+    safetensors_sha256: "b".repeat(64),
+    schema: "vl.eg2-fleet-expansion.v1",
+    specialist_count_after: 4,
+    specialist_count_before: 2,
+    tensor_count: 4,
+    wh_min_cosine_ppm: 999950,
+  };
+  const eg2Ok = { ...eg2Body, receipt_digest: domainDigest("vl.eg2-fleet-expansion.v1", eg2Body) };
+  if (auditEg2FleetExpansionReceipt(eg2Ok).status !== "PASS") {
+    throw new AuditError("Selftest eg2 fleet expansion failed");
+  }
+  stage13Checks++;
+  const forgedEg2 = (overrides) => {
+    const b = { ...eg2Body, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.eg2-fleet-expansion.v1", b) };
+  };
+  for (const badEg2 of [
+    { ...eg2Ok, receipt_digest: "0".repeat(64) },
+    forgedEg2({ rank_after: 4 }),
+    forgedEg2({ specialist_count_after: 1 }),
+    forgedEg2({ wh_min_cosine_ppm: 1000001 }),
+    forgedEg2({ loss_after_ppm: 240000.5 }),
+    forgedEg2({ expansion_kind: "bogus_kind" }),
+    forgedEg2({ mrl_dims: [256, 128] }),
+    forgedEg2({ safetensors_bytes: 15 }),
+    forgedEg2({ tensor_count: 0 }),
+  ]) {
+    let rejected = false;
+    try {
+      auditEg2FleetExpansionReceipt(badEg2);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.eg2-fleet-expansion.v1 unexpectedly accepted");
+    stage13Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
     stage11_checks: stage11Checks,
     stage12_checks: stage12Checks,
+    stage13_checks: stage13Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3226,6 +3276,7 @@ const FLEET_TASK_KINDS = new Set([
   "agent_build",
   "status_sync",
   "custom_directive",
+  "eg2_online_expand",
 ]);
 const FLEET_TASK_STATUSES = new Set(["EXECUTED", "DEDUPLICATED", "REFUSED"]);
 const FLEET_SINK_STATUSES = new Set(["SYNCED", "SKIPPED", "FAILED"]);
@@ -3364,6 +3415,101 @@ export function auditFleetDispatchReceipt(bundle) {
   };
 }
 
+const EG2_EXPANSION_KINDS = new Set([
+  "rank_growth",
+  "mrl_lift",
+  "specialist_spawn",
+  "wh_superpose",
+  "online_lora_train",
+]);
+
+export function auditEg2FleetExpansionReceipt(bundle) {
+  const expectedKeys = [
+    "base_header_sha256",
+    "expansion_kind",
+    "fleet_id",
+    "loss_after_ppm",
+    "loss_before_ppm",
+    "mrl_dims",
+    "rank_after",
+    "rank_before",
+    "receipt_digest",
+    "safetensors_bytes",
+    "safetensors_sha256",
+    "schema",
+    "specialist_count_after",
+    "specialist_count_before",
+    "tensor_count",
+    "wh_min_cosine_ppm",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("Eg2FleetExpansionReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.eg2-fleet-expansion.v1") {
+    throw new AuditError("Invalid Eg2FleetExpansionReceipt schema");
+  }
+  if (typeof bundle.fleet_id !== "string" || !bundle.fleet_id.trim()) {
+    throw new AuditError("Eg2FleetExpansionReceipt fleet_id must be non-empty string");
+  }
+
+  requireSha256HexJs(bundle.base_header_sha256, "base_header_sha256");
+  const expansionKind = bundle.expansion_kind;
+  if (typeof expansionKind !== "string" || !EG2_EXPANSION_KINDS.has(expansionKind)) {
+    throw new AuditError(`Eg2FleetExpansionReceipt invalid expansion_kind: ${expansionKind}`);
+  }
+
+  const specBefore = reqStage11IntJs(bundle.specialist_count_before, "specialist_count_before", 1);
+  const specAfter = reqStage11IntJs(bundle.specialist_count_after, "specialist_count_after", specBefore);
+  const rankBefore = reqStage11IntJs(bundle.rank_before, "rank_before", 1);
+  const rankAfter = reqStage11IntJs(bundle.rank_after, "rank_after", rankBefore);
+
+  const mrlDims = bundle.mrl_dims;
+  if (!Array.isArray(mrlDims) || mrlDims.length === 0) {
+    throw new AuditError("Eg2FleetExpansionReceipt mrl_dims must be non-empty array of positive integers");
+  }
+  const checkedDims = [];
+  for (let i = 0; i < mrlDims.length; i++) {
+    checkedDims.push(reqStage11IntJs(mrlDims[i], `mrl_dims[${i}]`, 1));
+  }
+  for (let i = 1; i < checkedDims.length; i++) {
+    if (checkedDims[i - 1] > checkedDims[i]) {
+      throw new AuditError("Eg2FleetExpansionReceipt mrl_dims must be sorted");
+    }
+  }
+
+  const lossBeforePpm = reqStage11IntJs(bundle.loss_before_ppm, "loss_before_ppm", 0);
+  const lossAfterPpm = reqStage11IntJs(bundle.loss_after_ppm, "loss_after_ppm", 0);
+  const whMinCosinePpm = reqStage11IntJs(bundle.wh_min_cosine_ppm, "wh_min_cosine_ppm", 0, 1000000);
+
+  const stSha256 = requireSha256HexJs(bundle.safetensors_sha256, "safetensors_sha256");
+  const stBytes = reqStage11IntJs(bundle.safetensors_bytes, "safetensors_bytes", 16);
+  const tensorCount = reqStage11IntJs(bundle.tensor_count, "tensor_count", 1);
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.eg2-fleet-expansion.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("Eg2FleetExpansionReceipt receipt_digest mismatch");
+  }
+  return {
+    expansion_kind: expansionKind,
+    fleet_id: bundle.fleet_id,
+    loss_after_ppm: lossAfterPpm,
+    loss_before_ppm: lossBeforePpm,
+    rank_after: rankAfter,
+    rank_before: rankBefore,
+    receipt_digest: expRdg,
+    safetensors_bytes: stBytes,
+    safetensors_sha256: stSha256,
+    specialist_count_after: specAfter,
+    specialist_count_before: specBefore,
+    status: "PASS",
+    tensor_count: tensorCount,
+    wh_min_cosine_ppm: whMinCosinePpm,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -3402,6 +3548,8 @@ export function auditAnyBundle(bundle) {
       return auditHardwareRealizerReceipt(bundle);
     case "vl.fleet-dispatch.v1":
       return auditFleetDispatchReceipt(bundle);
+    case "vl.eg2-fleet-expansion.v1":
+      return auditEg2FleetExpansionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

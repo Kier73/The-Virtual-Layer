@@ -86,6 +86,7 @@ VALID_TASK_KINDS: frozenset[str] = frozenset(
         "agent_build",
         "status_sync",
         "custom_directive",
+        "eg2_online_expand",
     }
 )
 
@@ -785,6 +786,117 @@ def _execute_sheaf_audit(task: FleetTask) -> dict[str, Any]:
     }
 
 
+def _execute_eg2_online_expand(task: FleetTask, fleet_id: str) -> dict[str, Any]:
+    """Lazily execute an `eg2_online_expand` task via `adapters.intelligence.procedural_safetensors`."""
+    import numpy as np
+    from adapters.intelligence.procedural_safetensors import (
+        OnlineSafetensorsExpander,
+        VALID_EXPANSION_KINDS,
+        verify_eg2_expansion_receipt,
+    )
+
+    payload = task.payload
+
+    expansion_kind = payload.get("expansion_kind", "rank_growth")
+    if type(expansion_kind) is not str or expansion_kind not in VALID_EXPANSION_KINDS:
+        raise FleetError(
+            f"eg2_online_expand invalid expansion_kind {expansion_kind!r}; "
+            f"expected one of {sorted(VALID_EXPANSION_KINDS)}."
+        )
+
+    def _req_int_param(key: str, default: int, lo: int, hi: int) -> int:
+        val = payload.get(key, default)
+        if not _is_exact_int(val) or val < lo or val > hi:
+            raise FleetError(f"eg2_online_expand {key} must be an integer in [{lo}, {hi}].")
+        return val
+
+    d_in = _req_int_param("d_in", 64, 2, 2048)
+    d_out = _req_int_param("d_out", d_in, 2, 2048)
+    rank = _req_int_param("rank", min(4, d_in), 1, d_in)
+    default_delta_r = min(4, max(0, d_in - rank)) if expansion_kind == "rank_growth" else 0
+    delta_r = _req_int_param("delta_r", default_delta_r, 0, max(0, d_in - rank))
+
+    target_mrl_dim: int | None = None
+    if "target_mrl_dim" in payload and payload["target_mrl_dim"] is not None:
+        target_mrl_dim = _req_int_param("target_mrl_dim", d_out * 2, d_out + 1, 4096)
+    elif expansion_kind == "mrl_lift":
+        target_mrl_dim = min(4096, d_out * 2)
+
+    steps = _req_int_param("steps", 12, 1, 200)
+    batch_size = _req_int_param("batch_size", 8, 2, 128)
+    seed = _req_int_param("seed", 1337, 0, MAX_SAFE_INTEGER)
+    lr_ppm = _req_int_param("lr_ppm", 50_000, 1, 10_000_000)
+    spec_before = _req_int_param("specialist_count_before", 1, 1, 1024)
+    default_spec_after = spec_before + 1 if expansion_kind == "specialist_spawn" else spec_before
+    spec_after = _req_int_param("specialist_count_after", default_spec_after, spec_before, 1024)
+    wh_min_cosine_ppm = _req_int_param("wh_min_cosine_ppm", 1_000_000, 0, 1_000_000)
+
+    specialist_id = payload.get("specialist_id", f"eg2_{task.task_id}")
+    _check_utf8_str(specialist_id, "eg2_online_expand.specialist_id", allow_empty=False)
+
+    base_header_sha256: str | None = None
+    if "base_header_sha256" in payload and payload["base_header_sha256"] is not None:
+        raw_sha = payload["base_header_sha256"]
+        if not _is_hex64(raw_sha):
+            raise FleetError("eg2_online_expand.base_header_sha256 must be a 64-char hex digest.")
+        base_header_sha256 = raw_sha
+
+    expander = OnlineSafetensorsExpander(
+        d_in=d_in,
+        d_out=d_out,
+        rank=rank,
+        fleet_id=fleet_id,
+        specialist_id=specialist_id,
+        base_header_sha256=base_header_sha256,
+        learning_rate=lr_ppm / 1_000_000.0,
+        seed=seed,
+    )
+
+    rng = np.random.default_rng(seed)
+    queries = rng.standard_normal((batch_size, d_in)).astype(np.float64)
+    # Deterministic structured rotation/shift so initial contrastive loss is non-trivial
+    rot_q, _ = np.linalg.qr(rng.standard_normal((d_in, d_in)))
+    positives = (queries @ rot_q) + 0.05 * rng.standard_normal((batch_size, d_in))
+
+    pre_steps = max(1, steps // 2) if (delta_r > 0 or target_mrl_dim is not None) else steps
+    post_steps = steps - pre_steps
+
+    for _ in range(pre_steps):
+        expander.train_step(queries, positives)
+
+    if delta_r > 0:
+        expander.maybe_expand_rank(delta_r=delta_r, force=True)
+    if target_mrl_dim is not None:
+        expander.expand_mrl_dim(target_mrl_dim)
+
+    for _ in range(post_steps):
+        expander.train_step(queries, positives)
+
+    _, receipt = expander.emit_safetensors_bytes(
+        expansion_kind=expansion_kind,
+        specialist_count_before=spec_before,
+        specialist_count_after=spec_after,
+        rank_before=rank,
+        wh_min_cosine_ppm=wh_min_cosine_ppm,
+    )
+    ok, errs = verify_eg2_expansion_receipt(receipt)
+    if not ok:
+        raise FleetError(f"eg2_online_expand receipt failed self-verification: {errs}")
+
+    return {
+        "expansion_kind": str(receipt["expansion_kind"]),
+        "expansion_receipt": receipt,
+        "loss_after_ppm": int(receipt["loss_after_ppm"]),
+        "loss_before_ppm": int(receipt["loss_before_ppm"]),
+        "rank_after": int(receipt["rank_after"]),
+        "rank_before": int(receipt["rank_before"]),
+        "receipt_digest": str(receipt["receipt_digest"]),
+        "safetensors_bytes": int(receipt["safetensors_bytes"]),
+        "safetensors_sha256": str(receipt["safetensors_sha256"]),
+        "tensor_count": int(receipt["tensor_count"]),
+    }
+
+
 # ============================================================================
 # 6. Continuous Autonomous Fleet Engine (`ContinuousFleetEngine`)
 # ============================================================================
@@ -815,6 +927,8 @@ class ContinuousFleetEngine:
         self._tick_seq: int = 0
         self._last_receipt_digest: str = GENESIS_DIGEST
         self._last_receipt: dict[str, Any] | None = None
+        self._task_outputs: dict[str, dict[str, Any]] = {}
+        self._last_expansion_receipt: dict[str, Any] | None = None
 
     @property
     def fleet_id(self) -> str:
@@ -827,6 +941,18 @@ class ContinuousFleetEngine:
     @property
     def last_receipt(self) -> dict[str, Any] | None:
         return copy.deepcopy(self._last_receipt) if self._last_receipt is not None else None
+
+    @property
+    def last_expansion_receipt(self) -> dict[str, Any] | None:
+        return (
+            copy.deepcopy(self._last_expansion_receipt)
+            if self._last_expansion_receipt is not None
+            else None
+        )
+
+    def get_task_output(self, task_id: str) -> dict[str, Any] | None:
+        out = self._task_outputs.get(task_id)
+        return copy.deepcopy(out) if out is not None else None
 
     def _source_channels(self, extra_tasks: Sequence[FleetTask] = ()) -> list[str]:
         chans: set[str] = set()
@@ -882,6 +1008,8 @@ class ContinuousFleetEngine:
                 output = _execute_vlkc_step(task)
             elif task.kind == "sheaf_audit":
                 output = _execute_sheaf_audit(task)
+            elif task.kind == "eg2_online_expand":
+                output = _execute_eg2_online_expand(task, self._fleet_id)
             elif task.kind == "status_sync":
                 output = {
                     "fleet_id": self._fleet_id,
@@ -919,6 +1047,13 @@ class ContinuousFleetEngine:
             validate_canonical_metadata_v1(output_dict, f"task_output[{task.task_id}]")
             out_digest = domain_digest(FLEET_TASK_OUTPUT_DOMAIN, output_dict)
             self._wal.append(task, "EXECUTED", out_digest)
+            self._task_outputs[task.task_id] = copy.deepcopy(output_dict)
+            exp_rcpt = output_dict.get("expansion_receipt")
+            if (
+                isinstance(exp_rcpt, Mapping)
+                and exp_rcpt.get("schema") == "vl.eg2-fleet-expansion.v1"
+            ):
+                self._last_expansion_receipt = copy.deepcopy(dict(exp_rcpt))
             return "EXECUTED", out_digest
 
         except (FleetError, CapsuleError, CloudCoherenceError, CanonicalError, ValueError, KeyError, TypeError, RuntimeError) as exc:
