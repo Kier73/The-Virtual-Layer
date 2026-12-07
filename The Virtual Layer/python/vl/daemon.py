@@ -59,10 +59,12 @@ from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 MAX_VLLANG_SOURCE_BYTES: int = 64 * 1024
+MAX_EXACT_QUBITS_CEILING: int = 12
 _ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _MESH_ADDRESS_SPACE_SIZE: int = 16_777_216
 _MESH_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9._:@/-]{1,128}\Z")
+_SESSION_DIR_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _MESH_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _MESH_ALLOWED_SUBSTRATES: frozenset[str] = frozenset(
     {
@@ -334,6 +336,380 @@ def _ensure_workspace_root() -> None:
         sys.path.insert(0, ws)
 
 
+def _sanitize_workbench_json(obj: Any) -> Any:
+    """Recursively normalize objects into canonical-JSON-safe Python primitives."""
+    if obj is None or type(obj) is bool or type(obj) is int or type(obj) is str:
+        return obj
+    if type(obj) is float:
+        if not math.isfinite(obj):
+            return str(obj)
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_workbench_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_workbench_json(x) for x in obj]
+    if hasattr(obj, "item") and callable(obj.item):
+        return _sanitize_workbench_json(obj.item())
+    return str(obj)
+
+
+def workbench_solve_in_session(
+    session: Any,
+    target: str | Path | Mapping[str, Any],
+    *,
+    kind: str = "auto",
+    rank_budget: int = 8,
+    max_exact_qubits: int = 8,
+    patch_widths: Sequence[int] = (2, 3, 4),
+    seed: int = 42,
+    probe_centers: Sequence[Sequence[int]] | None = None,
+    idempotency_key: str | None = None,
+    publish: bool = True,
+) -> dict[str, Any]:
+    """Execute `QStarNavigator` against a session handle, file path, or inline spec,
+    persisting calibrator telemetry, promoted invariants, SGL-001 implications, and
+    the verified `vl.obstruction-route.v1` receipt idempotently inside `session`.
+    """
+    _ensure_workspace_root()
+    from adapters.algosolve_bridge import (
+        AlgosolveBridgeError,
+        BQPBridgeError,
+        QStarNavigator,
+        verify_obstruction_route_receipt,
+    )
+    from vl.handles import (
+        DEFAULT_MAX_CNF_BYTES,
+        DEFAULT_MAX_JSON_BYTES,
+        HandleError,
+        LocalFileHandle,
+        SourcePinDriftError,
+    )
+
+    def _req_strict_int(val: Any, label: str, *, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise VLRouterError(f"{label} must be an integer (not bool).")
+        if lo is not None and val < lo:
+            raise VLRouterError(f"{label} must be >= {lo}.")
+        if hi is not None and val > hi:
+            raise VLRouterError(f"{label} must be <= {hi}.")
+        return val
+
+    if type(kind) is not str:
+        raise VLRouterError("workbench solve 'kind' must be a string (auto|sat|bqp|csp|affine).")
+    k = kind.strip().lower()
+    if k not in ("auto", "sat", "bqp", "csp", "affine"):
+        raise VLRouterError(f"Unsupported workbench solve kind {kind!r}; expected auto|sat|bqp|csp|affine.")
+    caller_rank_budget = _req_strict_int(rank_budget, "rank_budget", lo=1)
+    caller_max_exact = _req_strict_int(
+        max_exact_qubits, "max_exact_qubits", lo=1, hi=MAX_EXACT_QUBITS_CEILING
+    )
+    caller_seed = _req_strict_int(seed, "seed")
+    if isinstance(patch_widths, (str, bytes)) or not isinstance(patch_widths, Sequence):
+        raise VLRouterError("patch_widths must be a sequence of integers.")
+    norm_pw = tuple(_req_strict_int(w, "patch_widths entry", lo=1) for w in patch_widths)
+
+    handle: Any | None = None
+    handle_id: str | None = None
+    bound_handle_ids: list[str] = []
+    source_pin_digest: str | None = None
+    effective_kind: str = k
+    problem_input: Any
+    target_digest: str
+
+    if isinstance(target, (str, Path)):
+        target_str = str(target).strip()
+        if not target_str:
+            raise VLRouterError("workbench solve target must be non-empty.")
+        try:
+            handle = session.resolve_handle(target_str)
+        except (KeyError, HandleError):
+            handle = None
+
+        if handle is None and not target_str.startswith("handle://"):
+            # Reuse an existing pinned handle if this exact local file is already mounted
+            # (so post-mount file mutations OR deletions fail closed with SourcePinDriftError!).
+            cand_path: Path | None = None
+            is_local_uri = target_str.startswith("file://")
+            if is_local_uri:
+                from vl.handles import _file_uri_to_path
+
+                cand_path = _file_uri_to_path(target_str).resolve()
+            elif not target_str.lower().startswith(("http://", "https://")):
+                try:
+                    cand_path = Path(target_str).resolve()
+                except OSError:
+                    cand_path = None
+            if cand_path is not None:
+                for desc in session.handles.list_handles():
+                    if desc.get("kind") == "local_file" and Path(str(desc["path"])).resolve() == cand_path:
+                        handle = session.get_handle(str(desc["handle_id"]))
+                        break
+            if handle is None and (is_local_uri or (cand_path is not None and cand_path.is_file())):
+                try:
+                    handle = session.mount_handle(target_str)
+                except HandleError as exc:
+                    raise VLRouterError(f"Failed to mount workbench target {target_str!r}: {exc}") from exc
+
+        if handle is None:
+            raise VLRouterError(f"Unknown mounted handle or missing file: {target_str!r}")
+
+        if session.freshness_policy == "current":
+            try:
+                handle.revalidate()
+            except SourcePinDriftError:
+                session.invalidate_implications(handle.pin_digest, reason="workbench_solve_pin_drift")
+                session._admission_mode = "refused"
+                raise
+
+        is_cnf_hint = k == "sat" or (
+            k == "auto" and isinstance(handle, LocalFileHandle) and handle.path.suffix.lower() == ".cnf"
+        )
+        max_bytes = DEFAULT_MAX_CNF_BYTES if is_cnf_hint else DEFAULT_MAX_JSON_BYTES
+        total = int(handle.total_bytes)
+        if total == 0:
+            raise VLRouterError(f"Mounted handle {handle.handle_id!r} is empty.")
+        if total > max_bytes:
+            from vl.handles import HandleBudgetError
+
+            raise HandleBudgetError(
+                f"Mounted handle {handle.handle_id!r} ({total} B) exceeds solve budget ({max_bytes} B)."
+            )
+        win = session.read_handle_window(handle.handle_id, 0, total, max_bytes=max_bytes)
+        try:
+            text = win.data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise VLRouterError(f"Mounted handle {handle.handle_id!r} is not valid UTF-8.") from exc
+
+        if k == "sat" or (k == "auto" and (is_cnf_hint or not text.lstrip().startswith("{"))):
+            problem_input = text
+            effective_kind = "sat" if k == "auto" else k
+        else:
+            problem_input = parse_strict_json(win.data)
+            if not isinstance(problem_input, Mapping):
+                raise VLRouterError(f"Expected JSON object in handle {handle.handle_id!r}.")
+            effective_kind = k
+        handle_id = handle.handle_id
+        bound_handle_ids = [handle.handle_id]
+        source_pin_digest = handle.pin_digest
+        target_digest = win.sha256
+    elif isinstance(target, Mapping):
+        if "dimacs" in target and target["dimacs"] is not None:
+            if type(target["dimacs"]) is not str or not target["dimacs"].strip():
+                raise VLRouterError("'dimacs' must be a non-empty string.")
+            problem_input = target["dimacs"]
+            effective_kind = "sat" if k == "auto" else k
+        else:
+            problem_input = dict(target)
+            effective_kind = k
+        raw_pin = target.get("source_pin_digest")
+        if raw_pin is not None:
+            if type(raw_pin) is not str:
+                raise VLRouterError("'source_pin_digest' must be a 64-char hex string.")
+            source_pin_digest = raw_pin
+        target_digest = domain_digest("vl.workbench-inline-target.v1", _sanitize_workbench_json(target))
+    else:
+        raise VLRouterError("workbench solve target must be a handle/path string or JSON object.")
+
+    # Strictly validate integer fields inside mapping inputs (rejecting bool coercion)
+    # and clamp file/payload `max_exact_qubits` & `rank_budget` to caller caps and global ceiling.
+    eff_rank_budget = caller_rank_budget
+    eff_max_exact = caller_max_exact
+    eff_pw = norm_pw
+    eff_seed = caller_seed
+    if isinstance(problem_input, Mapping):
+        clean_input: dict[str, Any] = dict(problem_input)
+        if "n_qubits" in clean_input:
+            clean_input["n_qubits"] = _req_strict_int(clean_input["n_qubits"], "n_qubits", lo=1)
+        if "n_vars" in clean_input:
+            clean_input["n_vars"] = _req_strict_int(clean_input["n_vars"], "n_vars", lo=0)
+        if "n_bits" in clean_input:
+            clean_input["n_bits"] = _req_strict_int(clean_input["n_bits"], "n_bits", lo=1)
+        if "rank_budget" in clean_input:
+            in_rb = _req_strict_int(clean_input["rank_budget"], "rank_budget", lo=1)
+            eff_rank_budget = min(caller_rank_budget, in_rb)
+        if "max_exact_qubits" in clean_input:
+            in_meq = _req_strict_int(clean_input["max_exact_qubits"], "max_exact_qubits", lo=1)
+            eff_max_exact = min(caller_max_exact, in_meq, MAX_EXACT_QUBITS_CEILING)
+        if "patch_widths" in clean_input:
+            raw_in_pw = clean_input["patch_widths"]
+            if isinstance(raw_in_pw, (str, bytes)) or not isinstance(raw_in_pw, Sequence):
+                raise VLRouterError("patch_widths must be a sequence of integers.")
+            eff_pw = tuple(_req_strict_int(w, "patch_widths entry", lo=1) for w in raw_in_pw)
+            clean_input["patch_widths"] = list(eff_pw)
+        if "seed" in clean_input:
+            eff_seed = _req_strict_int(clean_input["seed"], "seed")
+            clean_input["seed"] = eff_seed
+        if "rank_budget" in clean_input or "gates" in clean_input:
+            clean_input["rank_budget"] = eff_rank_budget
+        if "max_exact_qubits" in clean_input or "gates" in clean_input:
+            clean_input["max_exact_qubits"] = eff_max_exact
+        problem_input = clean_input
+
+    if idempotency_key is not None:
+        if type(idempotency_key) is not str or not idempotency_key.strip():
+            raise VLRouterError("idempotency_key must be a non-empty string.")
+        idem_key = idempotency_key
+    else:
+        idem_key = domain_digest(
+            "vl.workbench-solve.v1",
+            {
+                "effective_kind": effective_kind,
+                "max_exact_qubits": eff_max_exact,
+                "patch_widths": list(eff_pw),
+                "probe_centers": _sanitize_workbench_json(probe_centers) if probe_centers is not None else None,
+                "rank_budget": eff_rank_budget,
+                "seed": eff_seed,
+                "source_pin_digest": source_pin_digest or "",
+                "target_digest": target_digest,
+            },
+        )
+
+    op_descriptor = {
+        "effective_kind": effective_kind,
+        "handle_id": handle_id,
+        "kind": "workbench.solve",
+        "target_digest": target_digest,
+    }
+
+    def _do_solve() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        nav = QStarNavigator()
+        cal_state = session.get_calibrator_state()
+        raw_state = cal_state.get("raw_state")
+        if isinstance(raw_state, Mapping) and raw_state:
+            try:
+                nav.load_state(raw_state)
+            except Exception:
+                pass
+        try:
+            if (
+                effective_kind == "bqp"
+                and isinstance(problem_input, Mapping)
+                and "n_qubits" in problem_input
+                and "gates" in problem_input
+            ):
+                qres = nav.navigate_bqp(
+                    problem_input["n_qubits"],
+                    problem_input["gates"],
+                    name=str(problem_input.get("name", "circuit")),
+                    source_pin_digest=source_pin_digest,
+                    rank_budget=eff_rank_budget,
+                    max_exact_qubits=eff_max_exact,
+                    patch_widths=eff_pw,
+                    seed=eff_seed,
+                )
+            elif effective_kind == "sat" and isinstance(problem_input, str):
+                qres = nav.navigate_dimacs(
+                    problem_input,
+                    source_pin_digest=source_pin_digest,
+                    probe_centers=probe_centers,
+                )
+            elif (
+                effective_kind == "sat"
+                and isinstance(problem_input, Mapping)
+                and "clauses" in problem_input
+            ):
+                qres = nav.navigate_sat(
+                    problem_input.get("n_vars", 0),
+                    problem_input["clauses"],
+                    source_pin_digest=source_pin_digest,
+                    probe_centers=problem_input.get("probe_centers", probe_centers),
+                )
+            else:
+                qres = nav.navigate_auto(
+                    problem_input,
+                    kind=effective_kind,
+                    source_pin_digest=source_pin_digest,
+                    rank_budget=eff_rank_budget,
+                    max_exact_qubits=eff_max_exact,
+                )
+        except (AlgosolveBridgeError, BQPBridgeError, ValueError, TypeError, KeyError) as exc:
+            raise VLRouterError(f"QStarNavigator solve failed: {exc}") from exc
+
+        ok, errs = verify_obstruction_route_receipt(qres.receipt)
+        if not ok:
+            raise AuthorityRefusedError(f"Obstruction-route receipt verification failed: {errs}")
+        elapsed_ms = round((time.perf_counter() - t0) * 1e3, 3)
+
+        eff_pin = str(qres.receipt["source_pin_digest"])
+        imp_edges: list[list[int]] = []
+        if qres.domain_kind == "sat_cnf":
+            imp_edges = [[int(u), int(v)] for u, v in nav.get_implication_graph(eff_pin).edges()[:64]]
+
+        exported = _sanitize_workbench_json(nav.export_state())
+        # Keep persisted calibrator state compact; SGL-001 implications are persisted separately in session._implications
+        if isinstance(exported, dict) and isinstance(exported.get("sat_engine"), dict):
+            exported["sat_engine"] = {
+                ek: ev for ek, ev in exported["sat_engine"].items() if ek != "implication_graphs"
+            }
+        if isinstance(exported, dict) and isinstance(exported.get("promoted_history"), list):
+            exported["promoted_history"] = exported["promoted_history"][-32:]
+
+        return {
+            "elapsed_ms": elapsed_ms,
+            "implication_edges": imp_edges,
+            "nav_state": exported,
+            "qstar": _sanitize_workbench_json(qres.to_dict()),
+            "receipt": dict(qres.receipt),
+        }
+
+    op_state, result_bytes, executed_now = session.execute_idempotent(
+        "workbench.solve",
+        idem_key,
+        _do_solve,
+        descriptor=op_descriptor,
+        publish=publish,
+        handle_ids=bound_handle_ids,
+    )
+    committed = parse_strict_json(result_bytes)
+    if not isinstance(committed, Mapping) or "receipt" not in committed or "qstar" not in committed:
+        raise VLRouterError("Corrupt committed workbench solve artifact.")
+    q_rcpt = dict(committed["receipt"])
+    ok, errs = verify_obstruction_route_receipt(q_rcpt)
+    if not ok:
+        raise AuthorityRefusedError(f"Committed obstruction-route receipt failed verification: {errs}")
+
+    edges_recorded = 0
+    if executed_now:
+        promoted_list = committed["qstar"].get("promoted_obstructions", [])
+        inv_ids: list[str] = []
+        for idx, obs in enumerate(promoted_list if isinstance(promoted_list, list) else []):
+            if isinstance(obs, Mapping):
+                obs_kind = str(obs.get("kind", "obstruction"))
+                inv_id = f"{q_rcpt['route_id']}:{obs_kind}:{idx}"
+                inv_ids.append(obs_kind)
+                session.record_invariant(inv_id, _sanitize_workbench_json(obs))
+        session.record_calibrator_update(
+            str(q_rcpt["solver_backend"]),
+            f"{q_rcpt['domain_kind']}:{q_rcpt['stratification']}",
+            float(committed.get("elapsed_ms", 0.0)),
+            solved=bool(q_rcpt["independent_verified"]),
+            calibrator_state=committed.get("nav_state"),
+            invariant_ids=inv_ids,
+        )
+        eff_pin = str(q_rcpt["source_pin_digest"])
+        for pair in committed.get("implication_edges", []):
+            if isinstance(pair, list) and len(pair) == 2:
+                session.record_implication(eff_pin, int(pair[0]), int(pair[1]), handle_id=handle_id)
+                edges_recorded += 1
+
+    return {
+        "handle_id": handle_id,
+        "implication_edges_recorded": edges_recorded,
+        "operation": {
+            "executed_now": executed_now,
+            "operation_id": op_state.operation_id,
+            "status": op_state.status,
+        },
+        "qstar": committed["qstar"],
+        "receipt": q_rcpt,
+        "session_id": session.session_id,
+        "session_receipt": session.emit_receipt(),
+        "source_pin_digest": str(q_rcpt["source_pin_digest"]),
+        "status": "PASS",
+    }
+
+
 class VLDaemonRuntime:
     """Persistent single-node Virtual Layer runtime uniting Wedge A storage/routing and Wedge B VI protocol."""
 
@@ -407,6 +783,9 @@ class VLDaemonRuntime:
         self._fleet_lock = threading.RLock()
         self._fleet_engine: Any | None = None
         self.mesh_broker = MeshBroker()
+        self._workbench_lock = threading.RLock()
+        self._workbench_sessions: dict[str, Any] = {}
+        self._default_session_id: str = "default"
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -1062,17 +1441,41 @@ class VLDaemonRuntime:
 
         from vl.vl_lang import run_vl_program, verify_vllang_receipt
 
-        try:
-            result = run_vl_program(source, options=opts) if opts else run_vl_program(source)
-        except TypeError:
+        # Refuse caller-supplied arbitrary filesystem session_dir / session objects over daemon boundary
+        if "session_dir" in opts or "session" in opts:
+            raise AuthorityRefusedError(
+                "Caller-supplied options['session_dir'/'session'] is forbidden on VLDaemon; "
+                "pass 'session_id' to bind to a daemon-confined persistent workbench session."
+            )
+
+        # Optional Stage 16 session binding when session_id or use_session is requested
+        req_sid = payload.get("session_id")
+        if req_sid is None and "session_id" in opts:
+            req_sid = opts.pop("session_id")
+        use_sess = bool(payload.get("use_session", False)) or bool(opts.pop("use_session", False))
+        bind_session = req_sid is not None or use_sess
+        if bind_session and req_sid is not None and (type(req_sid) is not str or not req_sid.strip()):
+            raise VLRouterError("vllang_run 'session_id' must be a non-empty string.")
+
+        def _invoke_vllang() -> Any:
             try:
-                result = run_vl_program(source, **opts)
+                return run_vl_program(source, options=opts) if opts else run_vl_program(source)
+            except TypeError:
+                try:
+                    return run_vl_program(source, **opts)
+                except Exception as exc:
+                    raise VLRouterError(f"VL-Lang execution failed: {exc}") from exc
+            except (VLRouterError, AuthorityRefusedError, EpistemicAdmissionError):
+                raise
             except Exception as exc:
                 raise VLRouterError(f"VL-Lang execution failed: {exc}") from exc
-        except (VLRouterError, AuthorityRefusedError, EpistemicAdmissionError):
-            raise
-        except Exception as exc:
-            raise VLRouterError(f"VL-Lang execution failed: {exc}") from exc
+
+        if bind_session:
+            with self._workbench_lock:
+                opts["session"] = self._get_workbench_session(req_sid)
+                result = _invoke_vllang()
+        else:
+            result = _invoke_vllang()
 
         receipt = (
             result["receipt"]
@@ -1089,6 +1492,198 @@ class VLDaemonRuntime:
         elif ok is False:
             raise AuthorityRefusedError("VL-Lang receipt verification failed.")
         return dict(receipt)
+
+    # --- Stage 16: Bootstrapped Persistent VL Workbench (`/v1/sessions/*`, `/v1/workbench/*`) ---
+
+    def _validate_session_id(self, session_id: str | None) -> str:
+        if session_id is None:
+            return self._default_session_id
+        if type(session_id) is not str or _SESSION_DIR_ID_RE.fullmatch(session_id) is None or ".." in session_id:
+            raise VLRouterError(
+                "session_id must be 1..64 safe ASCII chars [A-Za-z0-9._-] without '..'."
+            )
+        return session_id
+
+    def _get_workbench_session(
+        self,
+        session_id: str | None = None,
+        *,
+        freshness_policy: str = "current",
+    ) -> Any:
+        from vl.session import VLWorkbenchSession
+
+        sid = self._validate_session_id(session_id)
+        with self._workbench_lock:
+            existing = self._workbench_sessions.get(sid)
+            if existing is not None and not getattr(existing, "_closed", False):
+                return existing
+            sessions_root = (self.data_dir / "sessions").resolve()
+            sdir = (sessions_root / sid).resolve()
+            if sessions_root not in sdir.parents:
+                raise AuthorityRefusedError(f"Refused session path escape for {sid!r}.")
+            # Isolate each workbench session with its own ExternalMemoryBus to prevent cross-session mount collisions.
+            session_bus = ExternalMemoryBus(max_local_bytes=self.external_bus.max_local_bytes)
+            sess = VLWorkbenchSession.open(
+                sdir,
+                session_id=sid,
+                external_bus=session_bus,
+                freshness_policy=freshness_policy,
+            )
+            self._workbench_sessions[sid] = sess
+            return sess
+
+    def close_workbench_sessions(self) -> None:
+        with self._workbench_lock:
+            for sess in list(self._workbench_sessions.values()):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            self._workbench_sessions.clear()
+
+    def session_status(self, session_id: str | None = None) -> dict[str, Any]:
+        with self._workbench_lock:
+            sess = self._get_workbench_session(session_id)
+            return sess.status()
+
+    def session_checkpoint(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if payload is not None and not isinstance(payload, Mapping):
+            raise VLRouterError("session_checkpoint body must be a JSON object.")
+        req = payload or {}
+        with self._workbench_lock:
+            sess = self._get_workbench_session(req.get("session_id"))
+            cp = sess.checkpoint()
+            return {"session_id": sess.session_id, **cp}
+
+    def workbench_mount(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("workbench_mount requires a JSON object.")
+        target = payload.get("target") or payload.get("uri") or payload.get("path") or payload.get("url")
+        if type(target) is not str or not target.strip():
+            raise VLRouterError("workbench_mount requires non-empty string 'target' (or 'uri'/'path'/'url').")
+        handle_name = payload.get("name", payload.get("handle_id"))
+        if handle_name is not None and (type(handle_name) is not str or not handle_name.strip()):
+            raise VLRouterError("workbench_mount 'name'/'handle_id' must be a non-empty string.")
+        retain = payload.get("retain", False)
+        if type(retain) is not bool:
+            raise VLRouterError("workbench_mount 'retain' must be a strict bool.")
+
+        from vl.handles import DEFAULT_MAX_HANDLE_BYTES
+
+        max_bytes = payload.get("max_bytes", DEFAULT_MAX_HANDLE_BYTES)
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            raise VLRouterError("workbench_mount 'max_bytes' must be an integer >= 1.")
+
+        allowed_hosts: tuple[str, ...] | None = None
+        if target.strip().lower().startswith("https://"):
+            server_allow = set(self.allowed_external_hosts)
+            raw_allow = payload.get("allowed_hosts")
+            if raw_allow is not None:
+                if (
+                    isinstance(raw_allow, (str, bytes))
+                    or not isinstance(raw_allow, list)
+                    or any(type(h) is not str or not h.strip() for h in raw_allow)
+                ):
+                    raise VLRouterError("workbench_mount 'allowed_hosts' must be a list of non-empty hostnames.")
+                req_hosts = tuple(h.strip().lower() for h in raw_allow)
+                unauthorized = [h for h in req_hosts if h not in server_allow]
+                if unauthorized:
+                    raise AuthorityRefusedError(
+                        f"Refused caller attempt to widen daemon allowed_external_hosts with {unauthorized!r}."
+                    )
+                allowed_hosts = req_hosts
+            else:
+                allowed_hosts = self.allowed_external_hosts
+
+        with self._workbench_lock:
+            sess = self._get_workbench_session(payload.get("session_id"))
+            handle = sess.mount_handle(
+                target.strip(),
+                handle_id=handle_name,
+                allowed_hosts=allowed_hosts,
+                max_bytes=max_bytes,
+                retain=retain,
+            )
+            return {
+                "descriptor": handle.to_descriptor(),
+                "handle_id": handle.handle_id,
+                "mounted": True,
+                "pin_digest": handle.pin_digest,
+                "session_id": sess.session_id,
+                "session_receipt": sess.emit_receipt(),
+            }
+
+    def workbench_solve(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("workbench_solve requires a JSON object.")
+        raw_kind = payload.get("kind", "auto")
+        if type(raw_kind) is not str:
+            raise VLRouterError("workbench_solve 'kind' must be a string (auto|sat|bqp|csp|affine).")
+        kind = raw_kind
+        rank_budget = payload.get("rank_budget", 8)
+        max_exact_qubits = payload.get("max_exact_qubits", 8)
+        patch_widths = payload.get("patch_widths", (2, 3, 4))
+        seed = payload.get("seed", 42)
+        probe_centers = payload.get("probe_centers")
+        idem_key = payload.get("idempotency_key")
+
+        target_ref = (
+            payload.get("target")
+            or payload.get("handle_id")
+            or payload.get("handle")
+            or payload.get("path")
+        )
+        if target_ref is not None:
+            if type(target_ref) is not str or not target_ref.strip():
+                raise VLRouterError("workbench_solve target/handle_id/path must be a non-empty string.")
+            solve_target: str | Mapping[str, Any] = target_ref.strip()
+        elif isinstance(payload.get("spec"), Mapping):
+            solve_target = payload["spec"]
+        elif any(k in payload for k in ("dimacs", "clauses", "gates", "action_matrices", "type")):
+            solve_target = {
+                k: v
+                for k, v in payload.items()
+                if k
+                not in (
+                    "session_id",
+                    "kind",
+                    "rank_budget",
+                    "max_exact_qubits",
+                    "patch_widths",
+                    "seed",
+                    "idempotency_key",
+                )
+            }
+        else:
+            raise VLRouterError(
+                "workbench_solve requires 'target'/'handle_id'/'path', 'dimacs', 'clauses', 'gates', or 'spec'."
+            )
+
+        with self._workbench_lock:
+            sess = self._get_workbench_session(payload.get("session_id"))
+            return workbench_solve_in_session(
+                sess,
+                solve_target,
+                kind=kind,
+                rank_budget=rank_budget,
+                max_exact_qubits=max_exact_qubits,
+                patch_widths=patch_widths,
+                seed=seed,
+                probe_centers=probe_centers,
+                idempotency_key=idem_key,
+            )
+
+    def workbench_bqp(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("workbench_bqp requires a JSON object.")
+        bqp_payload = dict(payload)
+        bqp_payload["kind"] = "bqp"
+        if not any(
+            k in bqp_payload and bqp_payload[k] is not None
+            for k in ("target", "handle_id", "handle", "path", "gates")
+        ):
+            raise VLRouterError("workbench_bqp requires 'n_qubits' + 'gates' or a mounted circuit handle/path.")
+        return self.workbench_solve(bqp_payload)
 
 
 # ============================================================================
@@ -1333,6 +1928,12 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.fleet_status())
                     elif path == "/v1/mesh/status":
                         self._send_json(200, rt.mesh_status())
+                    elif path == "/v1/sessions/status":
+                        qs = urllib.parse.parse_qs(
+                            self.path.split("?", 1)[1] if "?" in self.path else ""
+                        )
+                        sid = (qs.get("session_id") or [None])[0]
+                        self._send_json(200, rt.session_status(session_id=sid))
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
@@ -1392,6 +1993,14 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.mesh_submit(body))
                     elif path == "/v1/vllang/run":
                         self._send_json(200, rt.run_vllang(body))
+                    elif path == "/v1/sessions/checkpoint":
+                        self._send_json(200, rt.session_checkpoint(body))
+                    elif path == "/v1/workbench/mount":
+                        self._send_json(200, rt.workbench_mount(body))
+                    elif path == "/v1/workbench/solve":
+                        self._send_json(200, rt.workbench_solve(body))
+                    elif path == "/v1/workbench/bqp":
+                        self._send_json(200, rt.workbench_bqp(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except MeshVerificationError as exc:
@@ -1668,8 +2277,32 @@ class VLDaemonClient:
         source: str,
         *,
         options: Mapping[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"source": source}
         if options is not None:
             payload["options"] = dict(options)
+        if session_id is not None:
+            payload["session_id"] = session_id
         return self._req("POST", "/v1/vllang/run", payload)
+
+    def run_vllang(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/vllang/run", payload)
+
+    def session_status(self, *, session_id: str | None = None) -> dict[str, Any]:
+        if session_id is not None:
+            q = urllib.parse.urlencode({"session_id": session_id})
+            return self._req("GET", f"/v1/sessions/status?{q}")
+        return self._req("GET", "/v1/sessions/status")
+
+    def session_checkpoint(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._req("POST", "/v1/sessions/checkpoint", {} if payload is None else payload)
+
+    def workbench_mount(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/workbench/mount", payload)
+
+    def workbench_solve(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/workbench/solve", payload)
+
+    def workbench_bqp(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/workbench/bqp", payload)

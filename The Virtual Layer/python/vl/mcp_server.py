@@ -286,6 +286,116 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "inputSchema": {"properties": {}, "type": "object"},
         "name": "vl_fleet_tick",
     },
+    {
+        "description": (
+            "Mount a revision-pinned local file (file:// or path) or allowlisted HTTPS source "
+            "into a persistent VLWorkbenchSession without full-file materialization."
+        ),
+        "inputSchema": {
+            "properties": {
+                "allowed_hosts": {"items": {"type": "string"}, "type": "array"},
+                "handle_id": {"type": "string"},
+                "max_bytes": {"type": "integer"},
+                "name": {"type": "string"},
+                "path": {"type": "string"},
+                "retain": {"default": False, "type": "boolean"},
+                "session_id": {"type": "string"},
+                "target": {"type": "string"},
+                "uri": {"type": "string"},
+                "url": {"type": "string"},
+            },
+            "type": "object",
+        },
+        "name": "vl_workbench_mount",
+    },
+    {
+        "description": (
+            "Run QStarNavigator (native algosolve v9.3 SAT/CSP/Krawtchouk/GF(2) + Clifford+T BQP + "
+            "BinaryAffineCertificate) on a mounted handle, file path, or inline spec inside a persistent "
+            "VLWorkbenchSession, persisting calibrator telemetry, SGL-001 implications, and verified "
+            "vl.obstruction-route.v1 receipt."
+        ),
+        "inputSchema": {
+            "properties": {
+                "clauses": {"type": "array"},
+                "dimacs": {"type": "string"},
+                "gates": {"type": "array"},
+                "handle": {"type": "string"},
+                "handle_id": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "kind": {"default": "auto", "enum": ["auto", "sat", "bqp", "csp", "affine"], "type": "string"},
+                "max_exact_qubits": {"default": 8, "type": "integer"},
+                "n_qubits": {"type": "integer"},
+                "n_vars": {"type": "integer"},
+                "path": {"type": "string"},
+                "probe_centers": {"type": "array"},
+                "rank_budget": {"default": 8, "type": "integer"},
+                "seed": {"default": 42, "type": "integer"},
+                "session_id": {"type": "string"},
+                "spec": {"type": "object"},
+                "target": {"type": "string"},
+            },
+            "type": "object",
+        },
+        "name": "vl_workbench_solve",
+    },
+    {
+        "description": (
+            "Profile a Clifford+T quantum circuit (inline or mounted JSON handle) via ZX H-frame collapse, "
+            "CHP stabilizer simulation, exact Q(sqrt(2)) Hankel cut-rank, and sliding-patch H^1 blindness "
+            "escalation inside a persistent VLWorkbenchSession, emitting vl.obstruction-route.v1."
+        ),
+        "inputSchema": {
+            "properties": {
+                "gates": {"type": "array"},
+                "handle": {"type": "string"},
+                "handle_id": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "max_exact_qubits": {"default": 8, "type": "integer"},
+                "n_qubits": {"type": "integer"},
+                "name": {"type": "string"},
+                "patch_widths": {"items": {"type": "integer"}, "type": "array"},
+                "path": {"type": "string"},
+                "rank_budget": {"default": 8, "type": "integer"},
+                "seed": {"default": 42, "type": "integer"},
+                "session_id": {"type": "string"},
+                "target": {"type": "string"},
+            },
+            "type": "object",
+        },
+        "name": "vl_workbench_bqp",
+    },
+    {
+        "description": (
+            "Seal a consistent-cut RecoveryEnvelope v2 checkpoint into SQLiteRecoveryLineageAuthority "
+            "for a persistent VLWorkbenchSession and return its verified vl.workbench-session.v1 receipt."
+        ),
+        "inputSchema": {
+            "properties": {
+                "session_id": {"type": "string"},
+            },
+            "type": "object",
+        },
+        "name": "vl_session_checkpoint",
+    },
+    {
+        "description": (
+            "Compile and execute a bounded VL-Lang program (optionally bound to a persistent "
+            "VLWorkbenchSession's revision-pinned handles and OperationLedger) and return its verified "
+            "vl.vllang-execution.v1 receipt."
+        ),
+        "inputSchema": {
+            "properties": {
+                "options": {"type": "object"},
+                "session_id": {"type": "string"},
+                "source": {"type": "string"},
+                "use_session": {"default": False, "type": "boolean"},
+            },
+            "required": ["source"],
+            "type": "object",
+        },
+        "name": "vl_vllang_run",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -358,6 +468,16 @@ class VLMcpServer:
             return self.backend.fleet_submit_task(args)
         if name == "vl_fleet_tick":
             return self.backend.fleet_tick(args)
+        if name == "vl_workbench_mount":
+            return self.backend.workbench_mount(args)
+        if name == "vl_workbench_solve":
+            return self.backend.workbench_solve(args)
+        if name == "vl_workbench_bqp":
+            return self.backend.workbench_bqp(args)
+        if name == "vl_session_checkpoint":
+            return self.backend.session_checkpoint(args)
+        if name == "vl_vllang_run":
+            return self.backend.run_vllang(args)
         raise KeyError(f"Unknown MCP tool {name!r}.")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:

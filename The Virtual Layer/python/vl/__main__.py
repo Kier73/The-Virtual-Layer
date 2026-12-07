@@ -23,6 +23,11 @@ Subcommands:
 - `stream-bench`     — Benchmark native Rust `vl-core` real-time Streaming Structural Vision vs Python reference under bounded local RAM.
 - `path-compute`     — Execute active path computation (multi-hop relays or Linux kernel cBPF/UDP/L3-netns) emitting `vl.path-compute-receipt.v1`.
 - `pure-vl-demo`     — Run the Stage 9 M9.4 Simultaneous Live Lifting Showcase (OS/RV32 + live HTTP app + external model + path relays + 100% cross-language audit).
+- `session`          — Manage persistent crash-safe VL workbench sessions (`open|status|checkpoint|resume|gc --dir <path>`).
+- `mount`            — Mount a revision-pinned local file or allowlisted HTTPS source into a session (`<path|https> --session <dir>`).
+- `solve`            — Run `QStarNavigator` (native `algosolve` SAT/CSP + BQP profiler + affine ground) against a file/handle inside a session.
+- `run`              — Execute a real `.vl` (`VL-Lang`) script bound to session handles and committed idempotently via `OperationLedger`.
+- `audit`            — Independently audit a persistent session directory (SQLite lineage + `FVJR` journal + receipt) or any receipt JSON via `audit.py`/`audit.mjs`.
 """
 
 from __future__ import annotations
@@ -204,6 +209,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pvl.add_argument("--max-local-bytes", type=int, default=32_768)
     p_pvl.add_argument("--bench-mb", type=float, default=4.0)
     p_pvl.add_argument("--no-wasm", action="store_true")
+
+    # Stage 16 Real-Work Persistent Workbench Subcommands (22 existing + 5 new = 27)
+    p_sess = sub.add_parser("session", help="Manage crash-safe persistent VL workbench sessions (open|status|checkpoint|resume|gc).")
+    p_sess.add_argument("action", choices=["open", "status", "checkpoint", "resume", "gc"])
+    p_sess.add_argument("--dir", dest="session_dir", type=str, required=True, help="Persistent session directory path.")
+    p_sess.add_argument("--session-id", type=str, default=None, help="Optional explicit session_id (used on open).")
+    p_sess.add_argument("--freshness", choices=["current", "snapshot"], default="current")
+    p_sess.add_argument("--apply", action="store_true", help="For gc: delete unreferenced artifacts (default is dry-run).")
+
+    p_mnt = sub.add_parser("mount", help="Mount a revision-pinned local file or allowlisted HTTPS URL into a workbench session.")
+    p_mnt.add_argument("target", type=str, help="Local file path, file:// URI, or allowlisted https:// URL.")
+    p_mnt.add_argument("--session", dest="session_dir", type=str, required=True, help="Persistent session directory path.")
+    p_mnt.add_argument("--name", type=str, default=None, help="Optional handle_id alias.")
+    p_mnt.add_argument("--allow-host", action="append", default=None, help="Allowlisted HTTPS host (repeatable).")
+    p_mnt.add_argument("--retain", action="store_true", help="Retain observed ranges in the session ArtifactStore.")
+    p_mnt.add_argument("--max-bytes", type=int, default=4 * 1024 * 1024)
+
+    p_sol = sub.add_parser("solve", help="Run QStarNavigator (SAT/CSP/BQP/affine) on a file or mounted handle inside a persistent session.")
+    p_sol.add_argument("target", type=str, help="Path to .cnf/.json file, handle://<id>, or mounted handle id.")
+    p_sol.add_argument("--session", dest="session_dir", type=str, required=True, help="Persistent session directory path.")
+    p_sol.add_argument("--kind", choices=["auto", "sat", "bqp", "csp", "affine"], default="auto")
+    p_sol.add_argument("--freshness", choices=["current", "snapshot"], default="current")
+    p_sol.add_argument("--rank-budget", type=int, default=8)
+    p_sol.add_argument("--max-exact-qubits", type=int, default=8)
+    p_sol.add_argument("--out", type=str, default=None, help="Optional path to write the vl.obstruction-route.v1 receipt JSON.")
+
+    p_run = sub.add_parser("run", help="Execute a real .vl (VL-Lang) script bound to a persistent session's handles and OperationLedger.")
+    p_run.add_argument("program", type=str, help="Path to .vl script file.")
+    p_run.add_argument("--session", dest="session_dir", type=str, required=True, help="Persistent session directory path.")
+    p_run.add_argument("--freshness", choices=["current", "snapshot"], default="current")
+    p_run.add_argument("--seed", type=int, default=20261206)
+    p_run.add_argument("--no-h1-inject", action="store_true", help="Disable synthetic H^1 obstruction injection.")
+    p_run.add_argument("--out", type=str, default=None, help="Optional path to write the vl.vllang-execution.v1 receipt JSON.")
+
+    p_aud = sub.add_parser("audit", help="Verify SQLite recovery lineage + FVJR journal + receipt integrity for a session dir or receipt JSON.")
+    p_aud.add_argument("target", type=str, help="Session directory path or receipt JSON file path.")
+    p_aud.add_argument("--freshness", choices=["current", "snapshot"], default="current")
+    p_aud.add_argument("--node", action="store_true", help="Also cross-verify with node verifiers/audit.mjs and require bit-identical parity.")
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -624,6 +667,312 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _print_json(res)
         return 0 if res["status"] == "PASS" else 1
+
+    if cmd == "session":
+        _ensure_workspace_root()
+        from vl.authority import AuthorityRefusedError
+        from vl.session import VLWorkbenchSession
+
+        try:
+            if ns.action == "open":
+                with VLWorkbenchSession.open(
+                    ns.session_dir,
+                    session_id=ns.session_id,
+                    freshness_policy=ns.freshness,
+                ) as sess:
+                    _print_json({"action": "open", "status": "PASS", **sess.status()})
+                return 0
+            if ns.action == "status":
+                with VLWorkbenchSession.open(
+                    ns.session_dir,
+                    freshness_policy=ns.freshness,
+                ) as sess:
+                    _print_json({"action": "status", "status": "PASS", **sess.status()})
+                return 0
+            if ns.action == "checkpoint":
+                with VLWorkbenchSession.open(
+                    ns.session_dir,
+                    freshness_policy=ns.freshness,
+                ) as sess:
+                    cp = sess.checkpoint()
+                    _print_json({"action": "checkpoint", "session_id": sess.session_id, "status": "PASS", **cp})
+                return 0
+            if ns.action == "resume":
+                with VLWorkbenchSession.resume(
+                    ns.session_dir,
+                    freshness_policy=ns.freshness,
+                ) as sess:
+                    lin = sess.verify_lineage()
+                    _print_json({"action": "resume", "lineage": lin, "status": "PASS", **sess.status()})
+                return 0
+            if ns.action == "gc":
+                with VLWorkbenchSession.open(
+                    ns.session_dir,
+                    freshness_policy=ns.freshness,
+                ) as sess:
+                    rep = sess.gc(
+                        dry_run=not ns.apply,
+                        catalog_complete=bool(ns.apply),
+                        caller_asserts_quiescent=bool(ns.apply),
+                    )
+                    _print_json({"action": "gc", "gc": rep, "session_id": sess.session_id, "status": "PASS"})
+                return 0
+        except (AuthorityRefusedError, ValueError, OSError, KeyError) as exc:
+            _print_json(
+                {
+                    "action": ns.action,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "REFUSED",
+                }
+            )
+            print(f"vl session {ns.action} refused: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:  # noqa: BLE001
+            _print_json(
+                {
+                    "action": ns.action,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "REFUSED",
+                }
+            )
+            print(f"vl session {ns.action} failed: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "mount":
+        _ensure_workspace_root()
+        from vl.authority import AuthorityRefusedError
+        from vl.session import VLWorkbenchSession
+
+        try:
+            with VLWorkbenchSession.open(ns.session_dir) as sess:
+                handle = sess.mount_handle(
+                    ns.target,
+                    handle_id=ns.name,
+                    allowed_hosts=ns.allow_host,
+                    max_bytes=ns.max_bytes,
+                    retain=bool(ns.retain),
+                )
+                _print_json(
+                    {
+                        "descriptor": handle.to_descriptor(),
+                        "handle_id": handle.handle_id,
+                        "pin_digest": handle.pin_digest,
+                        "session_id": sess.session_id,
+                        "session_receipt": sess.emit_receipt(),
+                        "status": "PASS",
+                    }
+                )
+            return 0
+        except (AuthorityRefusedError, ValueError, OSError, KeyError) as exc:
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "REFUSED",
+                    "target": ns.target,
+                }
+            )
+            print(f"vl mount refused: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "solve":
+        _ensure_workspace_root()
+        from vl.authority import AuthorityRefusedError
+        from vl.daemon import workbench_solve_in_session
+        from vl.session import VLWorkbenchSession
+
+        try:
+            with VLWorkbenchSession.open(ns.session_dir, freshness_policy=ns.freshness) as sess:
+                res = workbench_solve_in_session(
+                    sess,
+                    ns.target,
+                    kind=ns.kind,
+                    rank_budget=ns.rank_budget,
+                    max_exact_qubits=ns.max_exact_qubits,
+                )
+                if ns.out:
+                    Path(ns.out).write_text(
+                        json.dumps(res["receipt"], indent=2, sort_keys=True, allow_nan=False) + "\n",
+                        encoding="utf-8",
+                    )
+                _print_json(res)
+            return 0
+        except (AuthorityRefusedError, ValueError, OSError, KeyError) as exc:
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "REFUSED",
+                    "target": ns.target,
+                }
+            )
+            print(f"vl solve refused: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "run":
+        _ensure_workspace_root()
+        from vl.authority import AuthorityRefusedError
+        from vl.daemon import MAX_VLLANG_SOURCE_BYTES
+        from vl.session import VLWorkbenchSession
+        from vl.vl_lang import VLLangRuntime, verify_vllang_receipt
+
+        try:
+            prog_path = Path(ns.program)
+            if not prog_path.is_file():
+                raise ValueError(f"VL-Lang program file not found: {prog_path}")
+            source = prog_path.read_text(encoding="utf-8")
+            if len(source.encode("utf-8")) > MAX_VLLANG_SOURCE_BYTES:
+                raise ValueError(f"VL-Lang source exceeds {MAX_VLLANG_SOURCE_BYTES} byte cap.")
+            with VLWorkbenchSession.open(ns.session_dir, freshness_policy=ns.freshness) as sess:
+                rt = VLLangRuntime()
+                exec_res = rt.execute_source(
+                    source,
+                    options={
+                        "inject_h1_obstruction": not ns.no_h1_inject,
+                        "seed": ns.seed,
+                        "session": sess,
+                    },
+                )
+                verify_vllang_receipt(exec_res.receipt)
+                if ns.out:
+                    Path(ns.out).write_text(
+                        json.dumps(exec_res.receipt, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                        encoding="utf-8",
+                    )
+                _print_json(
+                    {
+                        "artifacts": exec_res.artifacts,
+                        "program": str(prog_path.resolve()),
+                        "receipt": exec_res.receipt,
+                        "session_id": sess.session_id,
+                        "session_receipt": sess.emit_receipt(),
+                        "status": "PASS",
+                    }
+                )
+            return 0
+        except (AuthorityRefusedError, ValueError, OSError, KeyError) as exc:
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "program": ns.program,
+                    "refused": True,
+                    "status": "REFUSED",
+                }
+            )
+            print(f"vl run refused: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "audit":
+        _ensure_workspace_root()
+        import tempfile
+
+        target_path = Path(ns.target)
+        audit_py = WORKSPACE_ROOT / "verifiers" / "audit.py"
+        audit_mjs = WORKSPACE_ROOT / "verifiers" / "audit.mjs"
+
+        def _run_standalone_auditors(bundle_file: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            r_py = subprocess.run(
+                [sys.executable, str(audit_py), "--bundle", str(bundle_file)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if r_py.returncode != 0:
+                raise ValueError(f"audit.py failed: {(r_py.stderr or r_py.stdout).strip()}")
+            py_obj = json.loads(r_py.stdout)
+            js_obj: dict[str, Any] | None = None
+            if ns.node:
+                r_js = subprocess.run(
+                    ["node", str(audit_mjs), "--bundle", str(bundle_file)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if r_js.returncode != 0:
+                    raise ValueError(f"audit.mjs failed: {(r_js.stderr or r_js.stdout).strip()}")
+                js_obj = json.loads(r_js.stdout)
+                if js_obj != py_obj:
+                    raise ValueError("audit.py vs audit.mjs output parity mismatch.")
+            return py_obj, js_obj
+
+        try:
+            if target_path.is_dir():
+                from vl.handles import ensure_filevisor_importable
+                from vl.session import VLWorkbenchSession, verify_workbench_session_receipt
+
+                ensure_filevisor_importable()
+                from filevisor.journal import JournalReader
+
+                paths = VLWorkbenchSession._paths(target_path.resolve())
+                if not paths["meta"].is_file():
+                    raise ValueError(f"Not a VLWorkbenchSession directory (missing meta.json): {target_path}")
+                with JournalReader(paths["journal_dat"], paths["journal_idx"]) as reader:
+                    journal_frames = reader.verify()
+                with VLWorkbenchSession.open(target_path, freshness_policy=ns.freshness) as sess:
+                    lin = sess.verify_lineage()
+                    receipt = sess.emit_receipt()
+                    ok_rec, rec_errs = verify_workbench_session_receipt(receipt)
+                    if not ok_rec:
+                        raise ValueError(f"Session receipt verification failed: {rec_errs}")
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                    tf.write(json.dumps(receipt, sort_keys=True, allow_nan=False))
+                    tmp_bundle = Path(tf.name)
+                try:
+                    py_out, js_out = _run_standalone_auditors(tmp_bundle)
+                finally:
+                    tmp_bundle.unlink(missing_ok=True)
+                out_doc: dict[str, Any] = {
+                    "audit_py": py_out,
+                    "journal_frame_count": journal_frames,
+                    "journal_verified": True,
+                    "lineage": lin,
+                    "receipt": receipt,
+                    "session_dir": str(target_path.resolve()),
+                    "status": "PASS",
+                    "target_kind": "session_dir",
+                }
+                if js_out is not None:
+                    out_doc["audit_mjs"] = js_out
+                    out_doc["parity_exact"] = py_out == js_out
+                _print_json(out_doc)
+                return 0
+
+            if target_path.is_file():
+                py_out, js_out = _run_standalone_auditors(target_path.resolve())
+                out_doc = {
+                    "audit_py": py_out,
+                    "bundle_path": str(target_path.resolve()),
+                    "status": "PASS",
+                    "target_kind": "receipt_json",
+                }
+                if js_out is not None:
+                    out_doc["audit_mjs"] = js_out
+                    out_doc["parity_exact"] = py_out == js_out
+                _print_json(out_doc)
+                return 0
+
+            raise ValueError(f"Audit target does not exist: {target_path}")
+        except Exception as exc:  # noqa: BLE001
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "FAIL",
+                    "target": ns.target,
+                }
+            )
+            print(f"vl audit failed: {exc}", file=sys.stderr)
+            return 1
 
     return 2
 

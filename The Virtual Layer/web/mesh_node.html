@@ -197,7 +197,12 @@
     }
 
     function ensureClient(overrides = {}) {
-      const nodeId = (overrides.nodeId || nodeIdIn.value || "browser-wasm-node").trim();
+      const nodeId = (
+        overrides.nodeId ||
+        (!overrides.forceNew && client ? client.nodeId : "") ||
+        nodeIdIn.value ||
+        "browser-wasm-node"
+      ).trim();
       const token = overrides.bearerToken !== undefined ? overrides.bearerToken : getActiveToken();
       if (!client || client.nodeId !== nodeId || overrides.forceNew) {
         client = new MeshWorkerClient({

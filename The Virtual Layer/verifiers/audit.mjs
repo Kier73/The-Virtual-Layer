@@ -1533,6 +1533,166 @@ export function runSelftest(vectorsPath = null) {
     stage15Checks++;
   }
 
+  // Stage 16 selftest: `vl.workbench-session.v1` + `vl.obstruction-route.v1` positive & negative controls
+  let stage16Checks = 0;
+  const wsBody = {
+    admission_mode: "transition_congruent",
+    calibrator_observations: 5,
+    freshness_policy: "current",
+    implication_edges: 3,
+    journal_frame_count: 12,
+    journal_head_digest: "a".repeat(64),
+    lineage_generation: 2,
+    lineage_verified: true,
+    mounted_handle_count: 3,
+    operations_committed: 4,
+    operations_published: 4,
+    schema: "vl.workbench-session.v1",
+    session_id: "selftest-session",
+    strong_pin_count: 2,
+  };
+  const wsOk = { ...wsBody, receipt_digest: domainDigest("vl.workbench-session.v1", wsBody) };
+  if (auditWorkbenchSessionReceipt(wsOk).status !== "PASS") {
+    throw new AuditError("Valid vl.workbench-session.v1 failed selftest");
+  }
+  stage16Checks++;
+
+  const wsZeroBody = {
+    admission_mode: "refused",
+    calibrator_observations: 0,
+    freshness_policy: "snapshot",
+    implication_edges: 0,
+    journal_frame_count: 0,
+    journal_head_digest: GENESIS_DIGEST,
+    lineage_generation: 0,
+    lineage_verified: false,
+    mounted_handle_count: 0,
+    operations_committed: 0,
+    operations_published: 0,
+    schema: "vl.workbench-session.v1",
+    session_id: "selftest-session-zero",
+    strong_pin_count: 0,
+  };
+  const wsZeroOk = { ...wsZeroBody, receipt_digest: domainDigest("vl.workbench-session.v1", wsZeroBody) };
+  if (auditWorkbenchSessionReceipt(wsZeroOk).status !== "PASS") {
+    throw new AuditError("Valid zero vl.workbench-session.v1 failed selftest");
+  }
+  stage16Checks++;
+
+  const forgedWs = (overrides) => {
+    const b = { ...wsBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.workbench-session.v1", b) };
+  };
+  for (const badWs of [
+    { ...wsOk, receipt_digest: "0".repeat(64) },
+    forgedWs({ session_id: "   " }),
+    forgedWs({ lineage_generation: -1 }),
+    forgedWs({ journal_frame_count: -1 }),
+    forgedWs({ journal_head_digest: "not-hex" }),
+    forgedWs({ mounted_handle_count: 2, strong_pin_count: 3 }),
+    forgedWs({ operations_committed: 3, operations_published: 4 }),
+    forgedWs({ admission_mode: "bogus_mode" }),
+    forgedWs({ freshness_policy: "stale" }),
+    forgedWs({ calibrator_observations: -1 }),
+    forgedWs({ implication_edges: -1 }),
+    forgedWs({ lineage_verified: 1 }),
+    forgedWs({ calibrator_observations: 1.5 }),
+    forgedWs({ mounted_handle_count: true }),
+    { ...wsOk, extra: 1 },
+  ]) {
+    let rejected = false;
+    try {
+      auditWorkbenchSessionReceipt(badWs);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.workbench-session.v1 unexpectedly accepted");
+    stage16Checks++;
+  }
+
+  const orBody = {
+    calibrator_score_ppm: 1250000,
+    coupling_order_kappa: 2,
+    domain_kind: "sat_cnf",
+    global_rank_or_backdoor: 4,
+    independent_verified: true,
+    local_h1_blind: true,
+    problem_digest: "b".repeat(64),
+    qstar_promoted: true,
+    route_id: "selftest-route-01",
+    schema: "vl.obstruction-route.v1",
+    solver_backend: "delsarte_krawtchouk",
+    source_pin_digest: "a".repeat(64),
+    stratification: "obstruction_certified",
+    verdict: "UNSAT",
+    witness_digest: "c".repeat(64),
+  };
+  const orOk = { ...orBody, receipt_digest: domainDigest("vl.obstruction-route.v1", orBody) };
+  if (auditObstructionRouteReceipt(orOk).status !== "PASS") {
+    throw new AuditError("Valid vl.obstruction-route.v1 failed selftest");
+  }
+  stage16Checks++;
+
+  const orUnkBody = {
+    calibrator_score_ppm: 0,
+    coupling_order_kappa: 1,
+    domain_kind: "bqp_circuit",
+    global_rank_or_backdoor: 0,
+    independent_verified: false,
+    local_h1_blind: false,
+    problem_digest: "d".repeat(64),
+    qstar_promoted: false,
+    route_id: "selftest-route-unknown",
+    schema: "vl.obstruction-route.v1",
+    solver_backend: "hankel_profiler",
+    source_pin_digest: "e".repeat(64),
+    stratification: "indeterminate",
+    verdict: "UNKNOWN",
+    witness_digest: "f".repeat(64),
+  };
+  const orUnkOk = { ...orUnkBody, receipt_digest: domainDigest("vl.obstruction-route.v1", orUnkBody) };
+  if (auditObstructionRouteReceipt(orUnkOk).status !== "PASS") {
+    throw new AuditError("Valid UNKNOWN vl.obstruction-route.v1 failed selftest");
+  }
+  stage16Checks++;
+
+  const forgedOr = (overrides) => {
+    const b = { ...orBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.obstruction-route.v1", b) };
+  };
+  for (const badOr of [
+    { ...orOk, receipt_digest: "0".repeat(64) },
+    forgedOr({ route_id: "" }),
+    forgedOr({ domain_kind: "quantum_magic" }),
+    forgedOr({ stratification: "bogus_strat" }),
+    forgedOr({ verdict: "MAYBE" }),
+    forgedOr({ solver_backend: "  " }),
+    forgedOr({ verdict: "UNSAT", independent_verified: false }),
+    forgedOr({ verdict: "SAT", independent_verified: false }),
+    forgedOr({ verdict: "EXACT", independent_verified: false }),
+    forgedOr({ verdict: "OBSTRUCTED", independent_verified: false }),
+    forgedOr({ independent_verified: 1 }),
+    forgedOr({ qstar_promoted: "yes" }),
+    forgedOr({ coupling_order_kappa: 0 }),
+    forgedOr({ local_h1_blind: 0 }),
+    forgedOr({ global_rank_or_backdoor: -1 }),
+    forgedOr({ calibrator_score_ppm: -1 }),
+    forgedOr({ calibrator_score_ppm: 12.5 }),
+    forgedOr({ source_pin_digest: "bad" }),
+    forgedOr({ problem_digest: "bad" }),
+    forgedOr({ witness_digest: "bad" }),
+    { ...orOk, extra: 1 },
+  ]) {
+    let rejected = false;
+    try {
+      auditObstructionRouteReceipt(badOr);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.obstruction-route.v1 unexpectedly accepted");
+    stage16Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -1541,6 +1701,7 @@ export function runSelftest(vectorsPath = null) {
     stage13_checks: stage13Checks,
     stage14_checks: stage14Checks,
     stage15_checks: stage15Checks,
+    stage16_checks: stage16Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3853,6 +4014,244 @@ export function auditVllangExecutionReceipt(bundle) {
   };
 }
 
+const WORKBENCH_ADMISSION_MODES = new Set([
+  "task_sufficient",
+  "transition_congruent",
+  "refused",
+]);
+const WORKBENCH_FRESHNESS_POLICIES = new Set(["snapshot", "current"]);
+const OBSTRUCTION_DOMAIN_KINDS = new Set([
+  "sat_cnf",
+  "csp",
+  "bqp_circuit",
+  "affine_ground",
+]);
+const OBSTRUCTION_STRATIFICATIONS = new Set([
+  "navigated_p",
+  "quotient_reduced",
+  "obstruction_certified",
+  "indeterminate",
+]);
+const OBSTRUCTION_VERDICTS = new Set([
+  "SAT",
+  "UNSAT",
+  "EXACT",
+  "OBSTRUCTED",
+  "UNKNOWN",
+]);
+const OBSTRUCTION_DECISIVE_VERDICTS = new Set([
+  "SAT",
+  "UNSAT",
+  "EXACT",
+  "OBSTRUCTED",
+]);
+
+export function auditWorkbenchSessionReceipt(bundle) {
+  const expectedKeys = [
+    "admission_mode",
+    "calibrator_observations",
+    "freshness_policy",
+    "implication_edges",
+    "journal_frame_count",
+    "journal_head_digest",
+    "lineage_generation",
+    "lineage_verified",
+    "mounted_handle_count",
+    "operations_committed",
+    "operations_published",
+    "receipt_digest",
+    "schema",
+    "session_id",
+    "strong_pin_count",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("WorkbenchSessionReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.workbench-session.v1") {
+    throw new AuditError("Invalid WorkbenchSessionReceipt schema");
+  }
+  if (typeof bundle.session_id !== "string" || !bundle.session_id.trim()) {
+    throw new AuditError("WorkbenchSessionReceipt session_id must be non-empty string");
+  }
+
+  const lineageGeneration = reqStage11IntJs(bundle.lineage_generation, "lineage_generation", 0);
+  const journalFrameCount = reqStage11IntJs(bundle.journal_frame_count, "journal_frame_count", 0);
+  const journalHeadDigest = requireSha256HexJs(bundle.journal_head_digest, "journal_head_digest");
+
+  const mountedHandleCount = reqStage11IntJs(bundle.mounted_handle_count, "mounted_handle_count", 0);
+  const strongPinCount = reqStage11IntJs(
+    bundle.strong_pin_count,
+    "strong_pin_count",
+    0,
+    mountedHandleCount
+  );
+
+  const operationsCommitted = reqStage11IntJs(bundle.operations_committed, "operations_committed", 0);
+  const operationsPublished = reqStage11IntJs(
+    bundle.operations_published,
+    "operations_published",
+    0,
+    operationsCommitted
+  );
+
+  const admissionMode = bundle.admission_mode;
+  if (typeof admissionMode !== "string" || !WORKBENCH_ADMISSION_MODES.has(admissionMode)) {
+    throw new AuditError(`WorkbenchSessionReceipt invalid admission_mode: ${admissionMode}`);
+  }
+
+  const freshnessPolicy = bundle.freshness_policy;
+  if (typeof freshnessPolicy !== "string" || !WORKBENCH_FRESHNESS_POLICIES.has(freshnessPolicy)) {
+    throw new AuditError(`WorkbenchSessionReceipt invalid freshness_policy: ${freshnessPolicy}`);
+  }
+
+  const calibratorObservations = reqStage11IntJs(
+    bundle.calibrator_observations,
+    "calibrator_observations",
+    0
+  );
+  const implicationEdges = reqStage11IntJs(bundle.implication_edges, "implication_edges", 0);
+
+  if (typeof bundle.lineage_verified !== "boolean") {
+    throw new AuditError("WorkbenchSessionReceipt lineage_verified must be boolean");
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.workbench-session.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("WorkbenchSessionReceipt receipt_digest mismatch");
+  }
+
+  return {
+    admission_mode: admissionMode,
+    calibrator_observations: calibratorObservations,
+    freshness_policy: freshnessPolicy,
+    implication_edges: implicationEdges,
+    journal_frame_count: journalFrameCount,
+    journal_head_digest: journalHeadDigest,
+    lineage_generation: lineageGeneration,
+    lineage_verified: bundle.lineage_verified,
+    mounted_handle_count: mountedHandleCount,
+    operations_committed: operationsCommitted,
+    operations_published: operationsPublished,
+    receipt_digest: expRdg,
+    session_id: bundle.session_id,
+    status: "PASS",
+    strong_pin_count: strongPinCount,
+  };
+}
+
+export function auditObstructionRouteReceipt(bundle) {
+  const expectedKeys = [
+    "calibrator_score_ppm",
+    "coupling_order_kappa",
+    "domain_kind",
+    "global_rank_or_backdoor",
+    "independent_verified",
+    "local_h1_blind",
+    "problem_digest",
+    "qstar_promoted",
+    "receipt_digest",
+    "route_id",
+    "schema",
+    "solver_backend",
+    "source_pin_digest",
+    "stratification",
+    "verdict",
+    "witness_digest",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("ObstructionRouteReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.obstruction-route.v1") {
+    throw new AuditError("Invalid ObstructionRouteReceipt schema");
+  }
+  if (typeof bundle.route_id !== "string" || !bundle.route_id.trim()) {
+    throw new AuditError("ObstructionRouteReceipt route_id must be non-empty string");
+  }
+
+  const domainKind = bundle.domain_kind;
+  if (typeof domainKind !== "string" || !OBSTRUCTION_DOMAIN_KINDS.has(domainKind)) {
+    throw new AuditError(`ObstructionRouteReceipt invalid domain_kind: ${domainKind}`);
+  }
+
+  const stratification = bundle.stratification;
+  if (typeof stratification !== "string" || !OBSTRUCTION_STRATIFICATIONS.has(stratification)) {
+    throw new AuditError(`ObstructionRouteReceipt invalid stratification: ${stratification}`);
+  }
+
+  const verdict = bundle.verdict;
+  if (typeof verdict !== "string" || !OBSTRUCTION_VERDICTS.has(verdict)) {
+    throw new AuditError(`ObstructionRouteReceipt invalid verdict: ${verdict}`);
+  }
+
+  if (typeof bundle.solver_backend !== "string" || !bundle.solver_backend.trim()) {
+    throw new AuditError("ObstructionRouteReceipt solver_backend must be non-empty string");
+  }
+
+  if (typeof bundle.independent_verified !== "boolean") {
+    throw new AuditError("ObstructionRouteReceipt independent_verified must be boolean");
+  }
+  if (OBSTRUCTION_DECISIVE_VERDICTS.has(verdict) && bundle.independent_verified !== true) {
+    throw new AuditError(
+      `ObstructionRouteReceipt verdict ${verdict} requires independent_verified === true`
+    );
+  }
+
+  if (typeof bundle.qstar_promoted !== "boolean") {
+    throw new AuditError("ObstructionRouteReceipt qstar_promoted must be boolean");
+  }
+
+  const couplingOrderKappa = reqStage11IntJs(bundle.coupling_order_kappa, "coupling_order_kappa", 1);
+
+  if (typeof bundle.local_h1_blind !== "boolean") {
+    throw new AuditError("ObstructionRouteReceipt local_h1_blind must be boolean");
+  }
+
+  const globalRankOrBackdoor = reqStage11IntJs(
+    bundle.global_rank_or_backdoor,
+    "global_rank_or_backdoor",
+    0
+  );
+  const calibratorScorePpm = reqStage11IntJs(
+    bundle.calibrator_score_ppm,
+    "calibrator_score_ppm",
+    0
+  );
+
+  const sourcePinDigest = requireSha256HexJs(bundle.source_pin_digest, "source_pin_digest");
+  const problemDigest = requireSha256HexJs(bundle.problem_digest, "problem_digest");
+  const witnessDigest = requireSha256HexJs(bundle.witness_digest, "witness_digest");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.obstruction-route.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("ObstructionRouteReceipt receipt_digest mismatch");
+  }
+
+  return {
+    calibrator_score_ppm: calibratorScorePpm,
+    coupling_order_kappa: couplingOrderKappa,
+    domain_kind: domainKind,
+    global_rank_or_backdoor: globalRankOrBackdoor,
+    independent_verified: bundle.independent_verified,
+    local_h1_blind: bundle.local_h1_blind,
+    problem_digest: problemDigest,
+    qstar_promoted: bundle.qstar_promoted,
+    receipt_digest: expRdg,
+    route_id: bundle.route_id,
+    solver_backend: bundle.solver_backend,
+    source_pin_digest: sourcePinDigest,
+    status: "PASS",
+    stratification,
+    verdict,
+    witness_digest: witnessDigest,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -3897,6 +4296,10 @@ export function auditAnyBundle(bundle) {
       return auditFab16mMeshReceipt(bundle);
     case "vl.vllang-execution.v1":
       return auditVllangExecutionReceipt(bundle);
+    case "vl.workbench-session.v1":
+      return auditWorkbenchSessionReceipt(bundle);
+    case "vl.obstruction-route.v1":
+      return auditObstructionRouteReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -3914,6 +4317,13 @@ if (isMain) {
   } else if (args[0] === "--bundle") {
     const raw = fs.readFileSync(args[1], "utf8");
     const bundle = scanStrictJsonTokens(raw, false);
+    if (
+      bundle &&
+      typeof bundle === "object" &&
+      (bundle.schema === "vl.workbench-session.v1" || bundle.schema === "vl.obstruction-route.v1")
+    ) {
+      scanStrictJsonTokens(raw, true);
+    }
     const res = auditAnyBundle(bundle);
     console.log(JSON.stringify(res));
   } else {

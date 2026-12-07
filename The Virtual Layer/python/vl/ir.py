@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -64,6 +65,26 @@ MAX_CA_FALLBACK_CELL_STEPS: int = 2_000_000
 MAX_GF2_FALLBACK_OPS: int = 5_000_000
 MAX_VM_REG_BITS: int = 11
 DEFAULT_MAX_CACHE_ENTRIES: int = 64
+MAX_EXACT_QUBITS_CEILING: int = 12
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _require_strict_int(val: Any, label: str, *, lo: int | None = None, hi: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise VLRouterError(f"{label} must be an integer (not bool).")
+    if lo is not None and val < lo:
+        raise VLRouterError(f"{label} must be >= {lo}.")
+    if hi is not None and val > hi:
+        raise VLRouterError(f"{label} must be <= {hi}.")
+    return val
+
+
+def _validate_optional_hex64(val: Any, label: str) -> str | None:
+    if val is None:
+        return None
+    if type(val) is not str or _HEX64_RE.fullmatch(val) is None:
+        raise VLRouterError(f"{label} must be a 64-char lowercase hex SHA-256 digest.")
+    return val
 
 
 class VLRouterError(ValueError):
@@ -74,6 +95,23 @@ def _ensure_workspace_on_path() -> None:
     ws = str(WORKSPACE_ROOT)
     if ws not in sys.path:
         sys.path.insert(0, ws)
+
+
+def _sanitize_canonical(obj: Any) -> Any:
+    """Recursively normalize dicts/tuples/scalars into canonical-JSON-safe Python primitives."""
+    if obj is None or type(obj) is bool or type(obj) is int or type(obj) is str:
+        return obj
+    if type(obj) is float:
+        if not math.isfinite(obj):
+            return str(obj)
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_canonical(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_canonical(x) for x in obj]
+    if hasattr(obj, "item") and callable(obj.item):
+        return _sanitize_canonical(obj.item())
+    return str(obj)
 
 
 def _step_elementary_ca(bits: list[int], rule: int, steps: int) -> list[int]:
@@ -248,6 +286,16 @@ class VLRouter:
         self._max_cache_entries = max(1, int(max_cache_entries))
         self._rho_cache: OrderedDict[str, RhoOrbitAtlas] = OrderedDict()
         self._gf2_mem_cache: OrderedDict[str, Any] = OrderedDict()
+        self._qstar_navigator: Any | None = None
+
+    def _get_qstar_navigator(self) -> Any:
+        with self._cache_lock:
+            if self._qstar_navigator is None:
+                _ensure_workspace_on_path()
+                from adapters.algosolve_bridge import QStarNavigator
+
+                self._qstar_navigator = QStarNavigator()
+            return self._qstar_navigator
 
     def _lru_get(self, cache: OrderedDict[str, Any], key: str) -> Any | None:
         with self._cache_lock:
@@ -343,8 +391,12 @@ class VLRouter:
             return "rv32_program"
         if "p" in payload and "pattern" in payload:
             return "symplectic_navigate"
-        if "clauses" in payload and "n_vars" in payload:
+        if ("clauses" in payload and "n_vars" in payload) or "dimacs" in payload:
             return "sat_solve"
+        if "gates" in payload and "n_qubits" in payload:
+            return "bqp_profile"
+        if ("action_matrices" in payload and "observer_rows" in payload) or "qstar_payload" in payload:
+            return "qstar_navigate"
         if "tensor_op" in payload:
             return "tensor_op"
         if "wasm_op" in payload:
@@ -378,6 +430,8 @@ class VLRouter:
             "rv32_program": self._route_rv32_program,
             "symplectic_navigate": self._route_symplectic,
             "sat_solve": self._route_sat,
+            "bqp_profile": self._route_bqp_profile,
+            "qstar_navigate": self._route_qstar_navigate,
             "tensor_op": self._route_tensor_op,
             "wasm_eval": self._route_wasm,
             "data_ground": self._route_data_ground,
@@ -1127,7 +1181,7 @@ class VLRouter:
         )
 
     # ------------------------------------------------------------------
-    # Route 7: SAT A17 Obstruction Router
+    # Route 7: SAT A17 Obstruction Router + Stage 16 Algosolve / Q* Upgrade
     # ------------------------------------------------------------------
     def _route_sat(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
         _ensure_workspace_on_path()
@@ -1135,10 +1189,166 @@ class VLRouter:
 
         t0 = time.perf_counter()
         p = task.payload
-        n_vars = int(p["n_vars"])
+        dimacs_src = p.get("dimacs")
+        engine_pref = str(p.get("engine", "auto")).strip().lower()
+        use_qstar_explicit = bool(p.get("use_qstar", False)) or (engine_pref in ("algosolve", "qstar"))
+        probe_centers = p.get("probe_centers")
+        source_pin_digest = _validate_optional_hex64(p.get("source_pin_digest"), "sat_solve 'source_pin_digest'")
+        max_conflicts = _require_strict_int(p.get("max_conflicts", 200_000), "sat_solve 'max_conflicts'", lo=1)
+
+        if dimacs_src is not None:
+            if type(dimacs_src) is not str or not dimacs_src.strip():
+                raise VLRouterError("sat_solve 'dimacs' must be a non-empty DIMACS CNF string.")
+            from adapters.algosolve_bridge import AlgosolveBridgeError, verify_obstruction_route_receipt
+
+            nav = self._get_qstar_navigator()
+            try:
+                qres = nav.navigate_dimacs(
+                    dimacs_src,
+                    source_pin_digest=source_pin_digest,
+                    probe_centers=probe_centers,
+                    max_conflicts=max_conflicts,
+                )
+            except AlgosolveBridgeError as exc:
+                raise VLRouterError(f"sat_solve dimacs failed: {exc}") from exc
+            ok, errs = verify_obstruction_route_receipt(qres.receipt)
+            if not ok:
+                raise AuthorityRefusedError(f"Invalid obstruction-route receipt: {errs}")
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            assign = qres.witness.get("assignment")
+            model_map = (
+                {str(idx + 1): bool(val) for idx, val in enumerate(assign)}
+                if isinstance(assign, Sequence) and not isinstance(assign, (str, bytes))
+                else None
+            )
+            obs_cert = (
+                _sanitize_canonical(qres.promoted_obstructions[0])
+                if qres.promoted_obstructions
+                else _sanitize_canonical(qres.witness.get("unsat_certificate"))
+            )
+            canon_res: dict[str, Any] = {
+                "coupling_order_kappa": int(qres.coupling_order_kappa),
+                "independent_verified": bool(qres.independent_verified),
+                "model": model_map,
+                "obstruction_certificate": obs_cert,
+                "obstruction_receipt": dict(qres.receipt),
+                "promoted_obstructions": _sanitize_canonical(qres.promoted_obstructions),
+                "qstar_promoted": bool(qres.qstar_promoted),
+                "route": qres.stratification,
+                "solver_backend": qres.solver_backend,
+                "status": qres.verdict,
+                "work": max(1, int(qres.global_rank_or_backdoor) + 1),
+            }
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(canon_res["work"]))
+            ep = (
+                EpistemicStatus.CERTIFIED_GROUND
+                if (qres.verdict in ("SAT", "UNSAT") and qres.independent_verified)
+                else EpistemicStatus.OBSERVED
+            )
+            if ep.is_admissible_ground:
+                dec = self._require_certified_allow(
+                    hv, task=task, ground_fingerprint=qres.receipt["receipt_digest"], cost=cost, label="sat_solve"
+                )
+            else:
+                self._require_within_ceiling(hv, cost, "sat_solve")
+                dec = "ALLOW"
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen=f"sat:qstar.{qres.stratification}",
+                backend_used=qres.solver_backend,
+                lift_applied=bool(qres.qstar_promoted or obs_cert is not None),
+                cache_hit=False,
+                epistemic_status=ep.value,
+                hypervisor_decision=dec,
+                ground_fingerprint=qres.receipt["receipt_digest"] if ep.is_admissible_ground else None,
+                cost_vector=cost.to_dict(),
+                result=canon_res,
+            )
+
+        if "n_vars" not in p or "clauses" not in p:
+            raise VLRouterError("sat_solve requires ('n_vars' and 'clauses') or 'dimacs'.")
+        n_vars = _require_strict_int(p["n_vars"], "sat_solve 'n_vars'", lo=0)
         clauses = [[int(lit) for lit in cl] for cl in p["clauses"]]
-        budget = int(p.get("work_budget", 5_000))
-        allowance = int(p.get("horn_backdoor_allowance", 1))
+        budget = _require_strict_int(p.get("work_budget", 5_000), "sat_solve 'work_budget'", lo=1)
+        allowance = _require_strict_int(
+            p.get("horn_backdoor_allowance", 1), "sat_solve 'horn_backdoor_allowance'", lo=0
+        )
+
+        if use_qstar_explicit or probe_centers is not None or n_vars > 32 or len(clauses) > 64:
+            from adapters.algosolve_bridge import AlgosolveBridgeError, verify_obstruction_route_receipt
+
+            nav = self._get_qstar_navigator()
+            try:
+                qres = nav.navigate_sat(
+                    n_vars,
+                    clauses,
+                    source_pin_digest=source_pin_digest,
+                    probe_centers=probe_centers,
+                    max_conflicts=max_conflicts,
+                )
+            except AlgosolveBridgeError as exc:
+                raise VLRouterError(f"sat_solve algosolve failed: {exc}") from exc
+            ok, errs = verify_obstruction_route_receipt(qres.receipt)
+            if not ok:
+                raise AuthorityRefusedError(f"Invalid obstruction-route receipt: {errs}")
+            elapsed_ms = (time.perf_counter() - t0) * 1e3
+            assign = qres.witness.get("assignment")
+            model_map = (
+                {str(idx + 1): bool(val) for idx, val in enumerate(assign)}
+                if isinstance(assign, Sequence) and not isinstance(assign, (str, bytes))
+                else None
+            )
+            obs_cert = (
+                _sanitize_canonical(qres.promoted_obstructions[0])
+                if qres.promoted_obstructions
+                else _sanitize_canonical(qres.witness.get("unsat_certificate"))
+            )
+            canon_res = {
+                "coupling_order_kappa": int(qres.coupling_order_kappa),
+                "independent_verified": bool(qres.independent_verified),
+                "model": model_map,
+                "obstruction_certificate": obs_cert,
+                "obstruction_receipt": dict(qres.receipt),
+                "promoted_obstructions": _sanitize_canonical(qres.promoted_obstructions),
+                "qstar_promoted": bool(qres.qstar_promoted),
+                "route": qres.stratification,
+                "solver_backend": qres.solver_backend,
+                "status": qres.verdict,
+                "work": max(1, len(clauses)),
+            }
+            cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(canon_res["work"]))
+            ep = (
+                EpistemicStatus.CERTIFIED_GROUND
+                if (qres.verdict in ("SAT", "UNSAT") and qres.independent_verified)
+                else EpistemicStatus.OBSERVED
+            )
+            if ep.is_admissible_ground:
+                dec = self._require_certified_allow(
+                    hv, task=task, ground_fingerprint=qres.receipt["receipt_digest"], cost=cost, label="sat_solve"
+                )
+            else:
+                self._require_within_ceiling(hv, cost, "sat_solve")
+                dec = "ALLOW"
+            return VLRouteReceipt(
+                task_id=task.task_id,
+                task_digest=task.task_digest,
+                requested_kind=task.kind,
+                resolved_kind=resolved,
+                route_chosen=f"sat:qstar.{qres.stratification}",
+                backend_used=qres.solver_backend,
+                lift_applied=bool(qres.qstar_promoted or obs_cert is not None),
+                cache_hit=False,
+                epistemic_status=ep.value,
+                hypervisor_decision=dec,
+                ground_fingerprint=qres.receipt["receipt_digest"] if ep.is_admissible_ground else None,
+                cost_vector=cost.to_dict(),
+                result=canon_res,
+            )
+
+        # Backwards-compatible Stage 1-15 path: preserve ObstructionRouter fields and lazily attach Q* receipt
         res = ObstructionRouter().solve(
             n_vars, clauses, horn_backdoor_allowance=allowance, shared_work_budget=budget
         )
@@ -1146,12 +1356,37 @@ class VLRouter:
         canon_res = dict(res)
         if isinstance(canon_res.get("model"), Mapping):
             canon_res["model"] = {str(k): bool(v) for k, v in sorted(canon_res["model"].items())}
+        backend_used = "python-exact"
+        ground_fp: str | None = None
+        try:
+            from adapters.algosolve_bridge import verify_obstruction_route_receipt
+
+            qres = self._get_qstar_navigator().navigate_sat(
+                n_vars, clauses, source_pin_digest=source_pin_digest
+            )
+            ok, _ = verify_obstruction_route_receipt(qres.receipt)
+            if ok:
+                canon_res["obstruction_receipt"] = dict(qres.receipt)
+                canon_res["algosolve_backend"] = qres.solver_backend
+                if canon_res["status"] not in ("SAT", "UNSAT") and qres.verdict in ("SAT", "UNSAT") and qres.independent_verified:
+                    canon_res["status"] = qres.verdict
+                    canon_res["route"] = f"qstar.{qres.stratification}"
+                    assign = qres.witness.get("assignment")
+                    if isinstance(assign, Sequence) and not isinstance(assign, (str, bytes)):
+                        canon_res["model"] = {str(idx + 1): bool(val) for idx, val in enumerate(assign)}
+                    if canon_res.get("obstruction_certificate") is None and qres.promoted_obstructions:
+                        canon_res["obstruction_certificate"] = _sanitize_canonical(qres.promoted_obstructions[0])
+                    backend_used = qres.solver_backend
+                    ground_fp = qres.receipt["receipt_digest"]
+        except Exception:
+            pass
+
         elapsed_ms = (time.perf_counter() - t0) * 1e3
         cost = NavigationCostVector(latency_ms=elapsed_ms, compute_ops=float(canon_res["work"]))
         ep = EpistemicStatus.CERTIFIED_GROUND if canon_res["status"] in ("SAT", "UNSAT") else EpistemicStatus.OBSERVED
         if ep.is_admissible_ground:
             dec = self._require_certified_allow(
-                hv, task=task, ground_fingerprint=task.task_digest, cost=cost, label="sat_solve"
+                hv, task=task, ground_fingerprint=ground_fp or task.task_digest, cost=cost, label="sat_solve"
             )
         else:
             self._require_within_ceiling(hv, cost, "sat_solve")
@@ -1162,14 +1397,209 @@ class VLRouter:
             requested_kind=task.kind,
             resolved_kind=resolved,
             route_chosen=f"sat:{canon_res['route']}",
-            backend_used="python-exact",
+            backend_used=backend_used,
             lift_applied=canon_res["obstruction_certificate"] is not None,
             cache_hit=False,
             epistemic_status=ep.value,
             hypervisor_decision=dec,
-            ground_fingerprint=None,
+            ground_fingerprint=ground_fp,
             cost_vector=cost.to_dict(),
             result=canon_res,
+        )
+
+    # ------------------------------------------------------------------
+    # Route 15: Stage 16 BQP Clifford+T Dequantization & Obstruction Profiler
+    # ------------------------------------------------------------------
+    def _route_bqp_profile(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        from adapters.algosolve_bridge import (
+            AlgosolveBridgeError,
+            BQPBridgeError,
+            verify_obstruction_route_receipt,
+        )
+
+        t0 = time.perf_counter()
+        p = task.payload
+        raw_nq = _require_strict_int(p.get("n_qubits"), "bqp_profile 'n_qubits'", lo=1)
+        raw_gates = p.get("gates")
+        if isinstance(raw_gates, (str, bytes)) or not isinstance(raw_gates, Sequence):
+            raise VLRouterError("bqp_profile requires sequence 'gates'.")
+        raw_rb = _require_strict_int(p.get("rank_budget", 8), "bqp_profile 'rank_budget'", lo=1)
+        raw_meq = _require_strict_int(
+            p.get("max_exact_qubits", 8),
+            "bqp_profile 'max_exact_qubits'",
+            lo=1,
+            hi=MAX_EXACT_QUBITS_CEILING,
+        )
+        raw_seed = _require_strict_int(p.get("seed", 42), "bqp_profile 'seed'")
+        raw_pw = p.get("patch_widths", (2, 3, 4))
+        if isinstance(raw_pw, (str, bytes)) or not isinstance(raw_pw, Sequence):
+            raise VLRouterError("bqp_profile 'patch_widths' must be a sequence of integers.")
+        patch_widths = tuple(
+            _require_strict_int(w, "bqp_profile 'patch_widths' item", lo=1) for w in raw_pw
+        )
+        source_pin = _validate_optional_hex64(p.get("source_pin_digest"), "bqp_profile 'source_pin_digest'")
+
+        nav = self._get_qstar_navigator()
+        try:
+            qres = nav.navigate_bqp(
+                raw_nq,
+                raw_gates,
+                name=str(p.get("name", "circuit")),
+                source_pin_digest=source_pin,
+                route_id=None if p.get("route_id") is None else str(p["route_id"]),
+                rank_budget=raw_rb,
+                max_exact_qubits=raw_meq,
+                patch_widths=patch_widths,
+                seed=raw_seed,
+            )
+        except (AlgosolveBridgeError, BQPBridgeError, ValueError, TypeError) as exc:
+            raise VLRouterError(f"bqp_profile failed: {exc}") from exc
+
+        ok, errs = verify_obstruction_route_receipt(qres.receipt)
+        if not ok:
+            raise AuthorityRefusedError(f"bqp_profile receipt verification failed: {errs}")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, len(raw_gates) * raw_nq)),
+            bytes_moved=float(max(1, len(raw_gates) * 32)),
+        )
+        ep = (
+            EpistemicStatus.CERTIFIED_GROUND
+            if qres.independent_verified
+            else EpistemicStatus.OBSERVED
+        )
+        if ep.is_admissible_ground:
+            dec = self._require_certified_allow(
+                hv,
+                task=task,
+                ground_fingerprint=qres.receipt["receipt_digest"],
+                cost=cost,
+                label="bqp_profile",
+            )
+        else:
+            self._require_within_ceiling(hv, cost, "bqp_profile")
+            dec = "ALLOW"
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"bqp:{qres.stratification}.{qres.solver_backend}",
+            backend_used=qres.solver_backend,
+            lift_applied=qres.stratification in ("navigated_p", "quotient_reduced"),
+            cache_hit=False,
+            epistemic_status=ep.value,
+            hypervisor_decision=dec,
+            ground_fingerprint=qres.receipt["receipt_digest"],
+            cost_vector=cost.to_dict(),
+            result=_sanitize_canonical(qres.to_dict()),
+        )
+
+    # ------------------------------------------------------------------
+    # Route 16: Stage 16 Q*(G, W*) Dual-Induced Quotient Navigator
+    # ------------------------------------------------------------------
+    def _route_qstar_navigate(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        _ensure_workspace_on_path()
+        from adapters.algosolve_bridge import (
+            AlgosolveBridgeError,
+            BQPBridgeError,
+            verify_obstruction_route_receipt,
+        )
+
+        t0 = time.perf_counter()
+        p = task.payload
+        inner: Any = p["qstar_payload"] if "qstar_payload" in p else p
+        domain_hint = str(p.get("domain_kind", p.get("kind_hint", "auto"))).strip().lower()
+        source_pin = _validate_optional_hex64(p.get("source_pin_digest"), "qstar_navigate 'source_pin_digest'")
+        rank_budget = _require_strict_int(p.get("rank_budget", 8), "qstar_navigate 'rank_budget'", lo=1)
+        max_exact_qubits = _require_strict_int(
+            p.get("max_exact_qubits", 8),
+            "qstar_navigate 'max_exact_qubits'",
+            lo=1,
+            hi=MAX_EXACT_QUBITS_CEILING,
+        )
+        route_id = None if p.get("route_id") is None else str(p["route_id"])
+
+        eff_rb = rank_budget
+        eff_meq = max_exact_qubits
+        if isinstance(inner, Mapping):
+            clean_inner: dict[str, Any] = dict(inner)
+            if "n_qubits" in clean_inner:
+                clean_inner["n_qubits"] = _require_strict_int(clean_inner["n_qubits"], "qstar_navigate 'n_qubits'", lo=1)
+            if "n_vars" in clean_inner:
+                clean_inner["n_vars"] = _require_strict_int(clean_inner["n_vars"], "qstar_navigate 'n_vars'", lo=0)
+            if "n_bits" in clean_inner:
+                clean_inner["n_bits"] = _require_strict_int(clean_inner["n_bits"], "qstar_navigate 'n_bits'", lo=1)
+            if "rank_budget" in clean_inner:
+                in_rb = _require_strict_int(clean_inner["rank_budget"], "qstar_navigate inner 'rank_budget'", lo=1)
+                eff_rb = min(rank_budget, in_rb)
+            if "max_exact_qubits" in clean_inner:
+                in_meq = _require_strict_int(
+                    clean_inner["max_exact_qubits"], "qstar_navigate inner 'max_exact_qubits'", lo=1
+                )
+                eff_meq = min(max_exact_qubits, in_meq, MAX_EXACT_QUBITS_CEILING)
+            if "rank_budget" in clean_inner or "gates" in clean_inner:
+                clean_inner["rank_budget"] = eff_rb
+            if "max_exact_qubits" in clean_inner or "gates" in clean_inner:
+                clean_inner["max_exact_qubits"] = eff_meq
+            inner = clean_inner
+
+        nav = self._get_qstar_navigator()
+        try:
+            qres = nav.navigate_auto(
+                inner,
+                kind=domain_hint,
+                source_pin_digest=source_pin,
+                route_id=route_id,
+                rank_budget=eff_rb,
+                max_exact_qubits=eff_meq,
+            )
+        except (AlgosolveBridgeError, BQPBridgeError, ValueError, TypeError, KeyError) as exc:
+            raise VLRouterError(f"qstar_navigate failed: {exc}") from exc
+
+        ok, errs = verify_obstruction_route_receipt(qres.receipt)
+        if not ok:
+            raise AuthorityRefusedError(f"qstar_navigate receipt verification failed: {errs}")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, qres.global_rank_or_backdoor + qres.coupling_order_kappa)),
+            bytes_moved=float(max(1, len(json.dumps(_sanitize_canonical(qres.receipt))))),
+        )
+        ep = (
+            EpistemicStatus.CERTIFIED_GROUND
+            if qres.independent_verified
+            else EpistemicStatus.OBSERVED
+        )
+        if ep.is_admissible_ground:
+            dec = self._require_certified_allow(
+                hv,
+                task=task,
+                ground_fingerprint=qres.receipt["receipt_digest"],
+                cost=cost,
+                label="qstar_navigate",
+            )
+        else:
+            self._require_within_ceiling(hv, cost, "qstar_navigate")
+            dec = "ALLOW"
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"qstar:{qres.domain_kind}.{qres.stratification}",
+            backend_used=qres.solver_backend,
+            lift_applied=bool(qres.qstar_promoted or qres.stratification in ("navigated_p", "quotient_reduced")),
+            cache_hit=False,
+            epistemic_status=ep.value,
+            hypervisor_decision=dec,
+            ground_fingerprint=qres.receipt["receipt_digest"],
+            cost_vector=cost.to_dict(),
+            result=_sanitize_canonical(qres.to_dict()),
         )
 
     # ------------------------------------------------------------------

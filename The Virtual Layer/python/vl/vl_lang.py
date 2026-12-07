@@ -27,6 +27,7 @@ from vl.canonical import (
     CanonicalError,
     canonical_json,
     domain_digest,
+    parse_strict_json,
     sha256_hex,
     validate_canonical_metadata_v1,
 )
@@ -797,6 +798,198 @@ class VLLangRuntime:
         if program_sha256 is None:
             program_sha256 = sha256_hex(repr(program).encode("utf-8"))
 
+        # Stage 16 additive session-handle binding: preserve 100% of Stage 15 behavior
+        # when neither `session` nor `session_dir` is provided.
+        raw_session = opts.get("session")
+        raw_session_dir = opts.get("session_dir")
+        if raw_session is not None or raw_session_dir is not None:
+            return self._execute_with_session(
+                program,
+                program_sha256=program_sha256,
+                seed=seed,
+                inject_h1=inject_h1,
+                wall_horizon=wall_horizon,
+                opts=opts,
+            )
+
+        return self._execute_core(
+            program,
+            program_sha256=program_sha256,
+            seed=seed,
+            inject_h1=inject_h1,
+            wall_horizon=wall_horizon,
+            session=None,
+            bound_handles=None,
+        )
+
+    def _execute_with_session(
+        self,
+        program: VLLangProgram,
+        *,
+        program_sha256: str,
+        seed: int,
+        inject_h1: bool,
+        wall_horizon: int,
+        opts: Mapping[str, Any],
+    ) -> VLLangExecutionResult:
+        from vl.handles import HandleError, SourcePinDriftError
+        from vl.session import VLWorkbenchSession
+
+        raw_session = opts.get("session")
+        raw_session_dir = opts.get("session_dir")
+        if raw_session is not None and raw_session_dir is not None:
+            raise VLLangRuntimeError(
+                "Supply either options['session'] or options['session_dir'], not both."
+            )
+        owns_session = False
+        if raw_session is not None:
+            if not isinstance(raw_session, VLWorkbenchSession):
+                raise VLLangRuntimeError(
+                    "options['session'] must be a VLWorkbenchSession instance."
+                )
+            session = raw_session
+        else:
+            freshness = str(opts.get("freshness_policy", "current"))
+            session = VLWorkbenchSession.open(raw_session_dir, freshness_policy=freshness)
+            owns_session = True
+
+        try:
+            bound_handles: dict[str, Any] = {}
+            bound_handle_ids: list[str] = []
+            pin_map: dict[str, str] = {}
+
+            for stmt in program.statements:
+                if not isinstance(stmt, GroundStmt):
+                    continue
+                uri = stmt.uri
+                if uri.startswith("handle://"):
+                    try:
+                        handle = session.resolve_handle(uri)
+                    except (KeyError, HandleError) as exc:
+                        raise VLLangRuntimeError(
+                            f"Unable to resolve session handle {uri!r}: {exc}"
+                        ) from exc
+                    if session.freshness_policy == "current":
+                        try:
+                            handle.revalidate()
+                        except SourcePinDriftError:
+                            session.invalidate_implications(
+                                handle.pin_digest, reason="vllang_pin_drift"
+                            )
+                            session._admission_mode = "refused"
+                            raise
+                    bound_handles[stmt.name] = handle
+                    bound_handle_ids.append(handle.handle_id)
+                    pin_map[stmt.name] = handle.pin_digest
+                elif uri.startswith("file://"):
+                    handle = None
+                    try:
+                        handle = session.resolve_handle(uri)
+                    except KeyError:
+                        handle = None
+                    if handle is not None:
+                        if session.freshness_policy == "current":
+                            try:
+                                handle.revalidate()
+                            except SourcePinDriftError:
+                                session.invalidate_implications(
+                                    handle.pin_digest, reason="vllang_pin_drift"
+                                )
+                                session._admission_mode = "refused"
+                                raise
+                    else:
+                        try:
+                            handle = session.mount_handle(uri)
+                        except HandleError as exc:
+                            raise VLLangRuntimeError(
+                                f"Unable to mount local file handle {uri!r}: {exc}"
+                            ) from exc
+                    bound_handles[stmt.name] = handle
+                    bound_handle_ids.append(handle.handle_id)
+                    pin_map[stmt.name] = handle.pin_digest
+
+            explicit_key = opts.get("idempotency_key")
+            if explicit_key is not None:
+                if type(explicit_key) is not str or not explicit_key.strip():
+                    raise VLLangRuntimeError(
+                        "options['idempotency_key'] must be a non-empty string."
+                    )
+                idem_key = explicit_key
+            else:
+                idem_key = domain_digest(
+                    "vl.vllang-idem.v1",
+                    {
+                        "inject_h1": inject_h1,
+                        "pins": sorted(pin_map.items()),
+                        "program_sha256": program_sha256,
+                        "seed": seed,
+                        "wall_horizon": wall_horizon,
+                    },
+                )
+
+            publish = bool(opts.get("publish", True))
+            op_descriptor = {
+                "bound_handles": sorted(set(bound_handle_ids)),
+                "kind": "vllang.program",
+                "program_sha256": program_sha256,
+            }
+
+            def _run_once() -> dict[str, Any]:
+                res = self._execute_core(
+                    program,
+                    program_sha256=program_sha256,
+                    seed=seed,
+                    inject_h1=inject_h1,
+                    wall_horizon=wall_horizon,
+                    session=session,
+                    bound_handles=bound_handles,
+                )
+                return {"artifacts": res.artifacts, "receipt": res.receipt}
+
+            op_state, result_bytes, executed_now = session.execute_idempotent(
+                "vllang",
+                idem_key,
+                _run_once,
+                descriptor=op_descriptor,
+                publish=publish,
+                handle_ids=sorted(set(bound_handle_ids)),
+            )
+            payload = parse_strict_json(result_bytes)
+            if not isinstance(payload, Mapping) or "receipt" not in payload or "artifacts" not in payload:
+                raise VLLangRuntimeError("Corrupt committed VL-Lang session artifact.")
+            receipt = dict(payload["receipt"])
+            artifacts = dict(payload["artifacts"])
+            verify_vllang_receipt(receipt)
+            artifacts["session_operation"] = {
+                "bound_handles": {
+                    name: {
+                        "handle_id": h.handle_id,
+                        "pin_digest": h.pin_digest,
+                    }
+                    for name, h in sorted(bound_handles.items())
+                },
+                "executed_now": executed_now,
+                "idempotency_key": idem_key,
+                "operation_id": op_state.operation_id,
+                "session_id": session.session_id,
+                "status": op_state.status,
+            }
+            return VLLangExecutionResult(receipt=receipt, artifacts=artifacts)
+        finally:
+            if owns_session:
+                session.close()
+
+    def _execute_core(
+        self,
+        program: VLLangProgram,
+        *,
+        program_sha256: str,
+        seed: int,
+        inject_h1: bool,
+        wall_horizon: int,
+        session: Any | None,
+        bound_handles: Mapping[str, Any] | None,
+    ) -> VLLangExecutionResult:
         # Lazy imports of live VL subsystems
         import numpy as np
         from adapters.fab16m_mesh.fabric import Fab16MMesh
@@ -867,16 +1060,36 @@ class VLLangRuntime:
                     "mrl_dims": list(mrl_dims),
                     "safetensors_sha256": str(st_meta["safetensors_sha256"]),
                 }
-                env[stmt.name] = binding
-                artifacts["grounds"][stmt.name] = {
+                ground_artifact: dict[str, Any] = {
                     "rank": expander.rank,
                     "mrl_dims": list(mrl_dims),
                     "safetensors_sha256": binding["safetensors_sha256"],
                     "uri": stmt.uri,
                 }
-                stage_digests.append(
-                    {"stage": "ground", "name": stmt.name, "sha256": binding["safetensors_sha256"]}
-                )
+                ground_stage_digest: dict[str, Any] = {
+                    "stage": "ground",
+                    "name": stmt.name,
+                    "sha256": binding["safetensors_sha256"],
+                }
+                if bound_handles is not None and stmt.name in bound_handles and session is not None:
+                    h = bound_handles[stmt.name]
+                    preview_len = min(int(h.total_bytes), 4096)
+                    if preview_len > 0:
+                        win = session.read_handle_window(h.handle_id, 0, preview_len)
+                        win_sha = win.sha256
+                    else:
+                        win_sha = sha256_hex(b"")
+                    binding["session_handle_id"] = h.handle_id
+                    binding["source_pin_digest"] = h.pin_digest
+                    binding["window_sha256"] = win_sha
+                    ground_artifact["session_handle_id"] = h.handle_id
+                    ground_artifact["source_pin_digest"] = h.pin_digest
+                    ground_artifact["window_sha256"] = win_sha
+                    ground_stage_digest["source_pin_digest"] = h.pin_digest
+                    ground_stage_digest["window_sha256"] = win_sha
+                env[stmt.name] = binding
+                artifacts["grounds"][stmt.name] = ground_artifact
+                stage_digests.append(ground_stage_digest)
 
             elif isinstance(stmt, LocusStmt):
                 g_bind = env.get(stmt.ground_ref)

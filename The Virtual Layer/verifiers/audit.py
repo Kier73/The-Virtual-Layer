@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 15 `vl.vllang-execution.v1` (21 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 16 `vl.workbench-session.v1` & `vl.obstruction-route.v1` (23 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -2947,6 +2947,219 @@ def audit_vllang_execution_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7I. Stage 16 Standalone Auditors (`vl.workbench-session.v1`,
+#     `vl.obstruction-route.v1`)
+# ============================================================================
+
+_WORKBENCH_ADMISSION_MODES: frozenset[str] = frozenset(
+    {"task_sufficient", "transition_congruent", "refused"}
+)
+_WORKBENCH_FRESHNESS_POLICIES: frozenset[str] = frozenset({"snapshot", "current"})
+_OBSTRUCTION_DOMAIN_KINDS: frozenset[str] = frozenset(
+    {"sat_cnf", "csp", "bqp_circuit", "affine_ground"}
+)
+_OBSTRUCTION_STRATIFICATIONS: frozenset[str] = frozenset(
+    {"navigated_p", "quotient_reduced", "obstruction_certified", "indeterminate"}
+)
+_OBSTRUCTION_VERDICTS: frozenset[str] = frozenset(
+    {"SAT", "UNSAT", "EXACT", "OBSTRUCTED", "UNKNOWN"}
+)
+_OBSTRUCTION_DECISIVE_VERDICTS: frozenset[str] = frozenset(
+    {"SAT", "UNSAT", "EXACT", "OBSTRUCTED"}
+)
+
+
+def audit_workbench_session_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.workbench-session.v1`: crash-safe persistent workbench session receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("WorkbenchSessionReceipt must be a JSON object.")
+    expected_keys = {
+        "admission_mode",
+        "calibrator_observations",
+        "freshness_policy",
+        "implication_edges",
+        "journal_frame_count",
+        "journal_head_digest",
+        "lineage_generation",
+        "lineage_verified",
+        "mounted_handle_count",
+        "operations_committed",
+        "operations_published",
+        "receipt_digest",
+        "schema",
+        "session_id",
+        "strong_pin_count",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("WorkbenchSessionReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.workbench-session.v1":
+        raise AuditError("Invalid WorkbenchSessionReceipt schema.")
+
+    session_id = bundle["session_id"]
+    if type(session_id) is not str or not session_id.strip():
+        raise AuditError("WorkbenchSessionReceipt session_id must be a non-empty string.")
+
+    lineage_generation = _req_stage11_int(bundle["lineage_generation"], "lineage_generation", lo=0)
+    journal_frame_count = _req_stage11_int(bundle["journal_frame_count"], "journal_frame_count", lo=0)
+    journal_head_digest = _require_sha256_hex(bundle["journal_head_digest"], "journal_head_digest")
+
+    mounted_handle_count = _req_stage11_int(bundle["mounted_handle_count"], "mounted_handle_count", lo=0)
+    strong_pin_count = _req_stage11_int(
+        bundle["strong_pin_count"], "strong_pin_count", lo=0, hi=mounted_handle_count
+    )
+
+    operations_committed = _req_stage11_int(bundle["operations_committed"], "operations_committed", lo=0)
+    operations_published = _req_stage11_int(
+        bundle["operations_published"], "operations_published", lo=0, hi=operations_committed
+    )
+
+    admission_mode = bundle["admission_mode"]
+    if type(admission_mode) is not str or admission_mode not in _WORKBENCH_ADMISSION_MODES:
+        raise AuditError(f"WorkbenchSessionReceipt invalid admission_mode: {admission_mode!r}.")
+
+    freshness_policy = bundle["freshness_policy"]
+    if type(freshness_policy) is not str or freshness_policy not in _WORKBENCH_FRESHNESS_POLICIES:
+        raise AuditError(f"WorkbenchSessionReceipt invalid freshness_policy: {freshness_policy!r}.")
+
+    calibrator_observations = _req_stage11_int(
+        bundle["calibrator_observations"], "calibrator_observations", lo=0
+    )
+    implication_edges = _req_stage11_int(bundle["implication_edges"], "implication_edges", lo=0)
+
+    lineage_verified = bundle["lineage_verified"]
+    if type(lineage_verified) is not bool:
+        raise AuditError("WorkbenchSessionReceipt lineage_verified must be a boolean.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.workbench-session.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("WorkbenchSessionReceipt receipt_digest mismatch.")
+
+    return {
+        "admission_mode": admission_mode,
+        "calibrator_observations": calibrator_observations,
+        "freshness_policy": freshness_policy,
+        "implication_edges": implication_edges,
+        "journal_frame_count": journal_frame_count,
+        "journal_head_digest": journal_head_digest,
+        "lineage_generation": lineage_generation,
+        "lineage_verified": lineage_verified,
+        "mounted_handle_count": mounted_handle_count,
+        "operations_committed": operations_committed,
+        "operations_published": operations_published,
+        "receipt_digest": exp_rdg,
+        "session_id": session_id,
+        "status": "PASS",
+        "strong_pin_count": strong_pin_count,
+    }
+
+
+def audit_obstruction_route_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.obstruction-route.v1`: Q* obstruction-to-quotient routing & verification receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("ObstructionRouteReceipt must be a JSON object.")
+    expected_keys = {
+        "calibrator_score_ppm",
+        "coupling_order_kappa",
+        "domain_kind",
+        "global_rank_or_backdoor",
+        "independent_verified",
+        "local_h1_blind",
+        "problem_digest",
+        "qstar_promoted",
+        "receipt_digest",
+        "route_id",
+        "schema",
+        "solver_backend",
+        "source_pin_digest",
+        "stratification",
+        "verdict",
+        "witness_digest",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("ObstructionRouteReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.obstruction-route.v1":
+        raise AuditError("Invalid ObstructionRouteReceipt schema.")
+
+    route_id = bundle["route_id"]
+    if type(route_id) is not str or not route_id.strip():
+        raise AuditError("ObstructionRouteReceipt route_id must be a non-empty string.")
+
+    domain_kind = bundle["domain_kind"]
+    if type(domain_kind) is not str or domain_kind not in _OBSTRUCTION_DOMAIN_KINDS:
+        raise AuditError(f"ObstructionRouteReceipt invalid domain_kind: {domain_kind!r}.")
+
+    stratification = bundle["stratification"]
+    if type(stratification) is not str or stratification not in _OBSTRUCTION_STRATIFICATIONS:
+        raise AuditError(f"ObstructionRouteReceipt invalid stratification: {stratification!r}.")
+
+    verdict = bundle["verdict"]
+    if type(verdict) is not str or verdict not in _OBSTRUCTION_VERDICTS:
+        raise AuditError(f"ObstructionRouteReceipt invalid verdict: {verdict!r}.")
+
+    solver_backend = bundle["solver_backend"]
+    if type(solver_backend) is not str or not solver_backend.strip():
+        raise AuditError("ObstructionRouteReceipt solver_backend must be a non-empty string.")
+
+    independent_verified = bundle["independent_verified"]
+    if type(independent_verified) is not bool:
+        raise AuditError("ObstructionRouteReceipt independent_verified must be a boolean.")
+    if verdict in _OBSTRUCTION_DECISIVE_VERDICTS and independent_verified is not True:
+        raise AuditError(
+            f"ObstructionRouteReceipt verdict {verdict!r} requires independent_verified == true."
+        )
+
+    qstar_promoted = bundle["qstar_promoted"]
+    if type(qstar_promoted) is not bool:
+        raise AuditError("ObstructionRouteReceipt qstar_promoted must be a boolean.")
+
+    coupling_order_kappa = _req_stage11_int(
+        bundle["coupling_order_kappa"], "coupling_order_kappa", lo=1
+    )
+
+    local_h1_blind = bundle["local_h1_blind"]
+    if type(local_h1_blind) is not bool:
+        raise AuditError("ObstructionRouteReceipt local_h1_blind must be a boolean.")
+
+    global_rank_or_backdoor = _req_stage11_int(
+        bundle["global_rank_or_backdoor"], "global_rank_or_backdoor", lo=0
+    )
+    calibrator_score_ppm = _req_stage11_int(
+        bundle["calibrator_score_ppm"], "calibrator_score_ppm", lo=0
+    )
+
+    source_pin_digest = _require_sha256_hex(bundle["source_pin_digest"], "source_pin_digest")
+    problem_digest = _require_sha256_hex(bundle["problem_digest"], "problem_digest")
+    witness_digest = _require_sha256_hex(bundle["witness_digest"], "witness_digest")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.obstruction-route.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("ObstructionRouteReceipt receipt_digest mismatch.")
+
+    return {
+        "calibrator_score_ppm": calibrator_score_ppm,
+        "coupling_order_kappa": coupling_order_kappa,
+        "domain_kind": domain_kind,
+        "global_rank_or_backdoor": global_rank_or_backdoor,
+        "independent_verified": independent_verified,
+        "local_h1_blind": local_h1_blind,
+        "problem_digest": problem_digest,
+        "qstar_promoted": qstar_promoted,
+        "receipt_digest": exp_rdg,
+        "route_id": route_id,
+        "solver_backend": solver_backend,
+        "source_pin_digest": source_pin_digest,
+        "status": "PASS",
+        "stratification": stratification,
+        "verdict": verdict,
+        "witness_digest": witness_digest,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -3595,6 +3808,152 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.vllang-execution.v1 unexpectedly accepted!")
 
+    # Stage 16 selftest: `vl.workbench-session.v1` + `vl.obstruction-route.v1` positive & negative controls
+    stage16_checks = 0
+    ws_body: dict[str, Any] = {
+        "admission_mode": "transition_congruent",
+        "calibrator_observations": 5,
+        "freshness_policy": "current",
+        "implication_edges": 3,
+        "journal_frame_count": 12,
+        "journal_head_digest": "a" * 64,
+        "lineage_generation": 2,
+        "lineage_verified": True,
+        "mounted_handle_count": 3,
+        "operations_committed": 4,
+        "operations_published": 4,
+        "schema": "vl.workbench-session.v1",
+        "session_id": "selftest-session",
+        "strong_pin_count": 2,
+    }
+    ws_ok = {**ws_body, "receipt_digest": domain_digest("vl.workbench-session.v1", ws_body)}
+    assert audit_workbench_session_receipt(ws_ok)["status"] == "PASS"
+    stage16_checks += 1
+
+    ws_zero_body: dict[str, Any] = {
+        "admission_mode": "refused",
+        "calibrator_observations": 0,
+        "freshness_policy": "snapshot",
+        "implication_edges": 0,
+        "journal_frame_count": 0,
+        "journal_head_digest": GENESIS_DIGEST,
+        "lineage_generation": 0,
+        "lineage_verified": False,
+        "mounted_handle_count": 0,
+        "operations_committed": 0,
+        "operations_published": 0,
+        "schema": "vl.workbench-session.v1",
+        "session_id": "selftest-session-zero",
+        "strong_pin_count": 0,
+    }
+    ws_zero_ok = {**ws_zero_body, "receipt_digest": domain_digest("vl.workbench-session.v1", ws_zero_body)}
+    assert audit_workbench_session_receipt(ws_zero_ok)["status"] == "PASS"
+    stage16_checks += 1
+
+    def _forged_ws(**overrides: Any) -> dict[str, Any]:
+        b = {**ws_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.workbench-session.v1", b)}
+
+    for bad_ws in (
+        {**ws_ok, "receipt_digest": "0" * 64},
+        _forged_ws(session_id="   "),
+        _forged_ws(lineage_generation=-1),
+        _forged_ws(journal_frame_count=-1),
+        _forged_ws(journal_head_digest="not-hex"),
+        _forged_ws(mounted_handle_count=2, strong_pin_count=3),
+        _forged_ws(operations_committed=3, operations_published=4),
+        _forged_ws(admission_mode="bogus_mode"),
+        _forged_ws(freshness_policy="stale"),
+        _forged_ws(calibrator_observations=-1),
+        _forged_ws(implication_edges=-1),
+        _forged_ws(lineage_verified=1),
+        _forged_ws(calibrator_observations=1.5),
+        _forged_ws(mounted_handle_count=True),
+        {**ws_ok, "extra": 1},
+    ):
+        try:
+            audit_workbench_session_receipt(bad_ws)
+        except AuditError:
+            stage16_checks += 1
+        else:
+            raise AuditError("Forged vl.workbench-session.v1 unexpectedly accepted!")
+
+    or_body: dict[str, Any] = {
+        "calibrator_score_ppm": 1_250_000,
+        "coupling_order_kappa": 2,
+        "domain_kind": "sat_cnf",
+        "global_rank_or_backdoor": 4,
+        "independent_verified": True,
+        "local_h1_blind": True,
+        "problem_digest": "b" * 64,
+        "qstar_promoted": True,
+        "route_id": "selftest-route-01",
+        "schema": "vl.obstruction-route.v1",
+        "solver_backend": "delsarte_krawtchouk",
+        "source_pin_digest": "a" * 64,
+        "stratification": "obstruction_certified",
+        "verdict": "UNSAT",
+        "witness_digest": "c" * 64,
+    }
+    or_ok = {**or_body, "receipt_digest": domain_digest("vl.obstruction-route.v1", or_body)}
+    assert audit_obstruction_route_receipt(or_ok)["status"] == "PASS"
+    stage16_checks += 1
+
+    or_unk_body: dict[str, Any] = {
+        "calibrator_score_ppm": 0,
+        "coupling_order_kappa": 1,
+        "domain_kind": "bqp_circuit",
+        "global_rank_or_backdoor": 0,
+        "independent_verified": False,
+        "local_h1_blind": False,
+        "problem_digest": "d" * 64,
+        "qstar_promoted": False,
+        "route_id": "selftest-route-unknown",
+        "schema": "vl.obstruction-route.v1",
+        "solver_backend": "hankel_profiler",
+        "source_pin_digest": "e" * 64,
+        "stratification": "indeterminate",
+        "verdict": "UNKNOWN",
+        "witness_digest": "f" * 64,
+    }
+    or_unk_ok = {**or_unk_body, "receipt_digest": domain_digest("vl.obstruction-route.v1", or_unk_body)}
+    assert audit_obstruction_route_receipt(or_unk_ok)["status"] == "PASS"
+    stage16_checks += 1
+
+    def _forged_or(**overrides: Any) -> dict[str, Any]:
+        b = {**or_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.obstruction-route.v1", b)}
+
+    for bad_or in (
+        {**or_ok, "receipt_digest": "0" * 64},
+        _forged_or(route_id=""),
+        _forged_or(domain_kind="quantum_magic"),
+        _forged_or(stratification="bogus_strat"),
+        _forged_or(verdict="MAYBE"),
+        _forged_or(solver_backend="  "),
+        _forged_or(verdict="UNSAT", independent_verified=False),
+        _forged_or(verdict="SAT", independent_verified=False),
+        _forged_or(verdict="EXACT", independent_verified=False),
+        _forged_or(verdict="OBSTRUCTED", independent_verified=False),
+        _forged_or(independent_verified=1),
+        _forged_or(qstar_promoted="yes"),
+        _forged_or(coupling_order_kappa=0),
+        _forged_or(local_h1_blind=0),
+        _forged_or(global_rank_or_backdoor=-1),
+        _forged_or(calibrator_score_ppm=-1),
+        _forged_or(calibrator_score_ppm=12.5),
+        _forged_or(source_pin_digest="bad"),
+        _forged_or(problem_digest="bad"),
+        _forged_or(witness_digest="bad"),
+        {**or_ok, "extra": 1},
+    ):
+        try:
+            audit_obstruction_route_receipt(bad_or)
+        except AuditError:
+            stage16_checks += 1
+        else:
+            raise AuditError("Forged vl.obstruction-route.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -3602,6 +3961,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage13_checks": stage13_checks,
         "stage14_checks": stage14_checks,
         "stage15_checks": stage15_checks,
+        "stage16_checks": stage16_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -3618,8 +3978,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, sort_keys=True))
         return 0
     if args[0] == "--bundle":
-        bundle = parse_strict_json(Path(args[1]).read_bytes())
+        raw_bytes = Path(args[1]).read_bytes()
+        bundle = parse_strict_json(raw_bytes)
+        if not isinstance(bundle, Mapping):
+            raise AuditError("Bundle root must be a JSON object.")
         schema = bundle.get("schema", "")
+        if schema in ("vl.workbench-session.v1", "vl.obstruction-route.v1"):
+            def _no_neg_zero(tok: str) -> int:
+                if tok == "-0":
+                    raise AuditError("Negative zero (-0) forbidden in canonical-metadata-v1.")
+                return int(tok)
+
+            def _no_float_tok(tok: str) -> float:
+                raise AuditError(f"Float token {tok!r} forbidden in canonical-metadata-v1.")
+
+            json.loads(
+                raw_bytes.decode("utf-8", errors="strict"),
+                parse_int=_no_neg_zero,
+                parse_float=_no_float_tok,
+            )
         if schema == "vl.continuity-bundle.v1":
             res = audit_continuity_bundle(bundle)
         elif schema == "vl.rewrite-proof.v1":
@@ -3662,6 +4039,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_fab16m_mesh_receipt(bundle)
         elif schema == "vl.vllang-execution.v1":
             res = audit_vllang_execution_receipt(bundle)
+        elif schema == "vl.workbench-session.v1":
+            res = audit_workbench_session_receipt(bundle)
+        elif schema == "vl.obstruction-route.v1":
+            res = audit_obstruction_route_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
