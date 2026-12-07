@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 14 `vl.fab16m-mesh.v1` (20 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 15 `vl.vllang-execution.v1` (21 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -2843,6 +2843,110 @@ def audit_fab16m_mesh_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7H. Stage 15 Standalone Auditor (`vl.vllang-execution.v1`)
+# ============================================================================
+
+_VLLANG_ALLOWED_STAGES: frozenset[str] = frozenset({"ground", "locus", "exec", "cert", "lower"})
+_VLLANG_ALLOWED_TARGETS: frozenset[str] = frozenset({"vlkc", "wasm", "verilog_rtl"})
+
+
+def audit_vllang_execution_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.vllang-execution.v1`: deterministic VL-Lang unified calculus execution receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("VllangExecutionReceipt must be a JSON object.")
+    expected_keys = {
+        "bit_identical",
+        "causal_ticks",
+        "energy_ratio_ppm",
+        "idle_wakes_avoided",
+        "lowered_targets",
+        "morphogenesis_triggered",
+        "output_digest",
+        "program_sha256",
+        "rank_expanded",
+        "receipt_digest",
+        "routed_locus_count",
+        "schema",
+        "sheaf_h1_after",
+        "sheaf_h1_before",
+        "stages_executed",
+        "statement_count",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("VllangExecutionReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.vllang-execution.v1":
+        raise AuditError("Invalid VllangExecutionReceipt schema.")
+
+    program_sha256 = _require_sha256_hex(bundle["program_sha256"], "program_sha256")
+    statement_count = _req_stage11_int(bundle["statement_count"], "statement_count", lo=1)
+
+    stages_executed = bundle["stages_executed"]
+    if not isinstance(stages_executed, list) or len(stages_executed) == 0:
+        raise AuditError("VllangExecutionReceipt stages_executed must be a non-empty list of strings.")
+    for idx, stg in enumerate(stages_executed):
+        if type(stg) is not str or stg not in _VLLANG_ALLOWED_STAGES:
+            raise AuditError(f"VllangExecutionReceipt stages_executed[{idx}] invalid: {stg!r}.")
+
+    routed_locus_count = _req_stage11_int(bundle["routed_locus_count"], "routed_locus_count", lo=0)
+    sheaf_h1_before = _req_stage11_int(bundle["sheaf_h1_before"], "sheaf_h1_before", lo=0)
+    sheaf_h1_after = _req_stage11_int(bundle["sheaf_h1_after"], "sheaf_h1_after", lo=0)
+
+    rank_expanded = bundle["rank_expanded"]
+    if type(rank_expanded) is not bool:
+        raise AuditError("VllangExecutionReceipt rank_expanded must be a boolean.")
+
+    morphogenesis_triggered = bundle["morphogenesis_triggered"]
+    if type(morphogenesis_triggered) is not bool:
+        raise AuditError("VllangExecutionReceipt morphogenesis_triggered must be a boolean.")
+
+    lowered_targets = bundle["lowered_targets"]
+    if not isinstance(lowered_targets, list):
+        raise AuditError("VllangExecutionReceipt lowered_targets must be a list of strings.")
+    for idx, tgt in enumerate(lowered_targets):
+        if type(tgt) is not str or tgt not in _VLLANG_ALLOWED_TARGETS:
+            raise AuditError(f"VllangExecutionReceipt lowered_targets[{idx}] invalid: {tgt!r}.")
+    if lowered_targets != sorted(lowered_targets):
+        raise AuditError("VllangExecutionReceipt lowered_targets must be sorted.")
+
+    bit_identical = bundle["bit_identical"]
+    if type(bit_identical) is not bool or bit_identical is not True:
+        raise AuditError("VllangExecutionReceipt bit_identical must be true.")
+
+    causal_ticks = _req_stage11_int(bundle["causal_ticks"], "causal_ticks", lo=0)
+    idle_wakes_avoided = _req_stage11_int(bundle["idle_wakes_avoided"], "idle_wakes_avoided", lo=0)
+    energy_ratio_ppm = _req_stage11_int(
+        bundle["energy_ratio_ppm"], "energy_ratio_ppm", lo=0, hi=1_000_000
+    )
+
+    output_digest = _require_sha256_hex(bundle["output_digest"], "output_digest")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.vllang-execution.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("VllangExecutionReceipt receipt_digest mismatch.")
+
+    return {
+        "bit_identical": True,
+        "causal_ticks": causal_ticks,
+        "energy_ratio_ppm": energy_ratio_ppm,
+        "idle_wakes_avoided": idle_wakes_avoided,
+        "lowered_targets": list(lowered_targets),
+        "morphogenesis_triggered": morphogenesis_triggered,
+        "output_digest": output_digest,
+        "program_sha256": program_sha256,
+        "rank_expanded": rank_expanded,
+        "receipt_digest": exp_rdg,
+        "routed_locus_count": routed_locus_count,
+        "sheaf_h1_after": sheaf_h1_after,
+        "sheaf_h1_before": sheaf_h1_before,
+        "stages_executed": list(stages_executed),
+        "statement_count": statement_count,
+        "status": "PASS",
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -3437,12 +3541,67 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.fab16m-mesh.v1 unexpectedly accepted!")
 
+    # Stage 15 selftest: `vl.vllang-execution.v1` positive + negative forgery controls
+    stage15_checks = 0
+    vl_body: dict[str, Any] = {
+        "bit_identical": True,
+        "causal_ticks": 12,
+        "energy_ratio_ppm": 250_000,
+        "idle_wakes_avoided": 48,
+        "lowered_targets": ["verilog_rtl", "vlkc", "wasm"],
+        "morphogenesis_triggered": True,
+        "output_digest": "b" * 64,
+        "program_sha256": "a" * 64,
+        "rank_expanded": True,
+        "routed_locus_count": 4,
+        "schema": "vl.vllang-execution.v1",
+        "sheaf_h1_after": 0,
+        "sheaf_h1_before": 1,
+        "stages_executed": ["ground", "locus", "exec", "cert", "lower"],
+        "statement_count": 5,
+    }
+    vl_ok = {**vl_body, "receipt_digest": domain_digest("vl.vllang-execution.v1", vl_body)}
+    assert audit_vllang_execution_receipt(vl_ok)["status"] == "PASS"
+    stage15_checks += 1
+
+    def _forged_vl(**overrides: Any) -> dict[str, Any]:
+        b = {**vl_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.vllang-execution.v1", b)}
+
+    for bad_vl in (
+        {**vl_ok, "receipt_digest": "0" * 64},
+        _forged_vl(statement_count=0),
+        _forged_vl(stages_executed=[]),
+        _forged_vl(stages_executed=["ground", "bogus_stage"]),
+        _forged_vl(routed_locus_count=-1),
+        _forged_vl(sheaf_h1_before=-1),
+        _forged_vl(sheaf_h1_after=-1),
+        _forged_vl(rank_expanded="yes"),
+        _forged_vl(morphogenesis_triggered=1),
+        _forged_vl(lowered_targets=["vlkc", "verilog_rtl"]),
+        _forged_vl(lowered_targets=["bogus_target"]),
+        _forged_vl(bit_identical=False),
+        _forged_vl(causal_ticks=-1),
+        _forged_vl(idle_wakes_avoided=-1),
+        _forged_vl(energy_ratio_ppm=1_000_001),
+        _forged_vl(energy_ratio_ppm=0.5),
+        _forged_vl(program_sha256="not-hex"),
+        _forged_vl(output_digest="not-hex"),
+    ):
+        try:
+            audit_vllang_execution_receipt(bad_vl)
+        except AuditError:
+            stage15_checks += 1
+        else:
+            raise AuditError("Forged vl.vllang-execution.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
         "stage12_checks": stage12_checks,
         "stage13_checks": stage13_checks,
         "stage14_checks": stage14_checks,
+        "stage15_checks": stage15_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -3501,6 +3660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_eg2_fleet_expansion_receipt(bundle)
         elif schema == "vl.fab16m-mesh.v1":
             res = audit_fab16m_mesh_receipt(bundle)
+        elif schema == "vl.vllang-execution.v1":
+            res = audit_vllang_execution_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

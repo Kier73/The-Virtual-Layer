@@ -1475,6 +1475,64 @@ export function runSelftest(vectorsPath = null) {
     stage14Checks++;
   }
 
+  // Stage 15 selftest: `vl.vllang-execution.v1` positive + negative forgery controls
+  let stage15Checks = 0;
+  const vlBody = {
+    bit_identical: true,
+    causal_ticks: 12,
+    energy_ratio_ppm: 250000,
+    idle_wakes_avoided: 48,
+    lowered_targets: ["verilog_rtl", "vlkc", "wasm"],
+    morphogenesis_triggered: true,
+    output_digest: "b".repeat(64),
+    program_sha256: "a".repeat(64),
+    rank_expanded: true,
+    routed_locus_count: 4,
+    schema: "vl.vllang-execution.v1",
+    sheaf_h1_after: 0,
+    sheaf_h1_before: 1,
+    stages_executed: ["ground", "locus", "exec", "cert", "lower"],
+    statement_count: 5,
+  };
+  const vlOk = { ...vlBody, receipt_digest: domainDigest("vl.vllang-execution.v1", vlBody) };
+  if (auditVllangExecutionReceipt(vlOk).status !== "PASS") {
+    throw new AuditError("Valid vl.vllang-execution.v1 failed selftest");
+  }
+  stage15Checks++;
+  const forgedVl = (overrides) => {
+    const b = { ...vlBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.vllang-execution.v1", b) };
+  };
+  for (const badVl of [
+    { ...vlOk, receipt_digest: "0".repeat(64) },
+    forgedVl({ statement_count: 0 }),
+    forgedVl({ stages_executed: [] }),
+    forgedVl({ stages_executed: ["ground", "bogus_stage"] }),
+    forgedVl({ routed_locus_count: -1 }),
+    forgedVl({ sheaf_h1_before: -1 }),
+    forgedVl({ sheaf_h1_after: -1 }),
+    forgedVl({ rank_expanded: "yes" }),
+    forgedVl({ morphogenesis_triggered: 1 }),
+    forgedVl({ lowered_targets: ["vlkc", "verilog_rtl"] }),
+    forgedVl({ lowered_targets: ["bogus_target"] }),
+    forgedVl({ bit_identical: false }),
+    forgedVl({ causal_ticks: -1 }),
+    forgedVl({ idle_wakes_avoided: -1 }),
+    forgedVl({ energy_ratio_ppm: 1000001 }),
+    forgedVl({ energy_ratio_ppm: 0.5 }),
+    forgedVl({ program_sha256: "not-hex" }),
+    forgedVl({ output_digest: "not-hex" }),
+  ]) {
+    let rejected = false;
+    try {
+      auditVllangExecutionReceipt(badVl);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.vllang-execution.v1 unexpectedly accepted");
+    stage15Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -1482,6 +1540,7 @@ export function runSelftest(vectorsPath = null) {
     stage12_checks: stage12Checks,
     stage13_checks: stage13Checks,
     stage14_checks: stage14Checks,
+    stage15_checks: stage15Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3687,6 +3746,113 @@ export function auditFab16mMeshReceipt(bundle) {
   };
 }
 
+const VLLANG_ALLOWED_STAGES = new Set(["ground", "locus", "exec", "cert", "lower"]);
+const VLLANG_ALLOWED_TARGETS = new Set(["vlkc", "wasm", "verilog_rtl"]);
+
+export function auditVllangExecutionReceipt(bundle) {
+  const expectedKeys = [
+    "bit_identical",
+    "causal_ticks",
+    "energy_ratio_ppm",
+    "idle_wakes_avoided",
+    "lowered_targets",
+    "morphogenesis_triggered",
+    "output_digest",
+    "program_sha256",
+    "rank_expanded",
+    "receipt_digest",
+    "routed_locus_count",
+    "schema",
+    "sheaf_h1_after",
+    "sheaf_h1_before",
+    "stages_executed",
+    "statement_count",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("VllangExecutionReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.vllang-execution.v1") {
+    throw new AuditError("Invalid VllangExecutionReceipt schema");
+  }
+
+  const programSha256 = requireSha256HexJs(bundle.program_sha256, "program_sha256");
+  const statementCount = reqStage11IntJs(bundle.statement_count, "statement_count", 1);
+
+  const stagesExecuted = bundle.stages_executed;
+  if (!Array.isArray(stagesExecuted) || stagesExecuted.length === 0) {
+    throw new AuditError("VllangExecutionReceipt stages_executed must be non-empty array of strings");
+  }
+  for (let i = 0; i < stagesExecuted.length; i++) {
+    const stg = stagesExecuted[i];
+    if (typeof stg !== "string" || !VLLANG_ALLOWED_STAGES.has(stg)) {
+      throw new AuditError(`VllangExecutionReceipt stages_executed[${i}] invalid: ${stg}`);
+    }
+  }
+
+  const routedLocusCount = reqStage11IntJs(bundle.routed_locus_count, "routed_locus_count", 0);
+  const sheafH1Before = reqStage11IntJs(bundle.sheaf_h1_before, "sheaf_h1_before", 0);
+  const sheafH1After = reqStage11IntJs(bundle.sheaf_h1_after, "sheaf_h1_after", 0);
+
+  if (typeof bundle.rank_expanded !== "boolean") {
+    throw new AuditError("VllangExecutionReceipt rank_expanded must be boolean");
+  }
+  if (typeof bundle.morphogenesis_triggered !== "boolean") {
+    throw new AuditError("VllangExecutionReceipt morphogenesis_triggered must be boolean");
+  }
+
+  const loweredTargets = bundle.lowered_targets;
+  if (!Array.isArray(loweredTargets)) {
+    throw new AuditError("VllangExecutionReceipt lowered_targets must be array of strings");
+  }
+  for (let i = 0; i < loweredTargets.length; i++) {
+    const tgt = loweredTargets[i];
+    if (typeof tgt !== "string" || !VLLANG_ALLOWED_TARGETS.has(tgt)) {
+      throw new AuditError(`VllangExecutionReceipt lowered_targets[${i}] invalid: ${tgt}`);
+    }
+  }
+  const sortedTargets = [...loweredTargets].sort(compareCodePoints);
+  if (!loweredTargets.every((v, i) => v === sortedTargets[i])) {
+    throw new AuditError("VllangExecutionReceipt lowered_targets must be sorted");
+  }
+
+  if (bundle.bit_identical !== true) {
+    throw new AuditError("VllangExecutionReceipt bit_identical must be true");
+  }
+
+  const causalTicks = reqStage11IntJs(bundle.causal_ticks, "causal_ticks", 0);
+  const idleWakesAvoided = reqStage11IntJs(bundle.idle_wakes_avoided, "idle_wakes_avoided", 0);
+  const energyRatioPpm = reqStage11IntJs(bundle.energy_ratio_ppm, "energy_ratio_ppm", 0, 1000000);
+
+  const outputDigest = requireSha256HexJs(bundle.output_digest, "output_digest");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.vllang-execution.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("VllangExecutionReceipt receipt_digest mismatch");
+  }
+
+  return {
+    bit_identical: true,
+    causal_ticks: causalTicks,
+    energy_ratio_ppm: energyRatioPpm,
+    idle_wakes_avoided: idleWakesAvoided,
+    lowered_targets: [...loweredTargets],
+    morphogenesis_triggered: bundle.morphogenesis_triggered,
+    output_digest: outputDigest,
+    program_sha256: programSha256,
+    rank_expanded: bundle.rank_expanded,
+    receipt_digest: expRdg,
+    routed_locus_count: routedLocusCount,
+    sheaf_h1_after: sheafH1After,
+    sheaf_h1_before: sheafH1Before,
+    stages_executed: [...stagesExecuted],
+    statement_count: statementCount,
+    status: "PASS",
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -3729,6 +3895,8 @@ export function auditAnyBundle(bundle) {
       return auditEg2FleetExpansionReceipt(bundle);
     case "vl.fab16m-mesh.v1":
       return auditFab16mMeshReceipt(bundle);
+    case "vl.vllang-execution.v1":
+      return auditVllangExecutionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

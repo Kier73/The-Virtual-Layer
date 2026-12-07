@@ -58,6 +58,7 @@ from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
+MAX_VLLANG_SOURCE_BYTES: int = 64 * 1024
 _ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _MESH_ADDRESS_SPACE_SIZE: int = 16_777_216
@@ -1037,6 +1038,58 @@ class VLDaemonRuntime:
     def mesh_status(self) -> dict[str, Any]:
         return self.mesh_broker.status()
 
+    # --- Stage 15: VL-Lang Unified Calculus Compiler/Runtime (`/v1/vllang/run`) ---
+
+    def run_vllang(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Compile and execute a bounded VL-Lang program and return its verified `vl.vllang-execution.v1` receipt."""
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("vllang_run requires a JSON object.")
+        source = payload.get("source")
+        if type(source) is not str or not source.strip():
+            raise VLRouterError("vllang_run requires a non-empty string 'source'.")
+        source_bytes = source.encode("utf-8")
+        if len(source_bytes) > MAX_VLLANG_SOURCE_BYTES:
+            raise VLRouterError(
+                f"VL-Lang source length {len(source_bytes)} bytes exceeds limit {MAX_VLLANG_SOURCE_BYTES} bytes."
+            )
+        options = payload.get("options")
+        if options is None:
+            opts: dict[str, Any] = {}
+        elif isinstance(options, Mapping):
+            opts = dict(options)
+        else:
+            raise VLRouterError("vllang_run 'options' must be a JSON object.")
+
+        from vl.vl_lang import run_vl_program, verify_vllang_receipt
+
+        try:
+            result = run_vl_program(source, options=opts) if opts else run_vl_program(source)
+        except TypeError:
+            try:
+                result = run_vl_program(source, **opts)
+            except Exception as exc:
+                raise VLRouterError(f"VL-Lang execution failed: {exc}") from exc
+        except (VLRouterError, AuthorityRefusedError, EpistemicAdmissionError):
+            raise
+        except Exception as exc:
+            raise VLRouterError(f"VL-Lang execution failed: {exc}") from exc
+
+        receipt = (
+            result["receipt"]
+            if (isinstance(result, Mapping) and "receipt" in result and isinstance(result["receipt"], Mapping))
+            else result
+        )
+        if not isinstance(receipt, Mapping):
+            raise VLRouterError("VL-Lang runtime returned non-object receipt.")
+        ok = verify_vllang_receipt(receipt)
+        if isinstance(ok, tuple):
+            is_ok, errs = ok[0], ok[1] if len(ok) > 1 else ""
+            if not is_ok:
+                raise AuthorityRefusedError(f"VL-Lang receipt verification failed: {errs}")
+        elif ok is False:
+            raise AuthorityRefusedError("VL-Lang receipt verification failed.")
+        return dict(receipt)
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -1337,6 +1390,8 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.mesh_claim(body))
                     elif path == "/v1/mesh/submit":
                         self._send_json(200, rt.mesh_submit(body))
+                    elif path == "/v1/vllang/run":
+                        self._send_json(200, rt.run_vllang(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except MeshVerificationError as exc:
@@ -1607,3 +1662,14 @@ class VLDaemonClient:
 
     def mesh_status(self) -> dict[str, Any]:
         return self._req("GET", "/v1/mesh/status")
+
+    def vllang_run(
+        self,
+        source: str,
+        *,
+        options: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"source": source}
+        if options is not None:
+            payload["options"] = dict(options)
+        return self._req("POST", "/v1/vllang/run", payload)
