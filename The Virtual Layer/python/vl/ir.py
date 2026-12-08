@@ -66,6 +66,11 @@ MAX_GF2_FALLBACK_OPS: int = 5_000_000
 MAX_VM_REG_BITS: int = 11
 DEFAULT_MAX_CACHE_ENTRIES: int = 64
 MAX_EXACT_QUBITS_CEILING: int = 12
+MAX_INTERNET_VI_URLS: int = 16
+MAX_INTERNET_VI_QUERIES: int = 16
+MAX_INTERNET_VI_LOCAL_BYTES: int = 262_144
+MAX_INTERNET_VI_BYTES_PER_URL: int = 131_072
+MAX_INTERNET_VI_OFFLINE_DOC_BYTES: int = 262_144
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
@@ -258,7 +263,25 @@ class VLRouter:
         external_bus: ExternalMemoryBus | None = None,
         path_fabric: ActivePathComputeFabric | None = None,
         max_cache_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
+        allow_internet_vi_loopback: bool = False,
+        internet_vi_allowed_hosts: Sequence[str] | None = None,
     ) -> None:
+        if type(allow_internet_vi_loopback) is not bool:
+            raise VLRouterError("allow_internet_vi_loopback must be a strict bool.")
+        self.allow_internet_vi_loopback: bool = allow_internet_vi_loopback
+        if internet_vi_allowed_hosts is None:
+            self.internet_vi_allowed_hosts: tuple[str, ...] | None = None
+        else:
+            if isinstance(internet_vi_allowed_hosts, (str, bytes)):
+                raise VLRouterError("internet_vi_allowed_hosts must be a sequence of hostnames, not str.")
+            norm_ih = tuple(
+                h.strip().lower().strip("[]")
+                for h in internet_vi_allowed_hosts
+                if isinstance(h, str) and h.strip()
+            )
+            if not norm_ih:
+                raise VLRouterError("internet_vi_allowed_hosts must contain at least one non-empty hostname.")
+            self.internet_vi_allowed_hosts = norm_ih
         self.page_space: PageSpace = page_space if page_space is not None else PageSpace()
         self.memory: StructuralMemory = structural_memory if structural_memory is not None else StructuralMemory()
         self.hypervisor: ReceiverHypervisor = (
@@ -411,6 +434,8 @@ class VLRouter:
             return "external_window"
         if "data_hex" in payload or "utf8" in payload:
             return "data_ground"
+        if "urls" in payload or "offline_documents" in payload:
+            return "internet_vi"
         raise VLRouterError(
             "Unable to infer VL-IR kind from payload keys: "
             f"{sorted(payload.keys())}. Supply an explicit 'kind'."
@@ -439,6 +464,7 @@ class VLRouter:
             "stream_vision": self._route_stream_vision,
             "external_window": self._route_external_window,
             "path_compute": self._route_path_compute,
+            "internet_vi": self._route_internet_vi,
         }
         handler = dispatch.get(resolved)
         if handler is None:
@@ -2058,6 +2084,279 @@ class VLRouter:
             epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
             hypervisor_decision=dec,
             ground_fingerprint=str(ver["receipt_digest"]),
+            cost_vector=cost.to_dict(),
+            result=out,
+        )
+
+    # ------------------------------------------------------------------
+    # Route 17: Stage 17 Internet-as-Dataset Virtual Intelligence (`vl.internet-vi.v1`)
+    # ------------------------------------------------------------------
+    def execute_internet_vi(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate bounds/SSRF policy and execute a lazy `adapters.intelligence.internet_vi` session."""
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("internet_vi requires a JSON object.")
+
+        def _req_bool(key: str, default: bool) -> bool:
+            if key not in payload or payload[key] is None:
+                return default
+            val = payload[key]
+            if type(val) is not bool:
+                raise VLRouterError(f"internet_vi {key!r} must be a strict bool.")
+            return val
+
+        # Security policy gates (fail closed with AuthorityRefusedError -> HTTP 403)
+        req_priv_dns = _req_bool("allow_private_dns_ips", False)
+        if req_priv_dns:
+            raise AuthorityRefusedError("Caller-supplied allow_private_dns_ips=True is forbidden on internet_vi.")
+        if "tokenizer_path" in payload and payload["tokenizer_path"] is not None:
+            raise AuthorityRefusedError(
+                "Caller-supplied 'tokenizer_path' is forbidden on VLRouter/VLDaemon internet_vi."
+            )
+
+        if "allow_loopback" in payload and payload["allow_loopback"] is not None:
+            req_lb = payload["allow_loopback"]
+            if type(req_lb) is not bool:
+                raise VLRouterError("internet_vi 'allow_loopback' must be a strict bool.")
+            if req_lb and not self.allow_internet_vi_loopback:
+                raise AuthorityRefusedError(
+                    "Refused allow_loopback=True: loopback Internet-VI observation is disabled by router/daemon policy."
+                )
+            eff_loopback = req_lb
+        else:
+            eff_loopback = self.allow_internet_vi_loopback
+
+        _ensure_workspace_on_path()
+        from adapters.intelligence.internet_vi import (
+            DEFAULT_LOOPBACK_HOSTS,
+            DEFAULT_PUBLIC_ALLOWED_HOSTS,
+            InternetVIError,
+            run_internet_vi_session,
+            verify_internet_vi_receipt,
+        )
+
+        base_hosts = (
+            set(self.internet_vi_allowed_hosts)
+            if self.internet_vi_allowed_hosts is not None
+            else set(DEFAULT_PUBLIC_ALLOWED_HOSTS)
+        )
+        permitted_hosts = frozenset(base_hosts | set(DEFAULT_LOOPBACK_HOSTS)) if eff_loopback else frozenset(base_hosts)
+
+        raw_ah = payload.get("allowed_hosts")
+        if raw_ah is not None:
+            if (
+                isinstance(raw_ah, (str, bytes))
+                or not isinstance(raw_ah, list)
+                or len(raw_ah) == 0
+                or any(type(h) is not str or not h.strip() for h in raw_ah)
+            ):
+                raise VLRouterError("internet_vi 'allowed_hosts' must be a non-empty list of non-empty hostnames.")
+            req_hosts = tuple(h.strip().lower().strip("[]") for h in raw_ah)
+            unauthorized = sorted({h for h in req_hosts if h not in permitted_hosts})
+            if unauthorized:
+                raise AuthorityRefusedError(
+                    f"Refused caller attempt to widen internet_vi allowed_hosts with {unauthorized!r}."
+                )
+            eff_allowed_hosts: tuple[str, ...] = req_hosts
+        else:
+            eff_allowed_hosts = tuple(sorted(permitted_hosts))
+
+        # Validate URLs & offline documents (strict cap <= MAX_INTERNET_VI_URLS)
+        urls_list: list[str] | None = None
+        if "urls" in payload and payload["urls"] is not None:
+            raw_urls = payload["urls"]
+            if isinstance(raw_urls, (str, bytes)) or not isinstance(raw_urls, Sequence):
+                raise VLRouterError("internet_vi 'urls' must be a list of URL strings.")
+            urls_list = list(raw_urls)
+            if len(urls_list) == 0:
+                raise VLRouterError("internet_vi 'urls' must be non-empty when provided.")
+            if len(urls_list) > MAX_INTERNET_VI_URLS:
+                raise VLRouterError(
+                    f"internet_vi 'urls' count {len(urls_list)} exceeds maximum {MAX_INTERNET_VI_URLS}."
+                )
+            for idx, u in enumerate(urls_list):
+                if type(u) is not str or not u.strip():
+                    raise VLRouterError(f"internet_vi urls[{idx}] must be a non-empty string.")
+            urls_list = [u.strip() for u in urls_list]
+
+        offline_docs: dict[str, str] | None = None
+        if "offline_documents" in payload and payload["offline_documents"] is not None:
+            raw_off = payload["offline_documents"]
+            if not isinstance(raw_off, Mapping) or len(raw_off) == 0:
+                raise VLRouterError("internet_vi 'offline_documents' must be a non-empty JSON object.")
+            if len(raw_off) > MAX_INTERNET_VI_URLS:
+                raise VLRouterError(
+                    f"internet_vi 'offline_documents' count {len(raw_off)} exceeds maximum {MAX_INTERNET_VI_URLS}."
+                )
+            offline_docs = {}
+            for k, v in raw_off.items():
+                if type(k) is not str or not k.strip():
+                    raise VLRouterError("internet_vi offline_documents keys must be non-empty strings.")
+                if type(v) is not str or not v.strip():
+                    raise VLRouterError(f"internet_vi offline_documents[{k!r}] must be a non-empty string.")
+                if len(v.encode("utf-8")) > MAX_INTERNET_VI_OFFLINE_DOC_BYTES:
+                    raise VLRouterError(
+                        f"internet_vi offline_documents[{k!r}] exceeds {MAX_INTERNET_VI_OFFLINE_DOC_BYTES} byte limit."
+                    )
+                offline_docs[k] = v
+
+        total_sources = (len(urls_list) if urls_list else 0) + (len(offline_docs) if offline_docs else 0)
+        if total_sources == 0:
+            raise VLRouterError("internet_vi requires non-empty 'urls' or 'offline_documents'.")
+        if total_sources > MAX_INTERNET_VI_URLS:
+            raise VLRouterError(
+                f"internet_vi total sources ({total_sources}) exceeds maximum {MAX_INTERNET_VI_URLS}."
+            )
+
+        # Bounded RAM and per-URL caps
+        local_cap = max(1, min(self.external_bus.max_local_bytes, MAX_INTERNET_VI_LOCAL_BYTES))
+        default_local = min(65_536, local_cap)
+        max_local_bytes = _require_strict_int(
+            payload.get("max_local_bytes", default_local),
+            "internet_vi 'max_local_bytes'",
+            lo=1,
+            hi=local_cap,
+        )
+        default_per_url = min(16_384, MAX_INTERNET_VI_BYTES_PER_URL)
+        max_bytes_per_url = _require_strict_int(
+            payload.get("max_bytes_per_url", default_per_url),
+            "internet_vi 'max_bytes_per_url'",
+            lo=1,
+            hi=MAX_INTERNET_VI_BYTES_PER_URL,
+        )
+
+        # Queries validation (accepts single `query` string and/or `queries` list)
+        queries_list: list[str] = []
+        if "query" in payload and payload["query"] is not None:
+            q_one = payload["query"]
+            if type(q_one) is not str or not q_one.strip():
+                raise VLRouterError("internet_vi 'query' must be a non-empty string.")
+            queries_list.append(q_one.strip())
+        if "queries" in payload and payload["queries"] is not None:
+            raw_qs = payload["queries"]
+            if isinstance(raw_qs, (str, bytes)) or not isinstance(raw_qs, Sequence):
+                raise VLRouterError("internet_vi 'queries' must be a list of non-empty strings.")
+            for idx, q_item in enumerate(raw_qs):
+                if type(q_item) is not str or not q_item.strip():
+                    raise VLRouterError(f"internet_vi queries[{idx}] must be a non-empty string.")
+                q_clean = q_item.strip()
+                if q_clean not in queries_list:
+                    queries_list.append(q_clean)
+        if len(queries_list) > MAX_INTERNET_VI_QUERIES:
+            raise VLRouterError(
+                f"internet_vi queries count {len(queries_list)} exceeds maximum {MAX_INTERNET_VI_QUERIES}."
+            )
+
+        eval_queries_norm: list[tuple[str, str]] | None = None
+        if "eval_queries" in payload and payload["eval_queries"] is not None:
+            raw_eq = payload["eval_queries"]
+            if isinstance(raw_eq, (str, bytes)) or not isinstance(raw_eq, Sequence) or len(raw_eq) > 32:
+                raise VLRouterError("internet_vi 'eval_queries' must be a sequence of <= 32 [query, url] pairs.")
+            eval_queries_norm = []
+            for idx, pair in enumerate(raw_eq):
+                if (
+                    isinstance(pair, (str, bytes))
+                    or not isinstance(pair, Sequence)
+                    or len(pair) != 2
+                    or type(pair[0]) is not str
+                    or not pair[0].strip()
+                    or type(pair[1]) is not str
+                    or not pair[1].strip()
+                ):
+                    raise VLRouterError(f"internet_vi eval_queries[{idx}] must be a [non-empty str, non-empty str] pair.")
+                eval_queries_norm.append((pair[0].strip(), pair[1].strip()))
+
+        train = _req_bool("train", False)
+        revalidate = _req_bool("revalidate", False)
+        allow_drive_download = _req_bool("allow_drive_download", False)
+        force_byte_fallback = _req_bool("force_byte_fallback", False)
+        top_k = _require_strict_int(payload.get("top_k", 5), "internet_vi 'top_k'", lo=1, hi=64)
+        seed = _require_strict_int(payload.get("seed", 1701), "internet_vi 'seed'")
+
+        raw_timeout = payload.get("timeout_seconds", 15.0)
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or not math.isfinite(float(raw_timeout))
+            or not (0.0 < float(raw_timeout) <= 60.0)
+        ):
+            raise VLRouterError("internet_vi 'timeout_seconds' must be a finite number in (0, 60].")
+        timeout_seconds = float(raw_timeout)
+
+        vi_session_id = payload.get("vi_session_id")
+        if vi_session_id is not None:
+            if type(vi_session_id) is not str or not vi_session_id.strip() or len(vi_session_id) > 128:
+                raise VLRouterError("internet_vi 'vi_session_id' must be a non-empty string (<= 128 chars).")
+            vi_session_id = vi_session_id.strip()
+
+        try:
+            res = run_internet_vi_session(
+                urls=urls_list,
+                offline_documents=offline_docs,
+                queries=queries_list or None,
+                eval_queries=eval_queries_norm,
+                train=train,
+                revalidate=revalidate,
+                max_local_bytes=max_local_bytes,
+                max_bytes_per_url=max_bytes_per_url,
+                allowed_hosts=eff_allowed_hosts,
+                allow_loopback=eff_loopback,
+                allow_private_dns_ips=False,
+                vi_session_id=vi_session_id,
+                tokenizer_path=None,
+                allow_drive_download=allow_drive_download,
+                force_byte_fallback=force_byte_fallback,
+                top_k=top_k,
+                timeout_seconds=timeout_seconds,
+                seed=seed,
+            )
+        except AuthorityRefusedError:
+            raise
+        except (InternetVIError, ValueError, TypeError) as exc:
+            raise VLRouterError(f"internet_vi failed: {exc}") from exc
+
+        receipt = res.get("receipt")
+        ok, errs = verify_internet_vi_receipt(receipt)
+        if not ok:
+            raise AuthorityRefusedError(f"vl.internet-vi.v1 receipt verification failed: {errs}")
+        if int(receipt["peak_resident_bytes"]) > max_local_bytes:
+            raise AuthorityRefusedError(
+                f"internet_vi peak_resident_bytes ({receipt['peak_resident_bytes']}) exceeded budget ({max_local_bytes})."
+            )
+
+        out = _sanitize_canonical(res)
+        out["receipt"] = dict(receipt)
+        out["status"] = "PASS"
+        return out
+
+    def _route_internet_vi(self, task: VLTask, resolved: str, hv: ReceiverHypervisor) -> VLRouteReceipt:
+        t0 = time.perf_counter()
+        out = self.execute_internet_vi(task.payload)
+        rcpt = out["receipt"]
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        cost = NavigationCostVector(
+            latency_ms=elapsed_ms,
+            compute_ops=float(max(1, int(rcpt["tokens_indexed"]))),
+            bytes_moved=float(int(rcpt["peak_resident_bytes"])),
+        )
+        dec = self._require_certified_allow(
+            hv,
+            task=task,
+            ground_fingerprint=str(rcpt["receipt_digest"]),
+            cost=cost,
+            label="internet_vi",
+        )
+        return VLRouteReceipt(
+            task_id=task.task_id,
+            task_digest=task.task_digest,
+            requested_kind=task.kind,
+            resolved_kind=resolved,
+            route_chosen=f"vi:internet.{rcpt['source_mode']}.{rcpt['tokenizer_kind']}",
+            backend_used=f"internet-vi:{rcpt['tokenizer_kind']}",
+            lift_applied=int(rcpt["mrr_after_ppm"]) >= int(rcpt["mrr_before_ppm"]) and int(rcpt["surgery_h1_after"]) == 0,
+            cache_hit=int(rcpt["conditional_304_hits"]) > 0,
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            hypervisor_decision=dec,
+            ground_fingerprint=str(rcpt["receipt_digest"]),
             cost_vector=cost.to_dict(),
             result=out,
         )

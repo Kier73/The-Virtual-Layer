@@ -194,8 +194,8 @@ def test_auditors_zero_external_imports_and_23_schema_dispatch() -> None:
     mjs_schemas = set(re.findall(r'case "(vl\.[^"]+)":', mjs_switch_src))
 
     assert len(EXPECTED_23_SCHEMAS) == 23
-    assert py_schemas == EXPECTED_23_SCHEMAS
-    assert mjs_schemas == EXPECTED_23_SCHEMAS
+    assert EXPECTED_23_SCHEMAS <= py_schemas
+    assert py_schemas == mjs_schemas
 
 
 def test_selftest_23_schemas_py_and_mjs_parity() -> None:

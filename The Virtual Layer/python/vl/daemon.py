@@ -720,15 +720,25 @@ class VLDaemonRuntime:
         cost_ceiling: NavigationCostVector | None = None,
         max_external_local_bytes: int = 262_144,
         allowed_external_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
+        allow_internet_vi_loopback: bool = False,
+        internet_vi_allowed_hosts: Sequence[str] | None = None,
         tls_ca_file: str | Path | None = None,
         tls_client_certfile: str | Path | None = None,
         tls_client_keyfile: str | Path | None = None,
     ) -> None:
+        if type(allow_internet_vi_loopback) is not bool:
+            raise ValueError("allow_internet_vi_loopback must be a strict bool.")
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = time.time()
         self.allowed_external_hosts: tuple[str, ...] = tuple(
             h.strip().lower() for h in allowed_external_hosts if isinstance(h, str) and h.strip()
+        )
+        self.allow_internet_vi_loopback: bool = allow_internet_vi_loopback
+        self.internet_vi_allowed_hosts: tuple[str, ...] | None = (
+            None
+            if internet_vi_allowed_hosts is None
+            else tuple(h.strip().lower() for h in internet_vi_allowed_hosts if isinstance(h, str) and h.strip())
         )
         self.tls_ca_file = tls_ca_file
         self.tls_client_certfile = tls_client_certfile
@@ -767,6 +777,8 @@ class VLDaemonRuntime:
             effect_ledger=self.effect_ledger,
             external_bus=self.external_bus,
             path_fabric=self.path_fabric,
+            allow_internet_vi_loopback=self.allow_internet_vi_loopback,
+            internet_vi_allowed_hosts=self.internet_vi_allowed_hosts,
         )
         self.vi = CognitiveSubstrate(
             self.data_dir / "vi",
@@ -1685,6 +1697,12 @@ class VLDaemonRuntime:
             raise VLRouterError("workbench_bqp requires 'n_qubits' + 'gates' or a mounted circuit handle/path.")
         return self.workbench_solve(bqp_payload)
 
+    # --- Stage 17: Internet-as-Dataset Virtual Intelligence (`POST /v1/vi/internet`) ---
+
+    def vi_internet(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run bounded-RAM SSRF-pinned Internet-VI observation/training/query returning verified `vl.internet-vi.v1`."""
+        return self.router.execute_internet_vi(payload)
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -1961,6 +1979,8 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.audit_vi_consensus(body))
                     elif path == "/v1/vi/infer":
                         self._send_json(200, rt.run_vi_inference(body))
+                    elif path == "/v1/vi/internet":
+                        self._send_json(200, rt.vi_internet(body))
                     elif path == "/v1/observe":
                         self._send_json(200, rt.observe_raw(body))
                     elif path == "/v1/inspect-model":
@@ -2306,3 +2326,56 @@ class VLDaemonClient:
 
     def workbench_bqp(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/workbench/bqp", payload)
+
+    def vi_internet(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        urls: Sequence[str] | None = None,
+        offline_documents: Mapping[str, str] | None = None,
+        query: str | None = None,
+        queries: Sequence[str] | None = None,
+        eval_queries: Sequence[Sequence[str]] | None = None,
+        train: bool | None = None,
+        revalidate: bool | None = None,
+        max_local_bytes: int | None = None,
+        max_bytes_per_url: int | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+        allow_loopback: bool | None = None,
+        top_k: int | None = None,
+        vi_session_id: str | None = None,
+        force_byte_fallback: bool | None = None,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        if urls is not None:
+            body["urls"] = list(urls)
+        if offline_documents is not None:
+            body["offline_documents"] = dict(offline_documents)
+        if query is not None:
+            body["query"] = query
+        if queries is not None:
+            body["queries"] = list(queries)
+        if eval_queries is not None:
+            body["eval_queries"] = [list(pair) for pair in eval_queries]
+        if train is not None:
+            body["train"] = train
+        if revalidate is not None:
+            body["revalidate"] = revalidate
+        if max_local_bytes is not None:
+            body["max_local_bytes"] = max_local_bytes
+        if max_bytes_per_url is not None:
+            body["max_bytes_per_url"] = max_bytes_per_url
+        if allowed_hosts is not None:
+            body["allowed_hosts"] = list(allowed_hosts)
+        if allow_loopback is not None:
+            body["allow_loopback"] = allow_loopback
+        if top_k is not None:
+            body["top_k"] = top_k
+        if vi_session_id is not None:
+            body["vi_session_id"] = vi_session_id
+        if force_byte_fallback is not None:
+            body["force_byte_fallback"] = force_byte_fallback
+        if seed is not None:
+            body["seed"] = seed
+        return self._req("POST", "/v1/vi/internet", body)

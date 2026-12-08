@@ -28,6 +28,7 @@ Subcommands:
 - `solve`            — Run `QStarNavigator` (native `algosolve` SAT/CSP + BQP profiler + affine ground) against a file/handle inside a session.
 - `run`              — Execute a real `.vl` (`VL-Lang`) script bound to session handles and committed idempotently via `OperationLedger`.
 - `audit`            — Independently audit a persistent session directory (SQLite lineage + `FVJR` journal + receipt) or any receipt JSON via `audit.py`/`audit.mjs`.
+- `internet-vi`      — Observe revision-pinned Internet URLs under bounded RAM, optionally train with Stage 15 $H^1$ surgery, query via EG2, and emit `vl.internet-vi.v1`.
 """
 
 from __future__ import annotations
@@ -117,6 +118,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=str,
         default=None,
         help="Optional Bearer token required on HTTP requests (falls back to VL_DAEMON_TOKEN). Required for non-loopback --host.",
+    )
+    p_daemon.add_argument(
+        "--allow-internet-vi-loopback",
+        action="store_true",
+        help="Explicitly permit loopback HTTP URLs on POST /v1/vi/internet (disabled by default for SSRF defense).",
     )
 
     p_mcp = sub.add_parser("mcp", help="Start MCP JSON-RPC 2.0 stdio server (standalone or bridged to VL-Daemon).")
@@ -247,6 +253,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_aud.add_argument("target", type=str, help="Session directory path or receipt JSON file path.")
     p_aud.add_argument("--freshness", choices=["current", "snapshot"], default="current")
     p_aud.add_argument("--node", action="store_true", help="Also cross-verify with node verifiers/audit.mjs and require bit-identical parity.")
+
+    # Stage 17 Internet-as-Dataset Virtual Intelligence Subcommand (27 existing + 1 new = 28)
+    p_ivi = sub.add_parser(
+        "internet-vi",
+        help="Observe revision-pinned Internet URLs under bounded RAM, optionally train with H^1 surgery, and query via EG2.",
+    )
+    p_ivi.add_argument(
+        "--url",
+        dest="urls",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="Remote URL(s) to observe (repeatable or space-separated, <= 16; defaults to Kier73 public README corpus).",
+    )
+    p_ivi.add_argument(
+        "--query",
+        dest="queries",
+        action="append",
+        default=None,
+        help="Associative retrieval query text (repeatable).",
+    )
+    p_ivi.add_argument("--train", action="store_true", help="Run online contrastive training + Stage 15 H^1 weight surgery.")
+    p_ivi.add_argument("--revalidate", action="store_true", help="Run conditional If-None-Match revalidation pass (304 hits).")
+    p_ivi.add_argument("--max-local-bytes", type=int, default=65_536)
+    p_ivi.add_argument("--max-bytes-per-url", type=int, default=16_384)
+    p_ivi.add_argument("--top-k", type=int, default=5)
+    p_ivi.add_argument("--session-id", type=str, default=None)
+    p_ivi.add_argument("--allow-host", action="append", default=None, help="Explicit allowlisted hostname (repeatable).")
+    p_ivi.add_argument("--allow-loopback", action="store_true", help="Allow loopback HTTP URLs (127.0.0.1/localhost/::1).")
+    p_ivi.add_argument("--allow-drive-download", action="store_true", help="Permit one-time Drive read-only download of EG2 tokenizer.model.")
+    p_ivi.add_argument("--force-byte-fallback", action="store_true", help="Force deterministic byte-level tokenizer fallback.")
+    p_ivi.add_argument("--seed", type=int, default=1701)
+    p_ivi.add_argument("--out", type=str, default=None, help="Optional path to write the vl.internet-vi.v1 receipt JSON.")
+    p_ivi.add_argument("--daemon-url", type=str, default=None, help="Optional running VL-Daemon URL (POST /v1/vi/internet).")
+    p_ivi.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token for --daemon-url (falls back to VL_DAEMON_TOKEN).",
+    )
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -442,7 +488,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from vl.daemon import VLDaemonHTTPServer, VLDaemonRuntime
 
         auth_token = _resolve_auth_token(ns.auth_token)
-        rt = VLDaemonRuntime(ns.data_dir)
+        rt = VLDaemonRuntime(
+            ns.data_dir,
+            allow_internet_vi_loopback=bool(ns.allow_internet_vi_loopback),
+        )
         srv = VLDaemonHTTPServer(rt, host=ns.host, port=ns.port, auth_token=auth_token)
         listen_url = srv.bind()
         print(
@@ -972,6 +1021,93 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             )
             print(f"vl audit failed: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "internet-vi":
+        _ensure_workspace_root()
+        from vl.authority import AuthorityRefusedError
+        from vl.ir import MAX_INTERNET_VI_URLS
+
+        try:
+            if ns.daemon_url:
+                from vl.daemon import VLDaemonClient
+
+                urls = list(ns.urls) if ns.urls else None
+                if not urls:
+                    from adapters.intelligence.internet_vi import DEFAULT_KIER73_URLS
+
+                    urls = list(DEFAULT_KIER73_URLS)
+                if len(urls) > MAX_INTERNET_VI_URLS:
+                    raise ValueError(f"urls count {len(urls)} exceeds maximum {MAX_INTERNET_VI_URLS}.")
+                payload: dict[str, Any] = {
+                    "allow_drive_download": bool(ns.allow_drive_download),
+                    "force_byte_fallback": bool(ns.force_byte_fallback),
+                    "max_bytes_per_url": int(ns.max_bytes_per_url),
+                    "max_local_bytes": int(ns.max_local_bytes),
+                    "revalidate": bool(ns.revalidate),
+                    "seed": int(ns.seed),
+                    "top_k": int(ns.top_k),
+                    "train": bool(ns.train),
+                    "urls": urls,
+                }
+                if ns.queries:
+                    payload["queries"] = list(ns.queries)
+                if ns.session_id:
+                    payload["vi_session_id"] = ns.session_id
+                if ns.allow_host:
+                    payload["allowed_hosts"] = list(ns.allow_host)
+                if ns.allow_loopback:
+                    payload["allow_loopback"] = True
+                auth_token = _resolve_auth_token(ns.auth_token)
+                res = VLDaemonClient(ns.daemon_url, auth_token=auth_token).vi_internet(payload)
+            else:
+                from adapters.intelligence.internet_vi import (
+                    DEFAULT_KIER73_URLS,
+                    run_internet_vi_session,
+                    verify_internet_vi_receipt,
+                )
+
+                urls = list(ns.urls) if ns.urls else list(DEFAULT_KIER73_URLS)
+                if len(urls) > MAX_INTERNET_VI_URLS:
+                    raise ValueError(f"urls count {len(urls)} exceeds maximum {MAX_INTERNET_VI_URLS}.")
+                res = run_internet_vi_session(
+                    urls=urls,
+                    queries=list(ns.queries) if ns.queries else None,
+                    train=bool(ns.train),
+                    revalidate=bool(ns.revalidate),
+                    max_local_bytes=int(ns.max_local_bytes),
+                    max_bytes_per_url=int(ns.max_bytes_per_url),
+                    allowed_hosts=list(ns.allow_host) if ns.allow_host else None,
+                    allow_loopback=bool(ns.allow_loopback),
+                    allow_private_dns_ips=False,
+                    vi_session_id=ns.session_id,
+                    allow_drive_download=bool(ns.allow_drive_download),
+                    force_byte_fallback=bool(ns.force_byte_fallback),
+                    top_k=int(ns.top_k),
+                    seed=int(ns.seed),
+                )
+                ok, errs = verify_internet_vi_receipt(res["receipt"])
+                if not ok:
+                    raise AuthorityRefusedError(f"vl.internet-vi.v1 receipt verification failed: {errs}")
+                res = {**res, "status": "PASS"}
+
+            if ns.out:
+                Path(ns.out).write_text(
+                    json.dumps(res["receipt"], indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+            _print_json(res)
+            return 0
+        except (AuthorityRefusedError, ValueError, OSError, KeyError) as exc:
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "REFUSED",
+                }
+            )
+            print(f"vl internet-vi refused: {exc}", file=sys.stderr)
             return 1
 
     return 2

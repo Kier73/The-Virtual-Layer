@@ -1693,6 +1693,96 @@ export function runSelftest(vectorsPath = null) {
     stage16Checks++;
   }
 
+  // Stage 17 selftest: `vl.internet-vi.v1` positive & negative controls
+  let stage17Checks = 0;
+  const iviBody = {
+    bytes_fetched: 16384,
+    conditional_304_hits: 2,
+    corpus_digest: "a".repeat(64),
+    max_local_bytes: 65536,
+    mrr_after_ppm: 925000,
+    mrr_before_ppm: 650000,
+    peak_resident_bytes: 12288,
+    schema: "vl.internet-vi.v1",
+    source_mode: "live_internet",
+    strong_pins_verified: 3,
+    surgery_h1_after: 0,
+    tokenizer_kind: "sentencepiece_eg2",
+    tokens_indexed: 1024,
+    urls_observed: 3,
+    vi_session_id: "selftest-internet-vi",
+  };
+  const iviOk = { ...iviBody, receipt_digest: domainDigest("vl.internet-vi.v1", iviBody) };
+  if (auditInternetViReceipt(iviOk).status !== "PASS") {
+    throw new AuditError("Valid vl.internet-vi.v1 failed selftest");
+  }
+  stage17Checks++;
+
+  const iviOffBody = {
+    bytes_fetched: 0,
+    conditional_304_hits: 0,
+    corpus_digest: "b".repeat(64),
+    max_local_bytes: 1,
+    mrr_after_ppm: 1000000,
+    mrr_before_ppm: 0,
+    peak_resident_bytes: 0,
+    schema: "vl.internet-vi.v1",
+    source_mode: "offline_fixture",
+    strong_pins_verified: 0,
+    surgery_h1_after: 1,
+    tokenizer_kind: "byte_fallback",
+    tokens_indexed: 1,
+    urls_observed: 1,
+    vi_session_id: "selftest-internet-vi-offline",
+  };
+  const iviOffOk = { ...iviOffBody, receipt_digest: domainDigest("vl.internet-vi.v1", iviOffBody) };
+  if (auditInternetViReceipt(iviOffOk).status !== "PASS") {
+    throw new AuditError("Valid offline vl.internet-vi.v1 failed selftest");
+  }
+  stage17Checks++;
+
+  const forgedIvi = (overrides) => {
+    const b = { ...iviBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.internet-vi.v1", b) };
+  };
+  const missingCorpusIvi = { ...iviOk };
+  delete missingCorpusIvi.corpus_digest;
+  for (const badIvi of [
+    { ...iviOk, receipt_digest: "0".repeat(64) },
+    { ...iviOk, extra: 1 },
+    missingCorpusIvi,
+    forgedIvi({ vi_session_id: "" }),
+    forgedIvi({ vi_session_id: "   " }),
+    forgedIvi({ source_mode: "cached_proxy" }),
+    forgedIvi({ urls_observed: 0 }),
+    forgedIvi({ urls_observed: true }),
+    forgedIvi({ strong_pins_verified: -1 }),
+    forgedIvi({ urls_observed: 2, strong_pins_verified: 3 }),
+    forgedIvi({ conditional_304_hits: -1 }),
+    forgedIvi({ bytes_fetched: -1 }),
+    forgedIvi({ bytes_fetched: 9007199254740992 }),
+    forgedIvi({ max_local_bytes: 0 }),
+    forgedIvi({ peak_resident_bytes: -1 }),
+    forgedIvi({ max_local_bytes: 4096, peak_resident_bytes: 4097 }),
+    forgedIvi({ tokenizer_kind: "gpt4_tiktoken" }),
+    forgedIvi({ tokens_indexed: 0 }),
+    forgedIvi({ mrr_before_ppm: -1 }),
+    forgedIvi({ mrr_before_ppm: 1000001 }),
+    forgedIvi({ mrr_after_ppm: 1000001 }),
+    forgedIvi({ mrr_after_ppm: 925000.5 }),
+    forgedIvi({ surgery_h1_after: -1 }),
+    forgedIvi({ corpus_digest: "not-hex" }),
+  ]) {
+    let rejected = false;
+    try {
+      auditInternetViReceipt(badIvi);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.internet-vi.v1 unexpectedly accepted");
+    stage17Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -1702,6 +1792,7 @@ export function runSelftest(vectorsPath = null) {
     stage14_checks: stage14Checks,
     stage15_checks: stage15Checks,
     stage16_checks: stage16Checks,
+    stage17_checks: stage17Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -4252,6 +4343,104 @@ export function auditObstructionRouteReceipt(bundle) {
   };
 }
 
+const INTERNET_VI_SOURCE_MODES = new Set(["live_internet", "offline_fixture"]);
+const INTERNET_VI_TOKENIZER_KINDS = new Set(["sentencepiece_eg2", "byte_fallback"]);
+
+export function auditInternetViReceipt(bundle) {
+  const expectedKeys = [
+    "bytes_fetched",
+    "conditional_304_hits",
+    "corpus_digest",
+    "max_local_bytes",
+    "mrr_after_ppm",
+    "mrr_before_ppm",
+    "peak_resident_bytes",
+    "receipt_digest",
+    "schema",
+    "source_mode",
+    "strong_pins_verified",
+    "surgery_h1_after",
+    "tokenizer_kind",
+    "tokens_indexed",
+    "urls_observed",
+    "vi_session_id",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("InternetViReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.internet-vi.v1") {
+    throw new AuditError("Invalid InternetViReceipt schema");
+  }
+  if (typeof bundle.vi_session_id !== "string" || !bundle.vi_session_id.trim()) {
+    throw new AuditError("InternetViReceipt vi_session_id must be non-empty string");
+  }
+
+  const sourceMode = bundle.source_mode;
+  if (typeof sourceMode !== "string" || !INTERNET_VI_SOURCE_MODES.has(sourceMode)) {
+    throw new AuditError(`InternetViReceipt invalid source_mode: ${sourceMode}`);
+  }
+
+  const urlsObserved = reqStage11IntJs(bundle.urls_observed, "urls_observed", 1);
+  const strongPinsVerified = reqStage11IntJs(
+    bundle.strong_pins_verified,
+    "strong_pins_verified",
+    0,
+    urlsObserved
+  );
+  const conditional304Hits = reqStage11IntJs(
+    bundle.conditional_304_hits,
+    "conditional_304_hits",
+    0
+  );
+  const bytesFetched = reqStage11IntJs(bundle.bytes_fetched, "bytes_fetched", 0);
+  const maxLocalBytes = reqStage11IntJs(bundle.max_local_bytes, "max_local_bytes", 1);
+  const peakResidentBytes = reqStage11IntJs(
+    bundle.peak_resident_bytes,
+    "peak_resident_bytes",
+    0,
+    maxLocalBytes
+  );
+
+  const tokenizerKind = bundle.tokenizer_kind;
+  if (typeof tokenizerKind !== "string" || !INTERNET_VI_TOKENIZER_KINDS.has(tokenizerKind)) {
+    throw new AuditError(`InternetViReceipt invalid tokenizer_kind: ${tokenizerKind}`);
+  }
+
+  const tokensIndexed = reqStage11IntJs(bundle.tokens_indexed, "tokens_indexed", 1);
+  const mrrBeforePpm = reqStage11IntJs(bundle.mrr_before_ppm, "mrr_before_ppm", 0, 1000000);
+  const mrrAfterPpm = reqStage11IntJs(bundle.mrr_after_ppm, "mrr_after_ppm", 0, 1000000);
+  const surgeryH1After = reqStage11IntJs(bundle.surgery_h1_after, "surgery_h1_after", 0);
+
+  const corpusDigest = requireSha256HexJs(bundle.corpus_digest, "corpus_digest");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.internet-vi.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("InternetViReceipt receipt_digest mismatch");
+  }
+
+  return {
+    bytes_fetched: bytesFetched,
+    conditional_304_hits: conditional304Hits,
+    corpus_digest: corpusDigest,
+    max_local_bytes: maxLocalBytes,
+    mrr_after_ppm: mrrAfterPpm,
+    mrr_before_ppm: mrrBeforePpm,
+    peak_resident_bytes: peakResidentBytes,
+    receipt_digest: expRdg,
+    source_mode: sourceMode,
+    status: "PASS",
+    strong_pins_verified: strongPinsVerified,
+    surgery_h1_after: surgeryH1After,
+    tokenizer_kind: tokenizerKind,
+    tokens_indexed: tokensIndexed,
+    urls_observed: urlsObserved,
+    vi_session_id: bundle.vi_session_id,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -4300,6 +4489,8 @@ export function auditAnyBundle(bundle) {
       return auditWorkbenchSessionReceipt(bundle);
     case "vl.obstruction-route.v1":
       return auditObstructionRouteReceipt(bundle);
+    case "vl.internet-vi.v1":
+      return auditInternetViReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -4315,12 +4506,23 @@ if (isMain) {
     const res = await auditWasmNucleus(args[1]);
     console.log(JSON.stringify(res));
   } else if (args[0] === "--bundle") {
-    const raw = fs.readFileSync(args[1], "utf8");
+    const rawBuf = fs.readFileSync(args[1]);
+    if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) {
+      throw new AuditError("UTF-8 BOM rejected");
+    }
+    let raw;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBuf);
+    } catch {
+      throw new AuditError("Invalid UTF-8 byte sequence");
+    }
     const bundle = scanStrictJsonTokens(raw, false);
     if (
       bundle &&
       typeof bundle === "object" &&
-      (bundle.schema === "vl.workbench-session.v1" || bundle.schema === "vl.obstruction-route.v1")
+      (bundle.schema === "vl.workbench-session.v1" ||
+        bundle.schema === "vl.obstruction-route.v1" ||
+        bundle.schema === "vl.internet-vi.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

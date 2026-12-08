@@ -11,7 +11,7 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
   7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
   8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
-  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 16 `vl.workbench-session.v1` & `vl.obstruction-route.v1` (23 total bundle schemas).
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` through Stage 17 `vl.internet-vi.v1` (24 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -3160,6 +3160,103 @@ def audit_obstruction_route_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
 
 
 # ============================================================================
+# 7J. Stage 17 Standalone Auditor (`vl.internet-vi.v1`)
+# ============================================================================
+
+_INTERNET_VI_SOURCE_MODES: frozenset[str] = frozenset({"live_internet", "offline_fixture"})
+_INTERNET_VI_TOKENIZER_KINDS: frozenset[str] = frozenset({"sentencepiece_eg2", "byte_fallback"})
+
+
+def audit_internet_vi_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify `vl.internet-vi.v1`: SSRF-pinned bounded-RAM Internet-as-Dataset VI receipt."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("InternetViReceipt must be a JSON object.")
+    expected_keys = {
+        "bytes_fetched",
+        "conditional_304_hits",
+        "corpus_digest",
+        "max_local_bytes",
+        "mrr_after_ppm",
+        "mrr_before_ppm",
+        "peak_resident_bytes",
+        "receipt_digest",
+        "schema",
+        "source_mode",
+        "strong_pins_verified",
+        "surgery_h1_after",
+        "tokenizer_kind",
+        "tokens_indexed",
+        "urls_observed",
+        "vi_session_id",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("InternetViReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.internet-vi.v1":
+        raise AuditError("Invalid InternetViReceipt schema.")
+
+    vi_session_id = bundle["vi_session_id"]
+    if type(vi_session_id) is not str or not vi_session_id.strip():
+        raise AuditError("InternetViReceipt vi_session_id must be a non-empty string.")
+
+    source_mode = bundle["source_mode"]
+    if type(source_mode) is not str or source_mode not in _INTERNET_VI_SOURCE_MODES:
+        raise AuditError(f"InternetViReceipt invalid source_mode: {source_mode!r}.")
+
+    urls_observed = _req_stage11_int(bundle["urls_observed"], "urls_observed", lo=1)
+    strong_pins_verified = _req_stage11_int(
+        bundle["strong_pins_verified"], "strong_pins_verified", lo=0, hi=urls_observed
+    )
+    conditional_304_hits = _req_stage11_int(
+        bundle["conditional_304_hits"], "conditional_304_hits", lo=0
+    )
+    bytes_fetched = _req_stage11_int(bundle["bytes_fetched"], "bytes_fetched", lo=0)
+    max_local_bytes = _req_stage11_int(bundle["max_local_bytes"], "max_local_bytes", lo=1)
+    peak_resident_bytes = _req_stage11_int(
+        bundle["peak_resident_bytes"], "peak_resident_bytes", lo=0, hi=max_local_bytes
+    )
+
+    tokenizer_kind = bundle["tokenizer_kind"]
+    if type(tokenizer_kind) is not str or tokenizer_kind not in _INTERNET_VI_TOKENIZER_KINDS:
+        raise AuditError(f"InternetViReceipt invalid tokenizer_kind: {tokenizer_kind!r}.")
+
+    tokens_indexed = _req_stage11_int(bundle["tokens_indexed"], "tokens_indexed", lo=1)
+    mrr_before_ppm = _req_stage11_int(
+        bundle["mrr_before_ppm"], "mrr_before_ppm", lo=0, hi=1_000_000
+    )
+    mrr_after_ppm = _req_stage11_int(
+        bundle["mrr_after_ppm"], "mrr_after_ppm", lo=0, hi=1_000_000
+    )
+    surgery_h1_after = _req_stage11_int(bundle["surgery_h1_after"], "surgery_h1_after", lo=0)
+
+    corpus_digest = _require_sha256_hex(bundle["corpus_digest"], "corpus_digest")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.internet-vi.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("InternetViReceipt receipt_digest mismatch.")
+
+    return {
+        "bytes_fetched": bytes_fetched,
+        "conditional_304_hits": conditional_304_hits,
+        "corpus_digest": corpus_digest,
+        "max_local_bytes": max_local_bytes,
+        "mrr_after_ppm": mrr_after_ppm,
+        "mrr_before_ppm": mrr_before_ppm,
+        "peak_resident_bytes": peak_resident_bytes,
+        "receipt_digest": exp_rdg,
+        "source_mode": source_mode,
+        "status": "PASS",
+        "strong_pins_verified": strong_pins_verified,
+        "surgery_h1_after": surgery_h1_after,
+        "tokenizer_kind": tokenizer_kind,
+        "tokens_indexed": tokens_indexed,
+        "urls_observed": urls_observed,
+        "vi_session_id": vi_session_id,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -3954,6 +4051,87 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.obstruction-route.v1 unexpectedly accepted!")
 
+    # Stage 17 selftest: `vl.internet-vi.v1` positive & negative controls
+    stage17_checks = 0
+    ivi_body: dict[str, Any] = {
+        "bytes_fetched": 16_384,
+        "conditional_304_hits": 2,
+        "corpus_digest": "a" * 64,
+        "max_local_bytes": 65_536,
+        "mrr_after_ppm": 925_000,
+        "mrr_before_ppm": 650_000,
+        "peak_resident_bytes": 12_288,
+        "schema": "vl.internet-vi.v1",
+        "source_mode": "live_internet",
+        "strong_pins_verified": 3,
+        "surgery_h1_after": 0,
+        "tokenizer_kind": "sentencepiece_eg2",
+        "tokens_indexed": 1024,
+        "urls_observed": 3,
+        "vi_session_id": "selftest-internet-vi",
+    }
+    ivi_ok = {**ivi_body, "receipt_digest": domain_digest("vl.internet-vi.v1", ivi_body)}
+    assert audit_internet_vi_receipt(ivi_ok)["status"] == "PASS"
+    stage17_checks += 1
+
+    ivi_off_body: dict[str, Any] = {
+        "bytes_fetched": 0,
+        "conditional_304_hits": 0,
+        "corpus_digest": "b" * 64,
+        "max_local_bytes": 1,
+        "mrr_after_ppm": 1_000_000,
+        "mrr_before_ppm": 0,
+        "peak_resident_bytes": 0,
+        "schema": "vl.internet-vi.v1",
+        "source_mode": "offline_fixture",
+        "strong_pins_verified": 0,
+        "surgery_h1_after": 1,
+        "tokenizer_kind": "byte_fallback",
+        "tokens_indexed": 1,
+        "urls_observed": 1,
+        "vi_session_id": "selftest-internet-vi-offline",
+    }
+    ivi_off_ok = {**ivi_off_body, "receipt_digest": domain_digest("vl.internet-vi.v1", ivi_off_body)}
+    assert audit_internet_vi_receipt(ivi_off_ok)["status"] == "PASS"
+    stage17_checks += 1
+
+    def _forged_ivi(**overrides: Any) -> dict[str, Any]:
+        b = {**ivi_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.internet-vi.v1", b)}
+
+    for bad_ivi in (
+        {**ivi_ok, "receipt_digest": "0" * 64},
+        {**ivi_ok, "extra": 1},
+        {k: v for k, v in ivi_ok.items() if k != "corpus_digest"},
+        _forged_ivi(vi_session_id=""),
+        _forged_ivi(vi_session_id="   "),
+        _forged_ivi(source_mode="cached_proxy"),
+        _forged_ivi(urls_observed=0),
+        _forged_ivi(urls_observed=True),
+        _forged_ivi(strong_pins_verified=-1),
+        _forged_ivi(urls_observed=2, strong_pins_verified=3),
+        _forged_ivi(conditional_304_hits=-1),
+        _forged_ivi(bytes_fetched=-1),
+        _forged_ivi(bytes_fetched=(1 << 53)),
+        _forged_ivi(max_local_bytes=0),
+        _forged_ivi(peak_resident_bytes=-1),
+        _forged_ivi(max_local_bytes=4096, peak_resident_bytes=4097),
+        _forged_ivi(tokenizer_kind="gpt4_tiktoken"),
+        _forged_ivi(tokens_indexed=0),
+        _forged_ivi(mrr_before_ppm=-1),
+        _forged_ivi(mrr_before_ppm=1_000_001),
+        _forged_ivi(mrr_after_ppm=1_000_001),
+        _forged_ivi(mrr_after_ppm=925_000.5),
+        _forged_ivi(surgery_h1_after=-1),
+        _forged_ivi(corpus_digest="not-hex"),
+    ):
+        try:
+            audit_internet_vi_receipt(bad_ivi)
+        except AuditError:
+            stage17_checks += 1
+        else:
+            raise AuditError("Forged vl.internet-vi.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -3962,6 +4140,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage14_checks": stage14_checks,
         "stage15_checks": stage15_checks,
         "stage16_checks": stage16_checks,
+        "stage17_checks": stage17_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -3983,7 +4162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(bundle, Mapping):
             raise AuditError("Bundle root must be a JSON object.")
         schema = bundle.get("schema", "")
-        if schema in ("vl.workbench-session.v1", "vl.obstruction-route.v1"):
+        if schema in ("vl.workbench-session.v1", "vl.obstruction-route.v1", "vl.internet-vi.v1"):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
                     raise AuditError("Negative zero (-0) forbidden in canonical-metadata-v1.")
@@ -4043,6 +4222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_workbench_session_receipt(bundle)
         elif schema == "vl.obstruction-route.v1":
             res = audit_obstruction_route_receipt(bundle)
+        elif schema == "vl.internet-vi.v1":
+            res = audit_internet_vi_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
