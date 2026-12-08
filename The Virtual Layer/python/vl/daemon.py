@@ -795,6 +795,8 @@ class VLDaemonRuntime:
         self._fleet_lock = threading.RLock()
         self._fleet_engine: Any | None = None
         self.mesh_broker = MeshBroker()
+        self._wan_relay_lock = threading.RLock()
+        self._wan_relay: Any | None = None
         self._workbench_lock = threading.RLock()
         self._workbench_sessions: dict[str, Any] = {}
         self._default_session_id: str = "default"
@@ -1703,6 +1705,74 @@ class VLDaemonRuntime:
         """Run bounded-RAM SSRF-pinned Internet-VI observation/training/query returning verified `vl.internet-vi.v1`."""
         return self.router.execute_internet_vi(payload)
 
+    # --- Stage 18: NAT-Proof Outbound-Only WAN Inversion Relay (`/v1/relay/*`) ---
+
+    def _get_wan_relay(self) -> Any:
+        with self._wan_relay_lock:
+            if self._wan_relay is None:
+                _ensure_workspace_root()
+                from adapters.fab16m_mesh.wan_relay import InMemoryInversionRelay
+
+                self._wan_relay = InMemoryInversionRelay()
+            return self._wan_relay
+
+    def relay_publish(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("relay_publish requires a JSON object.")
+        token = payload.get("token")
+        if type(token) is not str or not token.strip():
+            raise VLRouterError("relay_publish requires a non-empty string 'token'.")
+        channel = payload.get("channel", "default")
+        now_unix = payload.get("now_unix")
+        if now_unix is not None and (isinstance(now_unix, bool) or not isinstance(now_unix, int)):
+            raise VLRouterError("relay_publish 'now_unix' must be an integer.")
+        return self._get_wan_relay().publish(token, channel=channel, now_unix=now_unix)
+
+    def relay_poll(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("relay_poll requires a JSON object.")
+        worker_id = payload.get("worker_id")
+        if type(worker_id) is not str or not worker_id.strip():
+            raise VLRouterError("relay_poll requires a non-empty string 'worker_id'.")
+        channel = payload.get("channel", "default")
+        max_items = payload.get("max_items", 1)
+        now_unix = payload.get("now_unix")
+        if now_unix is not None and (isinstance(now_unix, bool) or not isinstance(now_unix, int)):
+            raise VLRouterError("relay_poll 'now_unix' must be an integer.")
+        return self._get_wan_relay().poll(worker_id, channel=channel, max_items=max_items, now_unix=now_unix)
+
+    def relay_submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("relay_submit requires a JSON object.")
+        token = payload.get("token")
+        if type(token) is not str or not token.strip():
+            raise VLRouterError("relay_submit requires a non-empty string 'token'.")
+        channel = payload.get("channel", "default")
+        now_unix = payload.get("now_unix")
+        if now_unix is not None and (isinstance(now_unix, bool) or not isinstance(now_unix, int)):
+            raise VLRouterError("relay_submit 'now_unix' must be an integer.")
+        return self._get_wan_relay().submit(token, channel=channel, now_unix=now_unix)
+
+    def relay_collect(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if payload is not None and not isinstance(payload, Mapping):
+            raise VLRouterError("relay_collect body must be a JSON object.")
+        req = payload or {}
+        channel = req.get("channel", "default")
+        slice_id = req.get("slice_id")
+        max_items = req.get("max_items", 32)
+        now_unix = req.get("now_unix")
+        if now_unix is not None and (isinstance(now_unix, bool) or not isinstance(now_unix, int)):
+            raise VLRouterError("relay_collect 'now_unix' must be an integer.")
+        return self._get_wan_relay().collect(
+            channel=channel,
+            slice_id=slice_id,
+            max_items=max_items,
+            now_unix=now_unix,
+        )
+
+    def relay_status(self, channel: str | None = None) -> dict[str, Any]:
+        return self._get_wan_relay().status(channel=channel)
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -1867,10 +1937,27 @@ class VLDaemonHTTPServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 try:
-                    if not self._check_auth():
-                        return
                     path = self.path.split("?", 1)[0]
-                    if path in ("/health", "/status", "/v1/status"):
+                    # Public static UI/WASM bundle allowlist (zero daemon state/secrets;
+                    # required so browser navigation `/web/workbench.html#token=...` loads
+                    # static HTML/MJS/WASM before attaching Authorization: Bearer to `/v1/*` APIs).
+                    _public_web_paths = (
+                        "/favicon.ico",
+                        "/web",
+                        "/web/",
+                        "/web/index.html",
+                        "/web/vl_browser_runtime.mjs",
+                        "/web/mesh_node.html",
+                        "/web/vl_worker_node.mjs",
+                        "/web/workbench.html",
+                        "/web/vl_workbench.mjs",
+                        "/web/vl_wasm.wasm",
+                    )
+                    if path not in _public_web_paths and not self._check_auth():
+                        return
+                    if path == "/favicon.ico":
+                        self._send_bytes(204, b"", "image/x-icon")
+                    elif path in ("/health", "/status", "/v1/status"):
                         self._send_json(200, rt.status())
                     elif path in ("/web", "/web/", "/web/index.html"):
                         html_p = WORKSPACE_ROOT / "web" / "index.html"
@@ -1916,8 +2003,37 @@ class VLDaemonHTTPServer:
                             self._send_json(404, {"error": "vl_worker_node.mjs not found."})
                         else:
                             self._send_bytes(200, js_p.read_bytes(), "application/javascript; charset=utf-8")
+                    elif path == "/web/workbench.html":
+                        html_p = WORKSPACE_ROOT / "web" / "workbench.html"
+                        if not html_p.is_file():
+                            self._send_json(404, {"error": "workbench.html not found."})
+                        else:
+                            self._send_bytes(
+                                200,
+                                html_p.read_bytes(),
+                                "text/html; charset=utf-8",
+                                extra_headers={
+                                    "Content-Security-Policy": (
+                                        "default-src 'self'; "
+                                        "script-src 'self' 'wasm-unsafe-eval'; "
+                                        "style-src 'self' 'unsafe-inline'; "
+                                        "connect-src 'self'; "
+                                        "object-src 'none'; "
+                                        "base-uri 'none'; "
+                                        "frame-ancestors 'none'"
+                                    )
+                                },
+                            )
+                    elif path == "/web/vl_workbench.mjs":
+                        js_p = WORKSPACE_ROOT / "web" / "vl_workbench.mjs"
+                        if not js_p.is_file():
+                            self._send_json(404, {"error": "vl_workbench.mjs not found."})
+                        else:
+                            self._send_bytes(200, js_p.read_bytes(), "application/javascript; charset=utf-8")
                     elif path == "/web/vl_wasm.wasm":
                         wasm_p = WORKSPACE_ROOT / "target" / "wasm32-unknown-unknown" / "release" / "vl_wasm.wasm"
+                        if not wasm_p.is_file():
+                            wasm_p = WORKSPACE_ROOT / "web" / "vl_wasm.wasm"
                         if not wasm_p.is_file():
                             self._send_json(404, {"error": "vl_wasm.wasm not built."})
                         else:
@@ -1946,6 +2062,12 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.fleet_status())
                     elif path == "/v1/mesh/status":
                         self._send_json(200, rt.mesh_status())
+                    elif path == "/v1/relay/status":
+                        qs = urllib.parse.parse_qs(
+                            self.path.split("?", 1)[1] if "?" in self.path else ""
+                        )
+                        ch = (qs.get("channel") or [None])[0]
+                        self._send_json(200, rt.relay_status(channel=ch))
                     elif path == "/v1/sessions/status":
                         qs = urllib.parse.parse_qs(
                             self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -2011,6 +2133,14 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.mesh_claim(body))
                     elif path == "/v1/mesh/submit":
                         self._send_json(200, rt.mesh_submit(body))
+                    elif path == "/v1/relay/publish":
+                        self._send_json(200, rt.relay_publish(body))
+                    elif path == "/v1/relay/poll":
+                        self._send_json(200, rt.relay_poll(body))
+                    elif path == "/v1/relay/submit":
+                        self._send_json(200, rt.relay_submit(body))
+                    elif path == "/v1/relay/collect":
+                        self._send_json(200, rt.relay_collect(body))
                     elif path == "/v1/vllang/run":
                         self._send_json(200, rt.run_vllang(body))
                     elif path == "/v1/sessions/checkpoint":
@@ -2291,6 +2421,24 @@ class VLDaemonClient:
 
     def mesh_status(self) -> dict[str, Any]:
         return self._req("GET", "/v1/mesh/status")
+
+    def relay_publish(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/relay/publish", payload)
+
+    def relay_poll(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/relay/poll", payload)
+
+    def relay_submit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/relay/submit", payload)
+
+    def relay_collect(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._req("POST", "/v1/relay/collect", {} if payload is None else payload)
+
+    def relay_status(self, *, channel: str | None = None) -> dict[str, Any]:
+        if channel is not None:
+            q = urllib.parse.urlencode({"channel": channel})
+            return self._req("GET", f"/v1/relay/status?{q}")
+        return self._req("GET", "/v1/relay/status")
 
     def vllang_run(
         self,

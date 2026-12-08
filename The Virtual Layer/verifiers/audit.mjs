@@ -1783,6 +1783,97 @@ export function runSelftest(vectorsPath = null) {
     stage17Checks++;
   }
 
+  // Stage 18 selftest: `vl.benchmark-scorecard.v1` positive & negative controls
+  let stage18Checks = 0;
+  const bsBody = {
+    all_checks_passed: true,
+    bqp64_collapse_ms: 5,
+    bqp8_hankel_ms: 63,
+    fwht_rust_speedup_milli: 2067,
+    internet_vi_mrr_gain_ppm: 125000,
+    php21_unsat_ms: 84,
+    platform: "win32-amd64",
+    rust_native_loaded: true,
+    schema: "vl.benchmark-scorecard.v1",
+    scorecard_id: "selftest-bench-01",
+    vlkc_jump_us: 7,
+    wan_relay_refused_tampered: 1,
+    wan_relay_verified_slices: 2,
+    wasm_zero_import_verified: true,
+  };
+  const bsOk = { ...bsBody, receipt_digest: domainDigest("vl.benchmark-scorecard.v1", bsBody) };
+  if (auditBenchmarkScorecardReceipt(bsOk).status !== "PASS") {
+    throw new AuditError("Valid vl.benchmark-scorecard.v1 failed selftest");
+  }
+  stage18Checks++;
+
+  const bsFailBody = {
+    all_checks_passed: false,
+    bqp64_collapse_ms: 0,
+    bqp8_hankel_ms: 0,
+    fwht_rust_speedup_milli: 0,
+    internet_vi_mrr_gain_ppm: -50000,
+    php21_unsat_ms: 0,
+    platform: "linux-x86_64",
+    rust_native_loaded: false,
+    schema: "vl.benchmark-scorecard.v1",
+    scorecard_id: "selftest-bench-partial",
+    vlkc_jump_us: 0,
+    wan_relay_refused_tampered: 0,
+    wan_relay_verified_slices: 0,
+    wasm_zero_import_verified: false,
+  };
+  const bsFailOk = {
+    ...bsFailBody,
+    receipt_digest: domainDigest("vl.benchmark-scorecard.v1", bsFailBody),
+  };
+  if (auditBenchmarkScorecardReceipt(bsFailOk).status !== "PASS") {
+    throw new AuditError("Valid partial vl.benchmark-scorecard.v1 failed selftest");
+  }
+  stage18Checks++;
+
+  const forgedBs = (overrides) => {
+    const b = { ...bsBody, ...overrides };
+    return { ...b, receipt_digest: domainDigest("vl.benchmark-scorecard.v1", b) };
+  };
+  const missingScorecardId = { ...bsOk };
+  delete missingScorecardId.scorecard_id;
+  for (const badBs of [
+    { ...bsOk, receipt_digest: "0".repeat(64) },
+    { ...bsOk, extra: 1 },
+    missingScorecardId,
+    forgedBs({ schema: "vl.benchmark-scorecard.v2" }),
+    forgedBs({ scorecard_id: "" }),
+    forgedBs({ scorecard_id: "   " }),
+    forgedBs({ platform: "" }),
+    forgedBs({ rust_native_loaded: 1 }),
+    forgedBs({ wasm_zero_import_verified: "true" }),
+    forgedBs({ all_checks_passed: 0 }),
+    forgedBs({ vlkc_jump_us: -1 }),
+    forgedBs({ vlkc_jump_us: true }),
+    forgedBs({ vlkc_jump_us: 7.5 }),
+    forgedBs({ vlkc_jump_us: 9007199254740992 }),
+    forgedBs({ fwht_rust_speedup_milli: -1 }),
+    forgedBs({ rust_native_loaded: false, fwht_rust_speedup_milli: 1500 }),
+    forgedBs({ php21_unsat_ms: -1 }),
+    forgedBs({ bqp64_collapse_ms: -1 }),
+    forgedBs({ bqp8_hankel_ms: -1 }),
+    forgedBs({ internet_vi_mrr_gain_ppm: 1000001 }),
+    forgedBs({ internet_vi_mrr_gain_ppm: -1000001 }),
+    forgedBs({ all_checks_passed: true, wan_relay_verified_slices: 0 }),
+    forgedBs({ all_checks_passed: true, wan_relay_refused_tampered: 0 }),
+    forgedBs({ all_checks_passed: true, internet_vi_mrr_gain_ppm: -1 }),
+  ]) {
+    let rejected = false;
+    try {
+      auditBenchmarkScorecardReceipt(badBs);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.benchmark-scorecard.v1 unexpectedly accepted");
+    stage18Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -1793,6 +1884,7 @@ export function runSelftest(vectorsPath = null) {
     stage15_checks: stage15Checks,
     stage16_checks: stage16Checks,
     stage17_checks: stage17Checks,
+    stage18_checks: stage18Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -4441,6 +4533,122 @@ export function auditInternetViReceipt(bundle) {
   };
 }
 
+export function auditBenchmarkScorecardReceipt(bundle) {
+  const expectedKeys = [
+    "all_checks_passed",
+    "bqp64_collapse_ms",
+    "bqp8_hankel_ms",
+    "fwht_rust_speedup_milli",
+    "internet_vi_mrr_gain_ppm",
+    "php21_unsat_ms",
+    "platform",
+    "receipt_digest",
+    "rust_native_loaded",
+    "schema",
+    "scorecard_id",
+    "vlkc_jump_us",
+    "wan_relay_refused_tampered",
+    "wan_relay_verified_slices",
+    "wasm_zero_import_verified",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("BenchmarkScorecardReceipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== "vl.benchmark-scorecard.v1") {
+    throw new AuditError("Invalid BenchmarkScorecardReceipt schema");
+  }
+  if (typeof bundle.scorecard_id !== "string" || !bundle.scorecard_id.trim()) {
+    throw new AuditError("BenchmarkScorecardReceipt scorecard_id must be non-empty string");
+  }
+  if (typeof bundle.platform !== "string" || !bundle.platform.trim()) {
+    throw new AuditError("BenchmarkScorecardReceipt platform must be non-empty string");
+  }
+  if (typeof bundle.rust_native_loaded !== "boolean") {
+    throw new AuditError("BenchmarkScorecardReceipt rust_native_loaded must be boolean");
+  }
+  if (typeof bundle.wasm_zero_import_verified !== "boolean") {
+    throw new AuditError("BenchmarkScorecardReceipt wasm_zero_import_verified must be boolean");
+  }
+  if (typeof bundle.all_checks_passed !== "boolean") {
+    throw new AuditError("BenchmarkScorecardReceipt all_checks_passed must be boolean");
+  }
+
+  const vlkcJumpUs = reqStage11IntJs(bundle.vlkc_jump_us, "vlkc_jump_us", 0);
+  const fwhtRustSpeedupMilli = reqStage11IntJs(
+    bundle.fwht_rust_speedup_milli,
+    "fwht_rust_speedup_milli",
+    0
+  );
+  const php21UnsatMs = reqStage11IntJs(bundle.php21_unsat_ms, "php21_unsat_ms", 0);
+  const bqp64CollapseMs = reqStage11IntJs(bundle.bqp64_collapse_ms, "bqp64_collapse_ms", 0);
+  const bqp8HankelMs = reqStage11IntJs(bundle.bqp8_hankel_ms, "bqp8_hankel_ms", 0);
+  const wanRelayVerifiedSlices = reqStage11IntJs(
+    bundle.wan_relay_verified_slices,
+    "wan_relay_verified_slices",
+    0
+  );
+  const wanRelayRefusedTampered = reqStage11IntJs(
+    bundle.wan_relay_refused_tampered,
+    "wan_relay_refused_tampered",
+    0
+  );
+  const internetViMrrGainPpm = reqStage11IntJs(
+    bundle.internet_vi_mrr_gain_ppm,
+    "internet_vi_mrr_gain_ppm",
+    -1000000,
+    1000000
+  );
+
+  if (!bundle.rust_native_loaded && fwhtRustSpeedupMilli !== 0) {
+    throw new AuditError(
+      "BenchmarkScorecardReceipt fwht_rust_speedup_milli must be 0 when rust_native_loaded is false"
+    );
+  }
+  if (bundle.all_checks_passed) {
+    if (wanRelayVerifiedSlices < 1) {
+      throw new AuditError(
+        "BenchmarkScorecardReceipt all_checks_passed=true requires wan_relay_verified_slices >= 1"
+      );
+    }
+    if (wanRelayRefusedTampered < 1) {
+      throw new AuditError(
+        "BenchmarkScorecardReceipt all_checks_passed=true requires wan_relay_refused_tampered >= 1"
+      );
+    }
+    if (internetViMrrGainPpm < 0) {
+      throw new AuditError(
+        "BenchmarkScorecardReceipt all_checks_passed=true requires internet_vi_mrr_gain_ppm >= 0"
+      );
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.benchmark-scorecard.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("BenchmarkScorecardReceipt receipt_digest mismatch");
+  }
+
+  return {
+    all_checks_passed: bundle.all_checks_passed,
+    bqp64_collapse_ms: bqp64CollapseMs,
+    bqp8_hankel_ms: bqp8HankelMs,
+    fwht_rust_speedup_milli: fwhtRustSpeedupMilli,
+    internet_vi_mrr_gain_ppm: internetViMrrGainPpm,
+    php21_unsat_ms: php21UnsatMs,
+    platform: bundle.platform,
+    receipt_digest: expRdg,
+    rust_native_loaded: bundle.rust_native_loaded,
+    scorecard_id: bundle.scorecard_id,
+    status: "PASS",
+    vlkc_jump_us: vlkcJumpUs,
+    wan_relay_refused_tampered: wanRelayRefusedTampered,
+    wan_relay_verified_slices: wanRelayVerifiedSlices,
+    wasm_zero_import_verified: bundle.wasm_zero_import_verified,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -4491,6 +4699,8 @@ export function auditAnyBundle(bundle) {
       return auditObstructionRouteReceipt(bundle);
     case "vl.internet-vi.v1":
       return auditInternetViReceipt(bundle);
+    case "vl.benchmark-scorecard.v1":
+      return auditBenchmarkScorecardReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -4522,7 +4732,8 @@ if (isMain) {
       typeof bundle === "object" &&
       (bundle.schema === "vl.workbench-session.v1" ||
         bundle.schema === "vl.obstruction-route.v1" ||
-        bundle.schema === "vl.internet-vi.v1")
+        bundle.schema === "vl.internet-vi.v1" ||
+        bundle.schema === "vl.benchmark-scorecard.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

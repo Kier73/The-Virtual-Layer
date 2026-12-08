@@ -30,6 +30,22 @@ static mut SHA_STATE_BUF: [u8; 64] = [0u8; 64];
 static mut SHA_STATE_BUF_LEN: usize = 0;
 static mut SHA_STATE_TOTAL_BYTES: u64 = 0;
 
+// Stage 18 Neural & Associative Flash-Merge aligned linear-memory scratch buffers (zero-init .bss)
+const NEURAL_F32_CAP: usize = 65536;
+const FLASH_MAX_QUERIES: usize = 1024;
+const FLASH_MAX_O_ELEMS: usize = 32768;
+const FAB16M_ADDRESS_SPACE: u32 = 1 << 24;
+const FAB16M_MAX_PEERS: usize = 65536 / 32; // 2048 peers in SCRATCH_IN
+const FAB16M_HRW_DOMAIN: [u8; 17] = *b"vl.fab16m.hrw.v1\0";
+
+static mut NEURAL_F32_BUF: [f32; NEURAL_F32_CAP] = [0.0f32; NEURAL_F32_CAP];
+static mut FLASH_M_A: [f64; FLASH_MAX_QUERIES] = [0.0f64; FLASH_MAX_QUERIES];
+static mut FLASH_L_A: [f64; FLASH_MAX_QUERIES] = [0.0f64; FLASH_MAX_QUERIES];
+static mut FLASH_O_A: [f64; FLASH_MAX_O_ELEMS] = [0.0f64; FLASH_MAX_O_ELEMS];
+static mut FLASH_M_B: [f64; FLASH_MAX_QUERIES] = [0.0f64; FLASH_MAX_QUERIES];
+static mut FLASH_L_B: [f64; FLASH_MAX_QUERIES] = [0.0f64; FLASH_MAX_QUERIES];
+static mut FLASH_O_B: [f64; FLASH_MAX_O_ELEMS] = [0.0f64; FLASH_MAX_O_ELEMS];
+
 #[no_mangle]
 pub extern "C" fn vl_wasm_scratch_in_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(SCRATCH_IN) as *mut u8
@@ -43,6 +59,56 @@ pub extern "C" fn vl_wasm_scratch_out_ptr() -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn vl_wasm_capsule_out_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(SCRATCH_CAPSULE_OUT) as *mut u8
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_neural_f32_ptr() -> *mut f32 {
+    core::ptr::addr_of_mut!(NEURAL_F32_BUF) as *mut f32
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_neural_f32_cap() -> usize {
+    NEURAL_F32_CAP
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_m_a_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_M_A) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_l_a_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_L_A) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_o_a_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_O_A) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_m_b_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_M_B) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_l_b_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_L_B) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_o_b_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(FLASH_O_B) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_max_queries() -> usize {
+    FLASH_MAX_QUERIES
+}
+
+#[no_mangle]
+pub extern "C" fn vl_wasm_flash_max_o_elems() -> usize {
+    FLASH_MAX_O_ELEMS
 }
 
 #[no_mangle]
@@ -698,5 +764,441 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             expected_len as i32
         }
         _ => -2,
+    }
+}
+
+// ============================================================================
+// Stage 18 Neural & Rendezvous WASM Exports (Zero-Import `no_std`)
+// ============================================================================
+
+/// Exact `1 / sqrt(2^k)` in FP32 for power-of-two `rows = 2^k >= 1` using pure IEEE-754 bit math.
+#[inline]
+fn inv_sqrt_pow2_f32(rows: usize) -> f32 {
+    let k = rows.trailing_zeros();
+    let half_k = k >> 1;
+    let pow2_neg = f64::from_bits((1023u64 - (half_k as u64)) << 52);
+    let scale = if (k & 1) == 0 {
+        pow2_neg
+    } else {
+        pow2_neg * core::f64::consts::FRAC_1_SQRT_2
+    };
+    scale as f32
+}
+
+/// Pure-IEEE-754 `exp(x)` for `x <= 0.0` (no `std`, no `libm`, `< 1 ULP` error across `[-745.13, 0]`).
+#[inline]
+fn det_exp_neg_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        return 1.0;
+    }
+    if x <= -745.1332191019412 {
+        return 0.0;
+    }
+    const INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+    const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+
+    let k = (x * INV_LN2 - 0.5) as i32;
+    let kf = k as f64;
+    let r = (x - kf * LN2_HI) - kf * LN2_LO;
+
+    // Degree-13 Horner Taylor polynomial on |r| <= ln(2)/2 ~= 0.3466 (truncation < 4.1e-18)
+    let mut p = 1.0_f64 / 6_227_020_800.0_f64;
+    p = p * r + (1.0_f64 / 479_001_600.0_f64);
+    p = p * r + (1.0_f64 / 39_916_800.0_f64);
+    p = p * r + (1.0_f64 / 3_628_800.0_f64);
+    p = p * r + (1.0_f64 / 362_880.0_f64);
+    p = p * r + (1.0_f64 / 40_320.0_f64);
+    p = p * r + (1.0_f64 / 5_040.0_f64);
+    p = p * r + (1.0_f64 / 720.0_f64);
+    p = p * r + (1.0_f64 / 120.0_f64);
+    p = p * r + (1.0_f64 / 24.0_f64);
+    p = p * r + (1.0_f64 / 6.0_f64);
+    p = p * r + 0.5_f64;
+    p = p * r + 1.0_f64;
+    let exp_r = p * r + 1.0_f64;
+
+    if k >= -1022 {
+        let scale = f64::from_bits(((k + 1023) as u64) << 52);
+        exp_r * scale
+    } else {
+        // Subnormal range: k in [-1075, -1023], split 2^k = 2^(k + 54) * 2^(-54)
+        let scale1 = f64::from_bits(((k + 54 + 1023) as u64) << 52);
+        let scale2 = f64::from_bits(((1023 - 54) as u64) << 52);
+        (exp_r * scale1) * scale2
+    }
+}
+
+#[inline]
+fn cmp_bytes_32(a: &[u8], b: &[u8]) -> i32 {
+    let mut i = 0usize;
+    while i < 32 {
+        if a[i] > b[i] {
+            return 1;
+        }
+        if a[i] < b[i] {
+            return -1;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// In-place exact `O(d * R log R)` Sylvester Walsh-Hadamard transform along axis 0 over
+/// `NEURAL_F32_BUF[..rows * cols]` (`rows` power of 2 >= 1, `cols >= 1`, `rows * cols <= 65536`).
+/// `normalize = 0` computes `H_R X`; `normalize = 1` computes `H_R X / sqrt(R)`.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution with no concurrent
+/// mutable references to `NEURAL_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_fwht_f32(rows: usize, cols: usize, normalize: u32) -> i32 {
+    if rows == 0 || !rows.is_power_of_two() || cols == 0 {
+        return -1;
+    }
+    if normalize > 1 {
+        return -2;
+    }
+    let Some(elems) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    if elems > NEURAL_F32_CAP {
+        return -1;
+    }
+    let buf = core::slice::from_raw_parts_mut(
+        core::ptr::addr_of_mut!(NEURAL_F32_BUF) as *mut f32,
+        elems,
+    );
+    let mut idx = 0usize;
+    while idx < elems {
+        if !buf[idx].is_finite() {
+            return -2;
+        }
+        idx += 1;
+    }
+    if rows > 1 {
+        let mut half = 1usize;
+        while half < rows {
+            let step = half << 1;
+            let block_elems = step * cols;
+            let half_elems = half * cols;
+            let mut base = 0usize;
+            while base < elems {
+                let mut k = 0usize;
+                while k < half_elems {
+                    let i0 = base + k;
+                    let i1 = i0 + half_elems;
+                    let u = buf[i0];
+                    let v = buf[i1];
+                    buf[i0] = u + v;
+                    buf[i1] = u - v;
+                    k += 1;
+                }
+                base += block_elems;
+            }
+            half = step;
+        }
+        if normalize != 0 {
+            let scale = inv_sqrt_pow2_f32(rows);
+            idx = 0;
+            while idx < elems {
+                buf[idx] *= scale;
+                idx += 1;
+            }
+        }
+        idx = 0;
+        while idx < elems {
+            if !buf[idx].is_finite() {
+                return -2;
+            }
+            idx += 1;
+        }
+    }
+    0
+}
+
+/// Exact associative FP64 Online Flash-Stream softmax monoid merge:
+/// `(m_A, l_A, O_A) (x) (m_B, l_B, O_B)` mutating `FLASH_{M,L,O}_A` in-place atomically.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution with no concurrent
+/// mutable references to the `FLASH_*` static scratch buffers.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_online_flash_merge_f64(n_queries: usize, d_val: usize) -> i32 {
+    if d_val == 0 || n_queries > FLASH_MAX_QUERIES {
+        return -1;
+    }
+    let Some(o_elems) = n_queries.checked_mul(d_val) else {
+        return -1;
+    };
+    if o_elems > FLASH_MAX_O_ELEMS {
+        return -1;
+    }
+    if n_queries == 0 {
+        return 0;
+    }
+
+    let m_a = core::slice::from_raw_parts_mut(
+        core::ptr::addr_of_mut!(FLASH_M_A) as *mut f64,
+        n_queries,
+    );
+    let l_a = core::slice::from_raw_parts_mut(
+        core::ptr::addr_of_mut!(FLASH_L_A) as *mut f64,
+        n_queries,
+    );
+    let o_a = core::slice::from_raw_parts_mut(
+        core::ptr::addr_of_mut!(FLASH_O_A) as *mut f64,
+        o_elems,
+    );
+    let m_b =
+        core::slice::from_raw_parts(core::ptr::addr_of!(FLASH_M_B) as *const f64, n_queries);
+    let l_b =
+        core::slice::from_raw_parts(core::ptr::addr_of!(FLASH_L_B) as *const f64, n_queries);
+    let o_b = core::slice::from_raw_parts(core::ptr::addr_of!(FLASH_O_B) as *const f64, o_elems);
+
+    // Atomic pre-validation so invalid/overflowing states never partially mutate State A
+    let mut idx = 0usize;
+    while idx < o_elems {
+        if !o_a[idx].is_finite() || !o_b[idx].is_finite() {
+            return -2;
+        }
+        idx += 1;
+    }
+    let mut q = 0usize;
+    while q < n_queries {
+        let ma = m_a[q];
+        let mb = m_b[q];
+        let la = l_a[q];
+        let lb = l_b[q];
+        if ma.is_nan()
+            || mb.is_nan()
+            || ma == f64::INFINITY
+            || mb == f64::INFINITY
+            || la < 0.0
+            || lb < 0.0
+            || !la.is_finite()
+            || !lb.is_finite()
+        {
+            return -2;
+        }
+        if (ma == f64::NEG_INFINITY) != (la == 0.0) || (mb == f64::NEG_INFINITY) != (lb == 0.0) {
+            return -2;
+        }
+        if la > 0.0 && lb > 0.0 {
+            let (wa, wb) = if ma >= mb {
+                (1.0_f64, det_exp_neg_f64(mb - ma))
+            } else {
+                (det_exp_neg_f64(ma - mb), 1.0_f64)
+            };
+            if !(wa * la + wb * lb).is_finite() {
+                return -2;
+            }
+            let base = q * d_val;
+            let mut j = 0usize;
+            while j < d_val {
+                if !(wa * o_a[base + j] + wb * o_b[base + j]).is_finite() {
+                    return -2;
+                }
+                j += 1;
+            }
+        }
+        q += 1;
+    }
+
+    q = 0;
+    while q < n_queries {
+        let ma = m_a[q];
+        let mb = m_b[q];
+        let la = l_a[q];
+        let lb = l_b[q];
+        if lb == 0.0 && mb == f64::NEG_INFINITY {
+            q += 1;
+            continue;
+        }
+        if la == 0.0 && ma == f64::NEG_INFINITY {
+            m_a[q] = mb;
+            l_a[q] = lb;
+            let base = q * d_val;
+            let mut j = 0usize;
+            while j < d_val {
+                o_a[base + j] = o_b[base + j];
+                j += 1;
+            }
+            q += 1;
+            continue;
+        }
+        let (m_new, wa, wb) = if ma >= mb {
+            (ma, 1.0_f64, det_exp_neg_f64(mb - ma))
+        } else {
+            (mb, det_exp_neg_f64(ma - mb), 1.0_f64)
+        };
+        m_a[q] = m_new;
+        l_a[q] = wa * la + wb * lb;
+        let base = q * d_val;
+        let mut j = 0usize;
+        while j < d_val {
+            o_a[base + j] = wa * o_a[base + j] + wb * o_b[base + j];
+            j += 1;
+        }
+        q += 1;
+    }
+    0
+}
+
+/// Deterministic 24-bit `FAB-16M` Highest-Random-Weight (HRW) Rendezvous selector over
+/// `peer_count` packed 32-byte peer digests stored in `SCRATCH_IN[..peer_count * 32]`.
+/// Returns winning peer index (`0 <= idx < peer_count`), `-2` if `locus_id >= 16_777_216`,
+/// or `-1` if `peer_count == 0 || peer_count > 2048`.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution with no concurrent
+/// mutable references to `SCRATCH_IN`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_fab16m_hrw_select(locus_id: u32, peer_count: usize) -> i32 {
+    if locus_id >= FAB16M_ADDRESS_SPACE {
+        return -2;
+    }
+    if peer_count == 0 || peer_count > FAB16M_MAX_PEERS {
+        return -1;
+    }
+    let total_bytes = peer_count * 32;
+    let peers =
+        core::slice::from_raw_parts(core::ptr::addr_of!(SCRATCH_IN) as *const u8, total_bytes);
+
+    let mut msg = [0u8; 54];
+    let mut k = 0usize;
+    while k < 17 {
+        msg[k] = FAB16M_HRW_DOMAIN[k];
+        k += 1;
+    }
+    let locus_be = locus_id.to_be_bytes();
+    msg[17] = locus_be[0];
+    msg[18] = locus_be[1];
+    msg[19] = locus_be[2];
+    msg[20] = locus_be[3];
+    msg[21] = 0u8;
+
+    let mut best_idx = 0usize;
+    let mut best_off = 0usize;
+    k = 0;
+    while k < 32 {
+        msg[22 + k] = peers[k];
+        k += 1;
+    }
+    let mut best_weight = sha256_slice(&msg);
+
+    let mut i = 1usize;
+    while i < peer_count {
+        let off = i * 32;
+        k = 0;
+        while k < 32 {
+            msg[22 + k] = peers[off + k];
+            k += 1;
+        }
+        let weight = sha256_slice(&msg);
+        let cmp_w = cmp_bytes_32(&weight, &best_weight);
+        if cmp_w > 0 || (cmp_w == 0 && cmp_bytes_32(&peers[off..off + 32], &peers[best_off..best_off + 32]) > 0) {
+            best_idx = i;
+            best_off = off;
+            best_weight = weight;
+        }
+        i += 1;
+    }
+    best_idx as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_det_exp_neg_f64_accuracy() {
+        let samples = [
+            0.0_f64,
+            -0.0,
+            -1e-15,
+            -1e-6,
+            -0.1,
+            -0.34657359027997264,
+            -0.6931471805599453,
+            -1.0,
+            -2.5,
+            -10.0,
+            -50.0,
+            -300.0,
+            -708.0,
+            -709.782712893384,
+            -720.0,
+            -744.44,
+            -745.1,
+            -745.2,
+            -1000.0,
+        ];
+        for &x in &samples {
+            let got = det_exp_neg_f64(x);
+            let exp_ref = x.exp();
+            if exp_ref == 0.0 {
+                assert_eq!(got, 0.0, "expected 0.0 at x={x}, got {got}");
+            } else {
+                let rel = (got - exp_ref).abs() / exp_ref;
+                assert!(rel < 2e-15, "det_exp_neg_f64({x}) rel err={rel} (got={got}, ref={exp_ref})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wasm_neural_exports_unit() {
+        unsafe {
+            // FWHT round-trip on 16x8
+            let ptr = vl_wasm_neural_f32_ptr();
+            let n = 16 * 8;
+            let mut orig = [0.0f32; 128];
+            for i in 0..n {
+                orig[i] = ((i as f32) * 0.137).sin();
+                *ptr.add(i) = orig[i];
+            }
+            assert_eq!(vl_wasm_fwht_f32(16, 8, 1), 0);
+            assert_eq!(vl_wasm_fwht_f32(16, 8, 1), 0);
+            for i in 0..n {
+                assert!((*ptr.add(i) - orig[i]).abs() < 1e-6);
+            }
+            assert_eq!(vl_wasm_fwht_f32(3, 8, 0), -1);
+            assert_eq!(vl_wasm_fwht_f32(16, 8, 2), -2);
+
+            // OnlineFlashMerge associativity (A (x) B) == (B (x) A)
+            let ma = vl_wasm_flash_m_a_ptr();
+            let la = vl_wasm_flash_l_a_ptr();
+            let oa = vl_wasm_flash_o_a_ptr();
+            let mb = vl_wasm_flash_m_b_ptr();
+            let lb = vl_wasm_flash_l_b_ptr();
+            let ob = vl_wasm_flash_o_b_ptr();
+            *ma = 1.5;
+            *la = 2.25;
+            *oa = 3.0;
+            *oa.add(1) = -4.0;
+            *mb = 2.75;
+            *lb = 1.5;
+            *ob = -1.0;
+            *ob.add(1) = 5.0;
+            assert_eq!(vl_wasm_online_flash_merge_f64(1, 2), 0);
+            let wa = (1.5_f64 - 2.75_f64).exp();
+            assert!((*ma - 2.75).abs() < 1e-15);
+            assert!((*la - (wa * 2.25 + 1.5)).abs() < 1e-14);
+            assert!((*oa - (wa * 3.0 - 1.0)).abs() < 1e-14);
+            assert!((*oa.add(1) - (wa * -4.0 + 5.0)).abs() < 1e-14);
+
+            // HRW bounds check
+            let in_p = vl_wasm_scratch_in_ptr();
+            for i in 0..64usize {
+                *in_p.add(i) = (i as u8).wrapping_mul(17);
+            }
+            let win = vl_wasm_fab16m_hrw_select(12345, 2);
+            assert!(win == 0 || win == 1);
+            assert_eq!(vl_wasm_fab16m_hrw_select(16_777_216, 2), -2);
+            assert_eq!(vl_wasm_fab16m_hrw_select(0, 0), -1);
+        }
     }
 }

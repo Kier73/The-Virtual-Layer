@@ -3256,6 +3256,115 @@ def audit_internet_vi_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def audit_benchmark_scorecard_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed standalone verification for Stage 18 `vl.benchmark-scorecard.v1` receipts."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("BenchmarkScorecardReceipt must be a JSON object.")
+    expected_keys = {
+        "all_checks_passed",
+        "bqp64_collapse_ms",
+        "bqp8_hankel_ms",
+        "fwht_rust_speedup_milli",
+        "internet_vi_mrr_gain_ppm",
+        "php21_unsat_ms",
+        "platform",
+        "receipt_digest",
+        "rust_native_loaded",
+        "schema",
+        "scorecard_id",
+        "vlkc_jump_us",
+        "wan_relay_refused_tampered",
+        "wan_relay_verified_slices",
+        "wasm_zero_import_verified",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("BenchmarkScorecardReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.benchmark-scorecard.v1":
+        raise AuditError("Invalid BenchmarkScorecardReceipt schema.")
+
+    scorecard_id = bundle["scorecard_id"]
+    if type(scorecard_id) is not str or not scorecard_id.strip():
+        raise AuditError("BenchmarkScorecardReceipt scorecard_id must be a non-empty string.")
+
+    platform_name = bundle["platform"]
+    if type(platform_name) is not str or not platform_name.strip():
+        raise AuditError("BenchmarkScorecardReceipt platform must be a non-empty string.")
+
+    rust_native_loaded = bundle["rust_native_loaded"]
+    if type(rust_native_loaded) is not bool:
+        raise AuditError("BenchmarkScorecardReceipt rust_native_loaded must be boolean.")
+
+    wasm_zero_import_verified = bundle["wasm_zero_import_verified"]
+    if type(wasm_zero_import_verified) is not bool:
+        raise AuditError("BenchmarkScorecardReceipt wasm_zero_import_verified must be boolean.")
+
+    all_checks_passed = bundle["all_checks_passed"]
+    if type(all_checks_passed) is not bool:
+        raise AuditError("BenchmarkScorecardReceipt all_checks_passed must be boolean.")
+
+    vlkc_jump_us = _req_stage11_int(bundle["vlkc_jump_us"], "vlkc_jump_us", lo=0)
+    fwht_rust_speedup_milli = _req_stage11_int(
+        bundle["fwht_rust_speedup_milli"], "fwht_rust_speedup_milli", lo=0
+    )
+    php21_unsat_ms = _req_stage11_int(bundle["php21_unsat_ms"], "php21_unsat_ms", lo=0)
+    bqp64_collapse_ms = _req_stage11_int(bundle["bqp64_collapse_ms"], "bqp64_collapse_ms", lo=0)
+    bqp8_hankel_ms = _req_stage11_int(bundle["bqp8_hankel_ms"], "bqp8_hankel_ms", lo=0)
+    wan_relay_verified_slices = _req_stage11_int(
+        bundle["wan_relay_verified_slices"], "wan_relay_verified_slices", lo=0
+    )
+    wan_relay_refused_tampered = _req_stage11_int(
+        bundle["wan_relay_refused_tampered"], "wan_relay_refused_tampered", lo=0
+    )
+    internet_vi_mrr_gain_ppm = _req_stage11_int(
+        bundle["internet_vi_mrr_gain_ppm"],
+        "internet_vi_mrr_gain_ppm",
+        lo=-1_000_000,
+        hi=1_000_000,
+    )
+
+    if not rust_native_loaded and fwht_rust_speedup_milli != 0:
+        raise AuditError(
+            "BenchmarkScorecardReceipt fwht_rust_speedup_milli must be 0 when rust_native_loaded is false."
+        )
+    if all_checks_passed:
+        if wan_relay_verified_slices < 1:
+            raise AuditError(
+                "BenchmarkScorecardReceipt all_checks_passed=true requires wan_relay_verified_slices >= 1."
+            )
+        if wan_relay_refused_tampered < 1:
+            raise AuditError(
+                "BenchmarkScorecardReceipt all_checks_passed=true requires wan_relay_refused_tampered >= 1."
+            )
+        if internet_vi_mrr_gain_ppm < 0:
+            raise AuditError(
+                "BenchmarkScorecardReceipt all_checks_passed=true requires internet_vi_mrr_gain_ppm >= 0."
+            )
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.benchmark-scorecard.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("BenchmarkScorecardReceipt receipt_digest mismatch.")
+
+    return {
+        "all_checks_passed": all_checks_passed,
+        "bqp64_collapse_ms": bqp64_collapse_ms,
+        "bqp8_hankel_ms": bqp8_hankel_ms,
+        "fwht_rust_speedup_milli": fwht_rust_speedup_milli,
+        "internet_vi_mrr_gain_ppm": internet_vi_mrr_gain_ppm,
+        "php21_unsat_ms": php21_unsat_ms,
+        "platform": platform_name,
+        "receipt_digest": exp_rdg,
+        "rust_native_loaded": rust_native_loaded,
+        "scorecard_id": scorecard_id,
+        "status": "PASS",
+        "vlkc_jump_us": vlkc_jump_us,
+        "wan_relay_refused_tampered": wan_relay_refused_tampered,
+        "wan_relay_verified_slices": wan_relay_verified_slices,
+        "wasm_zero_import_verified": wasm_zero_import_verified,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -4132,6 +4241,85 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.internet-vi.v1 unexpectedly accepted!")
 
+    # Stage 18 selftest: `vl.benchmark-scorecard.v1` positive & negative controls
+    stage18_checks = 0
+    bs_body: dict[str, Any] = {
+        "all_checks_passed": True,
+        "bqp64_collapse_ms": 5,
+        "bqp8_hankel_ms": 63,
+        "fwht_rust_speedup_milli": 2_067,
+        "internet_vi_mrr_gain_ppm": 125_000,
+        "php21_unsat_ms": 84,
+        "platform": "win32-amd64",
+        "rust_native_loaded": True,
+        "schema": "vl.benchmark-scorecard.v1",
+        "scorecard_id": "selftest-bench-01",
+        "vlkc_jump_us": 7,
+        "wan_relay_refused_tampered": 1,
+        "wan_relay_verified_slices": 2,
+        "wasm_zero_import_verified": True,
+    }
+    bs_ok = {**bs_body, "receipt_digest": domain_digest("vl.benchmark-scorecard.v1", bs_body)}
+    assert audit_benchmark_scorecard_receipt(bs_ok)["status"] == "PASS"
+    stage18_checks += 1
+
+    bs_fail_body: dict[str, Any] = {
+        "all_checks_passed": False,
+        "bqp64_collapse_ms": 0,
+        "bqp8_hankel_ms": 0,
+        "fwht_rust_speedup_milli": 0,
+        "internet_vi_mrr_gain_ppm": -50_000,
+        "php21_unsat_ms": 0,
+        "platform": "linux-x86_64",
+        "rust_native_loaded": False,
+        "schema": "vl.benchmark-scorecard.v1",
+        "scorecard_id": "selftest-bench-partial",
+        "vlkc_jump_us": 0,
+        "wan_relay_refused_tampered": 0,
+        "wan_relay_verified_slices": 0,
+        "wasm_zero_import_verified": False,
+    }
+    bs_fail_ok = {**bs_fail_body, "receipt_digest": domain_digest("vl.benchmark-scorecard.v1", bs_fail_body)}
+    assert audit_benchmark_scorecard_receipt(bs_fail_ok)["status"] == "PASS"
+    stage18_checks += 1
+
+    def _forged_bs(**overrides: Any) -> dict[str, Any]:
+        b = {**bs_body, **overrides}
+        return {**b, "receipt_digest": domain_digest("vl.benchmark-scorecard.v1", b)}
+
+    for bad_bs in (
+        {**bs_ok, "receipt_digest": "0" * 64},
+        {**bs_ok, "extra": 1},
+        {k: v for k, v in bs_ok.items() if k != "scorecard_id"},
+        _forged_bs(schema="vl.benchmark-scorecard.v2"),
+        _forged_bs(scorecard_id=""),
+        _forged_bs(scorecard_id="   "),
+        _forged_bs(platform=""),
+        _forged_bs(rust_native_loaded=1),
+        _forged_bs(wasm_zero_import_verified="true"),
+        _forged_bs(all_checks_passed=0),
+        _forged_bs(vlkc_jump_us=-1),
+        _forged_bs(vlkc_jump_us=True),
+        _forged_bs(vlkc_jump_us=7.5),
+        _forged_bs(vlkc_jump_us=(1 << 53)),
+        _forged_bs(fwht_rust_speedup_milli=-1),
+        _forged_bs(rust_native_loaded=False, fwht_rust_speedup_milli=1500),
+        _forged_bs(php21_unsat_ms=-1),
+        _forged_bs(bqp64_collapse_ms=-1),
+        _forged_bs(bqp8_hankel_ms=-1),
+        _forged_bs(internet_vi_mrr_gain_ppm=1_000_001),
+        _forged_bs(internet_vi_mrr_gain_ppm=-1_000_001),
+        _forged_bs(all_checks_passed=True, wan_relay_verified_slices=0),
+        _forged_bs(all_checks_passed=True, wan_relay_refused_tampered=0),
+        _forged_bs(all_checks_passed=True, internet_vi_mrr_gain_ppm=-1),
+    ):
+        try:
+            audit_benchmark_scorecard_receipt(bad_bs)
+        except AuditError:
+            stage18_checks += 1
+        else:
+            raise AuditError("Forged vl.benchmark-scorecard.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -4141,6 +4329,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage15_checks": stage15_checks,
         "stage16_checks": stage16_checks,
         "stage17_checks": stage17_checks,
+        "stage18_checks": stage18_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -4162,7 +4351,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(bundle, Mapping):
             raise AuditError("Bundle root must be a JSON object.")
         schema = bundle.get("schema", "")
-        if schema in ("vl.workbench-session.v1", "vl.obstruction-route.v1", "vl.internet-vi.v1"):
+        if schema in (
+            "vl.workbench-session.v1",
+            "vl.obstruction-route.v1",
+            "vl.internet-vi.v1",
+            "vl.benchmark-scorecard.v1",
+        ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
                     raise AuditError("Negative zero (-0) forbidden in canonical-metadata-v1.")
@@ -4224,6 +4418,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_obstruction_route_receipt(bundle)
         elif schema == "vl.internet-vi.v1":
             res = audit_internet_vi_receipt(bundle)
+        elif schema == "vl.benchmark-scorecard.v1":
+            res = audit_benchmark_scorecard_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

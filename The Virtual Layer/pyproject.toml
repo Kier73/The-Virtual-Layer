@@ -3,17 +3,19 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "virtual-layer"
-version = "0.1.0"
-description = "The Virtual Layer — Verifiable State-Space, Non-Linear Lift, and Receiver-Governed Computational Substrate"
+name = "the-virtual-layer"
+version = "0.18.0"
+description = "The Virtual Layer — Verifiable State-Space Navigation, Non-Linear Lifting, Zero-Import WASM Mesh, and Receiver-Governed Computational Substrate"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
 numeric = ["numpy>=1.26"]
-intelligence = ["numpy>=1.26", "torch>=2.1", "safetensors>=0.4"]
-dev = ["pytest>=8.0"]
+neural = ["numpy>=1.26", "sentencepiece>=0.2", "safetensors>=0.4"]
+intelligence = ["numpy>=1.26", "torch>=2.1", "safetensors>=0.4", "sentencepiece>=0.2"]
+cuda = ["numpy>=1.26", "torch>=2.1", "safetensors>=0.4"]
+dev = ["pytest>=8.0", "playwright>=1.45"]
 
 [project.scripts]
 vl = "vl.__main__:main"
@@ -24,11 +26,18 @@ packages = [
     "vl",
     "vl.adapters",
     "adapters",
+    "adapters.algebra_sat",
+    "adapters.algosolve_bridge",
+    "adapters.causal_hologram",
+    "adapters.cuda",
+    "adapters.ecosystem_bridge",
+    "adapters.fab16m_mesh",
+    "adapters.fleet_io",
+    "adapters.gcpu_workspace",
+    "adapters.hardware_synth",
+    "adapters.intelligence",
     "adapters.linux_net",
     "adapters.rv32_boot",
-    "adapters.algebra_sat",
-    "adapters.intelligence",
-    "adapters.cuda",
 ]
 
 [tool.pytest.ini_options]

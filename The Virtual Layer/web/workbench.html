@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Virtual Layer — Zero-Dependency Visual Workbench</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080c14;
+      --bg-elev: #0d1320;
+      --panel: #101725;
+      --panel-head: #141d2f;
+      --border: #22304a;
+      --border-hi: #354c73;
+      --fg: #e7eef8;
+      --muted: #8ea3c2;
+      --accent: #60a5fa;
+      --accent-soft: rgba(96, 165, 250, 0.14);
+      --pass: #34d399;
+      --pass-bg: rgba(16, 185, 129, 0.14);
+      --pass-bd: #1d6f54;
+      --refused: #f87171;
+      --refused-bg: rgba(239, 68, 68, 0.15);
+      --refused-bd: #7f2f35;
+      --h1: #2dd4bf;
+      --h1-bg: rgba(45, 212, 191, 0.14);
+      --h1-bd: #1b6b66;
+      --blind: #fbbf24;
+      --blind-bg: rgba(245, 158, 11, 0.16);
+      --blind-bd: #855a14;
+      --obstructed: #fb923c;
+      --obstructed-bg: rgba(251, 146, 60, 0.15);
+      --obstructed-bd: #8a4a1c;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(1200px 600px at 15% -10%, rgba(56, 189, 248, 0.08), transparent 60%),
+        radial-gradient(900px 500px at 90% 0%, rgba(45, 212, 191, 0.06), transparent 55%),
+        var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      line-height: 1.45;
+      padding: 18px 20px 32px;
+    }
+
+    #workbench-root {
+      max-width: 1480px;
+      margin: 0 auto;
+    }
+
+    /* Header & Global Status Strip */
+    .wb-header {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+
+    .wb-header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .wb-title {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: var(--fg);
+    }
+
+    .wb-title span {
+      color: var(--accent);
+    }
+
+    .wb-sub {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-family: var(--mono);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .wb-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* Status Pills */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .pill-pass {
+      color: var(--pass);
+      background: var(--pass-bg);
+      border-color: var(--pass-bd);
+    }
+
+    .pill-refused {
+      color: var(--refused);
+      background: var(--refused-bg);
+      border-color: var(--refused-bd);
+    }
+
+    .pill-h1 {
+      color: var(--h1);
+      background: var(--h1-bg);
+      border-color: var(--h1-bd);
+    }
+
+    .pill-blind {
+      color: var(--blind);
+      background: var(--blind-bg);
+      border-color: var(--blind-bd);
+    }
+
+    .pill-obstructed {
+      color: var(--obstructed);
+      background: var(--obstructed-bg);
+      border-color: var(--obstructed-bd);
+    }
+
+    .pill-neutral {
+      color: var(--muted);
+      background: var(--bg-elev);
+      border-color: var(--border);
+    }
+
+    /* Responsive 2-Column Workbench Grid */
+    .wb-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    @media (max-width: 1024px) {
+      .wb-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-full {
+      margin-top: 16px;
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 11px 14px;
+      background: var(--panel-head);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .panel-title-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 0.96rem;
+      font-weight: 650;
+      color: var(--fg);
+    }
+
+    .panel-route {
+      font-family: var(--mono);
+      font-size: 0.73rem;
+      color: var(--muted);
+    }
+
+    .panel-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .panel-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+    }
+
+    /* Structured Metric Cards */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+      gap: 8px;
+    }
+
+    .metric-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      min-width: 0;
+    }
+
+    .metric-label {
+      color: var(--muted);
+      font-size: 0.71rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .metric-value {
+      font-family: var(--mono);
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--fg);
+      margin-top: 3px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Form Controls */
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    label.field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    select,
+    textarea {
+      background: var(--bg-elev);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      padding: 6px 9px;
+      outline: none;
+    }
+
+    input:focus,
+    select:focus,
+    textarea:focus {
+      border-color: var(--accent);
+    }
+
+    input.grow {
+      flex: 1;
+      min-width: 150px;
+    }
+
+    input.num-sm {
+      width: 78px;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 118px;
+      resize: vertical;
+      line-height: 1.4;
+    }
+
+    textarea.code-sm {
+      min-height: 92px;
+    }
+
+    button {
+      background: #1a2942;
+      color: var(--fg);
+      border: 1px solid var(--border-hi);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 6px 11px;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #24385a;
+      border-color: var(--accent);
+    }
+
+    button.btn-primary {
+      background: #1d4ed8;
+      border-color: #3b82f6;
+      color: #f8fafc;
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: #2563eb;
+    }
+
+    button.btn-danger {
+      background: #3b171d;
+      border-color: var(--refused-bd);
+      color: var(--refused);
+    }
+
+    button.btn-danger:hover:not(:disabled) {
+      background: #4e1f27;
+    }
+
+    button:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    pre.json-box {
+      margin: 0;
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 9px 10px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: #cbd5e1;
+      overflow: auto;
+      max-height: 170px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .list-box {
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      max-height: 120px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+    }
+
+    .list-item {
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: var(--bg-elev);
+      border: 1px solid #1b273c;
+      color: var(--fg);
+      overflow-wrap: anywhere;
+    }
+
+    .muted-note {
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-family: var(--mono);
+    }
+
+    /* Live Event Log */
+    #event-log {
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      max-height: 170px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+    }
+
+    .log-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid #131c2e;
+      padding-bottom: 4px;
+    }
+
+    .log-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .log-ts { color: var(--muted); }
+    .log-panel { color: var(--accent); font-weight: 600; min-width: 82px; }
+    .log-msg { color: var(--fg); flex: 1; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <div id="workbench-root">
+    <!-- Top Header & Zero-Import WASM Telemetry -->
+    <header class="wb-header">
+      <div class="wb-header-top">
+        <div>
+          <h1 class="wb-title">The Virtual Layer <span>— Interactive Visual Workbench</span></h1>
+          <p class="wb-sub">Zero-External-Resource · Strict CSP · Client-Side Zero-Import `vl_wasm.wasm` Streaming SHA-256</p>
+        </div>
+        <div class="badge-row">
+          <span id="badge-wasm-status" class="pill pill-neutral">Loading vl_wasm.wasm...</span>
+          <span id="badge-wasm-imports" class="pill pill-neutral">Imports: pending</span>
+          <span id="badge-wasm-size" class="pill pill-neutral">Size: pending</span>
+          <span id="badge-sha-selftest" class="pill pill-neutral">SHA-256 Stream: pending</span>
+          <span id="badge-auth-mode" class="pill pill-neutral">Auth: checking</span>
+          <span id="badge-daemon-status" class="pill pill-neutral">Daemon: connecting</span>
+        </div>
+      </div>
+      <div class="wb-toolbar">
+        <label class="field">
+          Session ID:
+          <input id="session-id-input" type="text" value="workbench" />
+        </label>
+        <label class="field">
+          Bearer Token:
+          <input id="bearer-token-input" type="password" autocomplete="off" placeholder="From #token or manual (never logged)" />
+        </label>
+        <button id="btn-refresh-all" type="button" data-requires-wasm disabled>Refresh All</button>
+      </div>
+    </header>
+
+    <main class="wb-grid">
+      <!-- Panel 1: Session & RevisionPin Control -->
+      <section class="panel" id="panel-session">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">1. Session &amp; RevisionPin Control</h2>
+            <span class="panel-route">GET /v1/sessions/status · POST /v1/sessions/checkpoint · POST /v1/workbench/mount</span>
+          </div>
+          <div class="panel-pills">
+            <span id="sess-lineage-verified" class="pill pill-neutral">lineage_verified: pending</span>
+            <span id="sess-verify-pill" class="pill pill-neutral">WASM: pending</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Lineage Gen</div>
+              <div id="sess-generation" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Handles</div>
+              <div id="sess-handles" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Strong Pins</div>
+              <div id="sess-pins" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Ops Pub/Com</div>
+              <div id="sess-ops" class="metric-value">0/0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Implications</div>
+              <div id="sess-implications" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Journal Frames</div>
+              <div id="sess-journal-frames" class="metric-value">0</div>
+            </div>
+          </div>
+
+          <div class="controls">
+            <button id="btn-session-status" type="button" data-requires-wasm disabled>Refresh Status</button>
+            <button id="btn-session-checkpoint" class="btn-primary" type="button" data-requires-wasm disabled>Checkpoint Session</button>
+          </div>
+
+          <div class="controls">
+            <input id="mount-target-input" class="grow" type="text" placeholder="Local file path or handle target to mount..." />
+            <input id="mount-name-input" type="text" placeholder="Handle name (optional)" />
+            <button id="btn-workbench-mount" type="button" data-requires-wasm disabled>Mount Handle</button>
+          </div>
+
+          <div id="sess-handles-list" class="list-box">
+            <div class="muted-note">Waiting for session status...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 2: VL-Lang Live Studio -->
+      <section class="panel" id="panel-vllang">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">2. VL-Lang Live Studio</h2>
+            <span class="panel-route">POST /v1/vllang/run · vl.vllang-execution.v1</span>
+          </div>
+          <div class="panel-pills">
+            <span id="vllang-h1-badge" class="pill pill-neutral">H1: pending</span>
+            <span id="vllang-h1-zero-pill" class="pill pill-neutral">H1=?</span>
+            <span id="vllang-verify-pill" class="pill pill-neutral">WASM: pending</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <textarea id="vllang-source" spellcheck="false" aria-label="VL-Lang Program Source"></textarea>
+          <div class="controls">
+            <label class="field">
+              Seed:
+              <input id="vllang-seed" class="num-sm" type="number" value="42" />
+            </label>
+            <label class="field">
+              <input id="vllang-inject-h1" type="checkbox" checked />
+              Inject H1 Obstruction
+            </label>
+            <label class="field">
+              <input id="vllang-bind-session" type="checkbox" />
+              Bind Session
+            </label>
+            <button id="btn-vllang-preset" type="button">5-Stmt Preset</button>
+            <button id="btn-vllang-run" class="btn-primary" type="button" data-requires-wasm disabled>Run VL-Lang</button>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Schema</div>
+              <div id="vllang-schema" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Statements</div>
+              <div id="vllang-stmts" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Rank Surgery</div>
+              <div id="vllang-rank" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Morphogenesis</div>
+              <div id="vllang-morph" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Lowered Targets</div>
+              <div id="vllang-targets" class="metric-value">-</div>
+            </div>
+          </div>
+          <pre id="vllang-output" class="json-box">Preloaded with 5-statement Unified Calculus program. Click "Run VL-Lang".</pre>
+        </div>
+      </section>
+
+      <!-- Panel 3: P/NP/BQP Obstruction Solver -->
+      <section class="panel" id="panel-solver">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">3. P / NP / BQP Obstruction Solver</h2>
+            <span class="panel-route">POST /v1/workbench/solve · POST /v1/workbench/bqp · vl.obstruction-route.v1</span>
+          </div>
+          <div class="panel-pills">
+            <span id="solver-verdict-pill" class="pill pill-neutral">Verdict: pending</span>
+            <span id="solver-blind-pill" class="pill pill-neutral">local_h1_blind: pending</span>
+            <span id="solver-verify-pill" class="pill pill-neutral">WASM: pending</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="controls">
+            <button id="btn-preset-php" type="button">PHP(5,4) UNSAT</button>
+            <button id="btn-preset-bqp8" type="button">8q Brickwork BQP</button>
+            <button id="btn-preset-bqp64" type="button">64q Clifford+T</button>
+            <label class="field">
+              Rank Budget:
+              <input id="solver-rank-budget" class="num-sm" type="number" value="8" min="1" />
+            </label>
+          </div>
+          <textarea id="solver-input" class="code-sm" spellcheck="false" aria-label="DIMACS CNF or BQP Circuit JSON"></textarea>
+          <div class="controls">
+            <button id="btn-solve-sat" type="button" data-requires-wasm disabled>Run SAT/CNF Solve</button>
+            <button id="btn-solve-bqp" class="btn-primary" type="button" data-requires-wasm disabled>Run BQP Profile</button>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Stratification</div>
+              <div id="solver-strat" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Coupling Order k</div>
+              <div id="solver-kappa" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Global Rank / BD</div>
+              <div id="solver-rank" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Backend</div>
+              <div id="solver-backend" class="metric-value">-</div>
+            </div>
+          </div>
+          <pre id="solver-output" class="json-box">Preloaded with 8-qubit Clifford+T brickwork circuit. Click "Run BQP Profile" or load PHP(5,4).</pre>
+        </div>
+      </section>
+
+      <!-- Panel 4: Internet-as-Dataset VI -->
+      <section class="panel" id="panel-internet-vi">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">4. Internet-as-Dataset Virtual Intelligence</h2>
+            <span class="panel-route">POST /v1/vi/internet · vl.internet-vi.v1</span>
+          </div>
+          <div class="panel-pills">
+            <span id="vi-h1-pill" class="pill pill-neutral">H1: pending</span>
+            <span id="vi-verify-pill" class="pill pill-neutral">WASM: pending</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="controls">
+            <label class="field">
+              Mode:
+              <select id="vi-mode-select">
+                <option value="offline_fixture">Offline Corpus Fixture</option>
+                <option value="live_urls">Live Allowlisted URLs</option>
+              </select>
+            </label>
+            <label class="field">
+              Max RAM (B):
+              <input id="vi-max-ram" class="num-sm" type="number" value="4096" min="512" step="512" />
+            </label>
+            <button id="btn-vi-preset" type="button">Load 5-Doc Preset</button>
+            <button id="btn-vi-run" class="btn-primary" type="button" data-requires-wasm disabled>Run Internet-VI</button>
+          </div>
+          <div class="controls">
+            <input id="vi-query-input" class="grow" type="text" placeholder="Retrieval query over bounded corpus..." />
+          </div>
+          <textarea id="vi-docs-input" class="code-sm" spellcheck="false" aria-label="Offline documents JSON or URLs"></textarea>
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Docs Observed</div>
+              <div id="vi-docs" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Strong Pins</div>
+              <div id="vi-pins" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">304 Hits</div>
+              <div id="vi-304" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Peak / Cap RAM</div>
+              <div id="vi-ram" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">MRR (ppm)</div>
+              <div id="vi-mrr" class="metric-value">-</div>
+            </div>
+          </div>
+          <div id="vi-hits-list" class="list-box">
+            <div class="muted-note">Run Internet-VI to observe bounded-RAM retrieval hits and sheaf consolidation.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 5: Live Heterogeneous Compute Mesh -->
+      <section class="panel" id="panel-mesh">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">5. Heterogeneous Compute Mesh (`FAB-16M` Browser WASM)</h2>
+            <span class="panel-route">GET /v1/mesh/status · ./vl_worker_node.mjs · ./vl_wasm.wasm</span>
+          </div>
+          <div class="panel-pills">
+            <span id="mesh-worker-pill" class="pill pill-neutral">Worker: IDLE</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="controls">
+            <label class="field">
+              Node ID:
+              <input id="mesh-node-id" type="text" value="workbench-browser-wasm" />
+            </label>
+            <button id="btn-mesh-refresh" type="button" data-requires-wasm disabled>Refresh Mesh</button>
+            <button id="btn-mesh-enqueue-demo" type="button" data-requires-wasm disabled>Enqueue Demo VLKC</button>
+          </div>
+          <div class="controls">
+            <button id="btn-mesh-run-worker" class="btn-primary" type="button" data-requires-wasm disabled>Run Browser WASM Worker</button>
+            <button id="btn-mesh-step-one" type="button" data-requires-wasm disabled>Claim &amp; Step 1 Slice</button>
+            <button id="btn-mesh-stop" class="btn-danger" type="button" disabled>Stop Loop</button>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Nodes Online</div>
+              <div id="mesh-nodes" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Pending Slices</div>
+              <div id="mesh-pending" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Daemon Verified</div>
+              <div id="mesh-verified" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Daemon Refused</div>
+              <div id="mesh-refused" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Browser Verified</div>
+              <div id="mesh-local-verified" class="metric-value">0</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Address Space</div>
+              <div id="mesh-space" class="metric-value">16,777,216</div>
+            </div>
+          </div>
+          <div id="mesh-nodes-list" class="list-box">
+            <div class="muted-note">Waiting for mesh broker status...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 6: Independent Client-Side Receipt Inspector -->
+      <section class="panel" id="panel-inspector">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2 class="panel-title">6. Client-Side Receipt Inspector (Zero-Import WASM SHA-256)</h2>
+            <span id="inspector-wasm-meta" class="panel-route">Verifying vl_wasm.wasm imports === 0 + streaming FIPS 180-4 SHA-256...</span>
+          </div>
+          <div class="panel-pills">
+            <span id="inspector-status-pill" class="pill pill-neutral">READY</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">Schema</div>
+              <div id="inspector-schema" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Declared Digest</div>
+              <div id="inspector-declared-digest" class="metric-value">-</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">WASM Computed</div>
+              <div id="inspector-computed-digest" class="metric-value">-</div>
+            </div>
+          </div>
+          <textarea id="inspector-json" class="code-sm" spellcheck="false" aria-label="Receipt JSON for independent client-side verification" placeholder="Latest receipt auto-loads here, or paste any VL receipt JSON..."></textarea>
+          <div class="controls">
+            <button id="btn-inspect-verify" class="btn-primary" type="button" data-requires-wasm disabled>Verify in Browser WASM</button>
+            <button id="btn-inspect-tamper" class="btn-danger" type="button" data-requires-wasm disabled>Simulate Tamper (Refuse)</button>
+            <button id="btn-inspect-daemon-audit" type="button" data-requires-wasm disabled>Cross-Check Daemon audit.py</button>
+          </div>
+          <pre id="inspector-output" class="json-box">Run any panel or paste a VL receipt JSON to independently verify canonical domain_digest via zero-import vl_wasm.wasm.</pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- Full-Width Live Telemetry & Event Log -->
+    <section class="panel panel-full" id="panel-events">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <h2 class="panel-title">Live Workbench Telemetry &amp; Event Log</h2>
+          <span class="panel-route">All cryptographic receipts audited client-side · Bearer tokens scrubbed from URL &amp; never logged</span>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="event-log">
+          <div class="muted-note">Booting workbench...</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./vl_workbench.mjs"></script>
+</body>
+</html>

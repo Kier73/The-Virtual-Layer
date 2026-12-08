@@ -164,6 +164,31 @@ export class VlWasmWorkerRuntime {
       typeof this._exp.vl_wasm_sha256_init === "function" &&
       typeof this._exp.vl_wasm_sha256_update === "function" &&
       typeof this._exp.vl_wasm_sha256_finish === "function";
+    this._hasNeuralFwht =
+      typeof this._exp.vl_wasm_fwht_f32 === "function" &&
+      typeof this._exp.vl_wasm_neural_f32_ptr === "function" &&
+      typeof this._exp.vl_wasm_neural_f32_cap === "function";
+    this._neuralF32Ptr = this._hasNeuralFwht ? this._exp.vl_wasm_neural_f32_ptr() : 0;
+    this._neuralF32Cap = this._hasNeuralFwht ? this._exp.vl_wasm_neural_f32_cap() : 0;
+    this._hasFlashMerge =
+      typeof this._exp.vl_wasm_online_flash_merge_f64 === "function" &&
+      typeof this._exp.vl_wasm_flash_m_a_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_l_a_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_o_a_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_m_b_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_l_b_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_o_b_ptr === "function" &&
+      typeof this._exp.vl_wasm_flash_max_queries === "function" &&
+      typeof this._exp.vl_wasm_flash_max_o_elems === "function";
+    this._flashMAPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_m_a_ptr() : 0;
+    this._flashLAPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_l_a_ptr() : 0;
+    this._flashOAPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_o_a_ptr() : 0;
+    this._flashMBPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_m_b_ptr() : 0;
+    this._flashLBPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_l_b_ptr() : 0;
+    this._flashOBPtr = this._hasFlashMerge ? this._exp.vl_wasm_flash_o_b_ptr() : 0;
+    this._flashMaxQueries = this._hasFlashMerge ? this._exp.vl_wasm_flash_max_queries() : 0;
+    this._flashMaxOElems = this._hasFlashMerge ? this._exp.vl_wasm_flash_max_o_elems() : 0;
+    this._hasFab16mHrw = typeof this._exp.vl_wasm_fab16m_hrw_select === "function";
   }
 
   _mem() {
@@ -215,6 +240,282 @@ export class VlWasmWorkerRuntime {
       wireSha256: stepWireSha256,
     };
   }
+
+  /** Execute exact in-place O(d R log R) Sylvester FWHT along axis 0 inside zero-import vl_wasm.wasm. */
+  fwhtF32(matrix, rows, cols, normalize = false) {
+    if (!this._hasNeuralFwht) {
+      throw new MeshWorkerError("WASM module lacks Stage 18 vl_wasm_fwht_f32 exports");
+    }
+    if (
+      typeof rows !== "number" ||
+      !Number.isInteger(rows) ||
+      rows < 1 ||
+      (rows & (rows - 1)) !== 0
+    ) {
+      throw new MeshWorkerError(`FWHT rows must be a power of 2 >= 1, got ${rows}`);
+    }
+    if (typeof cols !== "number" || !Number.isInteger(cols) || cols < 1) {
+      throw new MeshWorkerError(`FWHT cols must be an integer >= 1, got ${cols}`);
+    }
+    const elems = rows * cols;
+    if (!Number.isSafeInteger(elems) || elems > this._neuralF32Cap) {
+      throw new MeshWorkerError(
+        `FWHT matrix element count ${elems} exceeds WASM capacity ${this._neuralF32Cap}`
+      );
+    }
+    let normFlag;
+    if (typeof normalize === "boolean") {
+      normFlag = normalize ? 1 : 0;
+    } else if (normalize === 0 || normalize === 1) {
+      normFlag = normalize;
+    } else {
+      throw new MeshWorkerError("FWHT normalize flag must be boolean or 0/1");
+    }
+
+    const flat = _flattenFloat32Matrix(matrix, rows, cols);
+    const view = new Float32Array(this._exp.memory.buffer, this._neuralF32Ptr, elems);
+    view.set(flat);
+    const rc = this._exp.vl_wasm_fwht_f32(rows, cols, normFlag);
+    if (rc !== 0) {
+      throw new MeshWorkerError(`vl_wasm_fwht_f32 rejected matrix (rc=${rc})`);
+    }
+    return new Float32Array(this._exp.memory.buffer, this._neuralF32Ptr, elems).slice();
+  }
+
+  /** Execute exact associative FP64 OnlineFlashStreamState monoid merge inside zero-import vl_wasm.wasm. */
+  onlineFlashMergeF64(stateA, stateB) {
+    if (!this._hasFlashMerge) {
+      throw new MeshWorkerError("WASM module lacks Stage 18 vl_wasm_online_flash_merge_f64 exports");
+    }
+    const a = _unpackFlashState(stateA, "stateA");
+    const b = _unpackFlashState(stateB, "stateB");
+    if (a.nQueries !== b.nQueries || a.dVal !== b.dVal) {
+      throw new MeshWorkerError(
+        `Mismatched flash state shapes: (${a.nQueries}, ${a.dVal}) vs (${b.nQueries}, ${b.dVal})`
+      );
+    }
+    const nQ = a.nQueries;
+    const dV = a.dVal;
+    const oElems = nQ * dV;
+    if (nQ > this._flashMaxQueries || oElems > this._flashMaxOElems) {
+      throw new MeshWorkerError(
+        `Flash merge dims (${nQ}, ${dV}) exceed WASM capacity (${this._flashMaxQueries}, ${this._flashMaxOElems})`
+      );
+    }
+    if (nQ === 0) {
+      return {
+        n_queries: 0,
+        d_val: dV,
+        m: new Float64Array(0),
+        l: new Float64Array(0),
+        o: new Float64Array(0),
+        normalized: new Float64Array(0),
+      };
+    }
+
+    const buf = this._exp.memory.buffer;
+    new Float64Array(buf, this._flashMAPtr, nQ).set(a.m);
+    new Float64Array(buf, this._flashLAPtr, nQ).set(a.l);
+    new Float64Array(buf, this._flashOAPtr, oElems).set(a.o);
+    new Float64Array(buf, this._flashMBPtr, nQ).set(b.m);
+    new Float64Array(buf, this._flashLBPtr, nQ).set(b.l);
+    new Float64Array(buf, this._flashOBPtr, oElems).set(b.o);
+
+    const rc = this._exp.vl_wasm_online_flash_merge_f64(nQ, dV);
+    if (rc !== 0) {
+      throw new MeshWorkerError(`vl_wasm_online_flash_merge_f64 rejected state (rc=${rc})`);
+    }
+    const outBuf = this._exp.memory.buffer;
+    const outM = new Float64Array(outBuf, this._flashMAPtr, nQ).slice();
+    const outL = new Float64Array(outBuf, this._flashLAPtr, nQ).slice();
+    const outO = new Float64Array(outBuf, this._flashOAPtr, oElems).slice();
+    const normalized = new Float64Array(oElems);
+    for (let q = 0; q < nQ; q++) {
+      const denom = outL[q];
+      const base = q * dV;
+      if (denom > 0.0) {
+        const inv = 1.0 / denom;
+        for (let j = 0; j < dV; j++) {
+          normalized[base + j] = outO[base + j] * inv;
+        }
+      }
+    }
+    return {
+      n_queries: nQ,
+      d_val: dV,
+      m: outM,
+      l: outL,
+      o: outO,
+      normalized,
+    };
+  }
+
+  /** Execute deterministic 24-bit FAB-16M HRW Rendezvous selection inside zero-import vl_wasm.wasm. */
+  fab16mHrwSelect(locusId, peerHashes) {
+    if (!this._hasFab16mHrw) {
+      throw new MeshWorkerError("WASM module lacks Stage 18 vl_wasm_fab16m_hrw_select exports");
+    }
+    if (
+      typeof locusId !== "number" ||
+      !Number.isInteger(locusId) ||
+      !Number.isSafeInteger(locusId) ||
+      locusId < 0 ||
+      locusId > MAX_LOCUS_ID
+    ) {
+      throw new MeshWorkerError(`locusId must be an integer in [0, ${MAX_LOCUS_ID}]`);
+    }
+    const packed = _packPeerHashes(peerHashes);
+    const peerCount = packed.length / 32;
+    if (packed.length > MAX_VLKC_BYTES) {
+      throw new MeshWorkerError(`Packed peerHashes exceeds WASM scratch buffer (${MAX_VLKC_BYTES} B)`);
+    }
+    const mem = this._mem();
+    mem.set(packed, this._inPtr);
+    const idx = this._exp.vl_wasm_fab16m_hrw_select(locusId, peerCount);
+    if (idx < 0) {
+      throw new MeshWorkerError(`vl_wasm_fab16m_hrw_select rejected inputs (rc=${idx})`);
+    }
+    return idx;
+  }
+}
+
+function _flattenFloat32Matrix(matrix, rows, cols) {
+  const elems = rows * cols;
+  if (matrix instanceof Float32Array) {
+    if (matrix.length !== elems) {
+      throw new MeshWorkerError(`Expected Float32Array of length ${elems}, got ${matrix.length}`);
+    }
+    return matrix;
+  }
+  if (Array.isArray(matrix) && matrix.length === rows && Array.isArray(matrix[0])) {
+    const out = new Float32Array(elems);
+    let off = 0;
+    for (let r = 0; r < rows; r++) {
+      const row = matrix[r];
+      if (!Array.isArray(row) || row.length !== cols) {
+        throw new MeshWorkerError(`Row ${r} length mismatch: expected ${cols}`);
+      }
+      for (let c = 0; c < cols; c++) {
+        const v = row[c];
+        if (typeof v !== "number") {
+          throw new MeshWorkerError(`Non-numeric matrix entry at (${r}, ${c})`);
+        }
+        out[off++] = v;
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
+    const len = matrix.length;
+    if (len !== elems) {
+      throw new MeshWorkerError(`Expected ${elems} matrix elements, got ${len}`);
+    }
+    const out = new Float32Array(elems);
+    for (let i = 0; i < elems; i++) {
+      const v = matrix[i];
+      if (typeof v !== "number") {
+        throw new MeshWorkerError(`Non-numeric matrix entry at index ${i}`);
+      }
+      out[i] = v;
+    }
+    return out;
+  }
+  throw new MeshWorkerError("matrix must be a Float32Array, flat Array, or 2D Array[rows][cols]");
+}
+
+function _toFloat64Vector(vec, label) {
+  if (vec instanceof Float64Array) return vec;
+  if (Array.isArray(vec) || ArrayBuffer.isView(vec)) {
+    const out = new Float64Array(vec.length);
+    for (let i = 0; i < vec.length; i++) {
+      const v = vec[i];
+      if (typeof v !== "number") {
+        throw new MeshWorkerError(`${label}[${i}] must be a number`);
+      }
+      out[i] = v;
+    }
+    return out;
+  }
+  throw new MeshWorkerError(`${label} must be a Float64Array or numeric Array`);
+}
+
+function _unpackFlashState(state, label) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    throw new MeshWorkerError(`${label} must be an object with { m, l, o }`);
+  }
+  const m = _toFloat64Vector(state.m, `${label}.m`);
+  const l = _toFloat64Vector(state.l, `${label}.l`);
+  const nQueries = m.length;
+  if (l.length !== nQueries) {
+    throw new MeshWorkerError(`${label}.l length (${l.length}) must match ${label}.m (${nQueries})`);
+  }
+  let o;
+  let dVal;
+  if (Array.isArray(state.o) && nQueries > 0 && Array.isArray(state.o[0])) {
+    if (state.o.length !== nQueries) {
+      throw new MeshWorkerError(`${label}.o row count (${state.o.length}) must match ${nQueries}`);
+    }
+    dVal = state.o[0].length;
+    if (dVal < 1) {
+      throw new MeshWorkerError(`${label}.o must have d_val >= 1`);
+    }
+    o = new Float64Array(nQueries * dVal);
+    let off = 0;
+    for (let q = 0; q < nQueries; q++) {
+      const row = state.o[q];
+      if (!Array.isArray(row) || row.length !== dVal) {
+        throw new MeshWorkerError(`${label}.o[${q}] length mismatch: expected ${dVal}`);
+      }
+      for (let j = 0; j < dVal; j++) {
+        const v = row[j];
+        if (typeof v !== "number") {
+          throw new MeshWorkerError(`${label}.o[${q}][${j}] must be a number`);
+        }
+        o[off++] = v;
+      }
+    }
+  } else {
+    o = _toFloat64Vector(state.o, `${label}.o`);
+    if (nQueries === 0) {
+      dVal = typeof state.d_val === "number" && Number.isInteger(state.d_val) && state.d_val >= 1 ? state.d_val : 1;
+      if (o.length !== 0) {
+        throw new MeshWorkerError(`${label}.o must be empty when n_queries === 0`);
+      }
+    } else {
+      if (o.length === 0 || o.length % nQueries !== 0) {
+        throw new MeshWorkerError(`${label}.o length (${o.length}) not divisible by n_queries (${nQueries})`);
+      }
+      dVal = o.length / nQueries;
+    }
+  }
+  if (state.d_val !== undefined && state.d_val !== dVal) {
+    throw new MeshWorkerError(`${label}.d_val (${state.d_val}) disagrees with inferred d_val (${dVal})`);
+  }
+  return { nQueries, dVal, m, l, o };
+}
+
+function _packPeerHashes(peerHashes) {
+  if (peerHashes instanceof Uint8Array) {
+    if (peerHashes.length === 0 || peerHashes.length % 32 !== 0) {
+      throw new MeshWorkerError("Uint8Array peerHashes must be a non-empty multiple of 32 bytes");
+    }
+    return peerHashes;
+  }
+  if (Array.isArray(peerHashes)) {
+    if (peerHashes.length === 0) {
+      throw new MeshWorkerError("peerHashes array must be non-empty");
+    }
+    const out = new Uint8Array(peerHashes.length * 32);
+    for (let i = 0; i < peerHashes.length; i++) {
+      const item = peerHashes[i];
+      if (!(item instanceof Uint8Array) || item.length !== 32) {
+        throw new MeshWorkerError(`peerHashes[${i}] must be a 32-byte Uint8Array`);
+      }
+      out.set(item, i * 32);
+    }
+    return out;
+  }
+  throw new MeshWorkerError("peerHashes must be a 32*N Uint8Array or Array of 32-byte Uint8Arrays");
 }
 
 /**
@@ -312,6 +613,63 @@ export function executeMeshSlice(wasmRuntime, slice) {
   };
 }
 
+/**
+ * Execute an exact O(d R log R) Sylvester Walsh-Hadamard transform along axis 0 natively
+ * inside zero-import `vl_wasm.wasm`, returning the transformed Float32Array and its
+ * streaming WASM SHA-256 digest.
+ */
+export function executeNeuralFwht(wasmRuntime, matrix, rows, cols, options = {}) {
+  if (
+    !wasmRuntime ||
+    typeof wasmRuntime.fwhtF32 !== "function" ||
+    typeof wasmRuntime.sha256Hex !== "function"
+  ) {
+    throw new MeshWorkerError("executeNeuralFwht requires a Stage 18 vl_wasm.wasm runtime");
+  }
+  const normalize =
+    typeof options === "boolean"
+      ? options
+      : Boolean(options && typeof options === "object" && options.normalize);
+  const outF32 = wasmRuntime.fwhtF32(matrix, rows, cols, normalize);
+  const rawBytes = new Uint8Array(outF32.buffer, outF32.byteOffset, outF32.byteLength);
+  const outputSha256 = wasmRuntime.sha256Hex(rawBytes);
+  return {
+    rows,
+    cols,
+    normalize,
+    data: outF32,
+    output_sha256: outputSha256,
+  };
+}
+
+/**
+ * Execute an exact associative FP64 OnlineFlashStreamState monoid merge
+ * `(m_A, l_A, O_A) (x) (m_B, l_B, O_B)` natively inside zero-import `vl_wasm.wasm`.
+ */
+export function executeFlashMerge(wasmRuntime, stateA, stateB) {
+  if (!wasmRuntime || typeof wasmRuntime.onlineFlashMergeF64 !== "function") {
+    throw new MeshWorkerError("executeFlashMerge requires a Stage 18 vl_wasm.wasm runtime");
+  }
+  return wasmRuntime.onlineFlashMergeF64(stateA, stateB);
+}
+
+/**
+ * Execute deterministic 24-bit `FAB-16M` Highest-Random-Weight (HRW) Rendezvous selection
+ * natively inside zero-import `vl_wasm.wasm`.
+ */
+export function executeFab16mHrwSelect(wasmRuntime, locusId, peerHashes) {
+  if (!wasmRuntime || typeof wasmRuntime.fab16mHrwSelect !== "function") {
+    throw new MeshWorkerError("executeFab16mHrwSelect requires a Stage 18 vl_wasm.wasm runtime");
+  }
+  const packed = _packPeerHashes(peerHashes);
+  const winningIndex = wasmRuntime.fab16mHrwSelect(locusId, packed);
+  return {
+    locus_id: locusId,
+    peer_count: packed.length / 32,
+    winning_index: winningIndex,
+  };
+}
+
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -353,7 +711,14 @@ export class MeshWorkerClient {
     this.substrate = substrate;
     this.capabilities = Array.isArray(capabilities)
       ? [...capabilities]
-      : ["vlkc_v1", "sha256_streaming", "zero_import_wasm"];
+      : [
+          "vlkc_v1",
+          "sha256_streaming",
+          "zero_import_wasm",
+          "neural_fwht_f32",
+          "online_flash_merge_f64",
+          "fab16m_hrw_select",
+        ];
     this.wasmRuntime = wasmRuntime;
     this._fetch = f;
 

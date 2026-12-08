@@ -216,6 +216,21 @@ class NativeCoreBridge:
                 c_f64_p,
             ]
             lib.vl_active_observer_batch_f64.restype = ctypes.c_int32
+        if hasattr(lib, "vl_fwht_f32"):
+            lib.vl_fwht_f32.argtypes = [
+                c_f32_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+            ]
+            lib.vl_fwht_f32.restype = ctypes.c_int32
+        if hasattr(lib, "vl_fab16m_hrw_select"):
+            lib.vl_fab16m_hrw_select.argtypes = [
+                ctypes.c_uint32,
+                c_u8_p,
+                ctypes.c_size_t,
+            ]
+            lib.vl_fab16m_hrw_select.restype = ctypes.c_int32
 
     def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
         if modulus < 2:
@@ -1643,6 +1658,161 @@ class NativeCoreBridge:
         meta_state[0] = seq
         meta_state[1] = stable
         return out_routes, out_res, out_surp
+
+    def fwht_f32(
+        self,
+        x: Any,
+        normalize: bool = False,
+        *,
+        in_place: bool = False,
+        force_python: bool = False,
+    ) -> Any:
+        r"""Zero-copy exact $O(d R \log R)$ Sylvester Walsh-Hadamard transform along axis 0.
+
+        Accepts 1D `(R,)` or 2D `(R, d)` float32 arrays where `R >= 1` is a power of 2 and
+        `d >= 1`. When `normalize=True`, scales by $1 / \sqrt{R}$ so the transform is an
+        orthonormal involution. Falls back to bit-identical NumPy float32 butterflies when
+        `vl-core` is unavailable or `force_python=True`.
+        """
+        import numpy as np
+
+        if isinstance(normalize, bool):
+            norm_flag = 1 if normalize else 0
+        elif isinstance(normalize, int) and normalize in (0, 1):
+            norm_flag = int(normalize)
+        else:
+            raise ValueError("normalize must be a bool (or 0/1).")
+
+        if in_place:
+            if not (
+                isinstance(x, np.ndarray)
+                and x.dtype == np.float32
+                and x.flags["C_CONTIGUOUS"]
+                and x.flags["WRITEABLE"]
+            ):
+                raise ValueError("in_place=True requires a writeable C-contiguous float32 ndarray.")
+            arr = x
+        else:
+            arr = np.array(x, dtype=np.float32, copy=True, order="C")
+
+        if arr.ndim == 1:
+            rows = int(arr.shape[0])
+            cols = 1
+        elif arr.ndim == 2:
+            rows = int(arr.shape[0])
+            cols = int(arr.shape[1])
+        else:
+            raise ValueError(f"fwht_f32 expects a 1D or 2D array, got ndim={arr.ndim}.")
+
+        if rows < 1 or (rows & (rows - 1)) != 0 or cols < 1:
+            raise ValueError(f"fwht_f32 requires power-of-2 rows >= 1 and cols >= 1, got ({rows}, {cols}).")
+
+        if not force_python and self._lib is not None and hasattr(self._lib, "vl_fwht_f32"):
+            c_f32_p = ctypes.POINTER(ctypes.c_float)
+            rc = self._lib.vl_fwht_f32(
+                ctypes.cast(arr.ctypes.data, c_f32_p),
+                rows,
+                cols,
+                norm_flag,
+            )
+            if rc != 0:
+                raise ValueError(f"vl_fwht_f32 rejected input/overflow (rc={rc}).")
+            return arr
+
+        # Deterministic float32 butterfly fallback matching vl-core bit-for-bit
+        if not np.isfinite(arr).all():
+            raise ValueError("Non-finite float in fwht_f32.")
+        if rows > 1:
+            mat = arr.reshape(rows, cols)
+            h = 1
+            while h < rows:
+                view = mat.reshape(-1, 2, h, cols)
+                a = view[:, 0, :, :].copy()
+                b = view[:, 1, :, :]
+                view[:, 0, :, :] = a + b
+                view[:, 1, :, :] = a - b
+                h <<= 1
+            if norm_flag != 0:
+                k = rows.bit_length() - 1
+                scale = (2.0 ** (-(k >> 1))) * ((0.5 ** 0.5) if (k & 1) else 1.0)
+                mat *= np.float32(scale)
+            if not np.isfinite(mat).all():
+                raise ValueError("Output overflow/non-finite float in fwht_f32.")
+        return arr
+
+    def fab16m_hrw_select(
+        self,
+        locus_id: int,
+        peer_hashes: Sequence[bytes | bytearray | memoryview] | bytes | bytearray | memoryview,
+        *,
+        force_python: bool = False,
+    ) -> int:
+        r"""Deterministic 24-bit `FAB-16M` Highest-Random-Weight (HRW) Rendezvous selector.
+
+        Selects the winning peer index $i^* \in [0, N)$ maximizing
+        $\operatorname{SHA256}(\text{``vl.fab16m.hrw.v1''} \parallel \texttt{0x00} \parallel \operatorname{u32be}(v) \parallel \texttt{0x00} \parallel p_i)$
+        where $0 \le v < 2^{24}$ and each $p_i$ is a 32-byte peer digest.
+        Accepts either a contiguous `bytes`/`bytearray`/`memoryview` of length `32 * N` or a
+        non-empty sequence of 32-byte digests.
+        """
+        if isinstance(locus_id, bool) or not isinstance(locus_id, int):
+            raise ValueError("locus_id must be a strict int.")
+        if not (0 <= locus_id < (1 << 24)):
+            raise ValueError(f"locus_id={locus_id} outside 24-bit range [0, 16777215].")
+
+        raw: bytes | bytearray
+        if isinstance(peer_hashes, (bytes, bytearray, memoryview)):
+            mv = memoryview(peer_hashes)
+            if mv.format != "B" or not mv.c_contiguous:
+                raw = bytes(peer_hashes)
+            else:
+                raw = peer_hashes if isinstance(peer_hashes, (bytes, bytearray)) else bytes(mv)
+            if len(raw) == 0 or (len(raw) % 32) != 0:
+                raise ValueError("Contiguous peer_hashes buffer must be a non-empty multiple of 32 bytes.")
+            peer_count = len(raw) // 32
+        elif isinstance(peer_hashes, Sequence) and not isinstance(peer_hashes, (str,)):
+            if len(peer_hashes) == 0:
+                raise ValueError("peer_hashes sequence must be non-empty.")
+            chunks: list[bytes] = []
+            for h in peer_hashes:
+                if not isinstance(h, (bytes, bytearray, memoryview)):
+                    raise ValueError("Each peer hash must be a 32-byte bytes-like object.")
+                hb = bytes(h)
+                if len(hb) != 32:
+                    raise ValueError(f"Each peer hash must be exactly 32 bytes, got {len(hb)}.")
+                chunks.append(hb)
+            raw = b"".join(chunks)
+            peer_count = len(chunks)
+        else:
+            raise ValueError("peer_hashes must be a 32*N byte buffer or a sequence of 32-byte digests.")
+
+        if peer_count > 0x7FFF_FFFF:
+            raise ValueError("peer_count exceeds signed 32-bit index range.")
+
+        if not force_python and self._lib is not None and hasattr(self._lib, "vl_fab16m_hrw_select"):
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            if isinstance(raw, bytearray):
+                ptr = ctypes.cast(ctypes.addressof((ctypes.c_uint8 * len(raw)).from_buffer(raw)), c_u8_p)
+            else:
+                buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+                ptr = ctypes.cast(buf, c_u8_p)
+            idx = self._lib.vl_fab16m_hrw_select(locus_id, ptr, peer_count)
+            if idx < 0:
+                raise ValueError(f"vl_fab16m_hrw_select failed (rc={idx}).")
+            return int(idx)
+
+        prefix = b"vl.fab16m.hrw.v1\x00" + struct.pack("!I", locus_id) + b"\x00"
+        best_idx = 0
+        best_peer = bytes(raw[0:32])
+        best_weight = hashlib.sha256(prefix + best_peer).digest()
+        for i in range(1, peer_count):
+            peer = bytes(raw[32 * i : 32 * (i + 1)])
+            weight = hashlib.sha256(prefix + peer).digest()
+            if weight > best_weight or (weight == best_weight and peer > best_peer):
+                best_idx = i
+                best_weight = weight
+                best_peer = peer
+        return best_idx
 
 
 BRIDGE = NativeCoreBridge()

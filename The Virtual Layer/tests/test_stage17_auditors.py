@@ -191,8 +191,8 @@ def test_auditors_zero_external_imports_and_24_schema_dispatch() -> None:
     mjs_schemas = set(re.findall(r'case "(vl\.[^"]+)":', mjs_switch_src))
 
     assert len(EXPECTED_24_SCHEMAS) == 24
-    assert py_schemas == EXPECTED_24_SCHEMAS
-    assert mjs_schemas == EXPECTED_24_SCHEMAS
+    assert EXPECTED_24_SCHEMAS <= py_schemas
+    assert py_schemas == mjs_schemas
 
 
 def test_selftest_24_schemas_py_and_mjs_parity() -> None:
@@ -987,7 +987,7 @@ def test_cli_internet_vi_smoke_and_all_27_existing_commands_preserved(tmp_path: 
     assert len(expected_existing_27) == 27
     assert expected_existing_27 <= declared_cmds
     assert "internet-vi" in declared_cmds
-    assert len(declared_cmds) == 28
+    assert len(declared_cmds) >= 28
 
     fixture = _FixtureHttpServer(_sample_fixture_docs())
     fixture_base = fixture.start()

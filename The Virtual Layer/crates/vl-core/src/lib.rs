@@ -3519,6 +3519,194 @@ pub unsafe extern "C" fn vl_active_observer_batch_f64(
 }
 
 // ============================================================================
+// 11. Stage 18 Neural & Rendezvous Kernels: Sylvester FWHT & FAB-16M HRW
+// ============================================================================
+
+/// Total addressable 24-bit virtual loci (`2^24 = 16,777,216`).
+pub const FAB16M_ADDRESS_SPACE: u32 = 1 << 24;
+
+const FAB16M_HRW_DOMAIN: &[u8; 17] = b"vl.fab16m.hrw.v1\0";
+
+/// Exact `1 / sqrt(2^k)` in FP32 for power-of-two `rows = 2^k >= 1` using IEEE-754 exponent scaling.
+#[inline]
+pub fn inv_sqrt_pow2_f32(rows: usize) -> f32 {
+    let k = rows.trailing_zeros();
+    let half_k = k >> 1;
+    let pow2_neg = f64::from_bits((1023u64 - (half_k as u64)) << 52);
+    let scale = if (k & 1) == 0 {
+        pow2_neg
+    } else {
+        pow2_neg * core::f64::consts::FRAC_1_SQRT_2
+    };
+    scale as f32
+}
+
+/// In-place exact `O(d * R log R)` Sylvester Walsh-Hadamard transform along axis 0 (`H_R X`).
+///
+/// `rows` must be a power of 2 >= 1 and `cols >= 1`, with `data.len() == rows * cols` in
+/// row-major C-contiguous order. When `normalize` is `true`, scales by `1 / sqrt(rows)` so
+/// `(1/sqrt(R)) H_R` is an orthonormal involution (`((1/sqrt(R)) H_R)^2 = I_R`).
+pub fn fwht_f32(data: &mut [f32], rows: usize, cols: usize, normalize: bool) -> Result<(), i32> {
+    if rows == 0 || !rows.is_power_of_two() || cols == 0 {
+        return Err(-1);
+    }
+    let Some(elems) = rows.checked_mul(cols) else {
+        return Err(-1);
+    };
+    if data.len() != elems {
+        return Err(-1);
+    }
+    if data.iter().any(|v| !v.is_finite()) {
+        return Err(-2);
+    }
+    if rows > 1 {
+        let mut half = 1usize;
+        while half < rows {
+            let step = half << 1;
+            let block_elems = step * cols;
+            let half_elems = half * cols;
+            let mut base = 0usize;
+            while base < elems {
+                let block = &mut data[base..base + block_elems];
+                let (top, bot) = block.split_at_mut(half_elems);
+                for (x, y) in top.iter_mut().zip(bot.iter_mut()) {
+                    let u = *x;
+                    let v = *y;
+                    *x = u + v;
+                    *y = u - v;
+                }
+                base += block_elems;
+            }
+            half = step;
+        }
+        if normalize {
+            let scale = inv_sqrt_pow2_f32(rows);
+            for v in data.iter_mut() {
+                *v *= scale;
+            }
+        }
+        if data.iter().any(|v| !v.is_finite()) {
+            return Err(-2);
+        }
+    }
+    Ok(())
+}
+
+/// In-place exact `O(d * R log R)` Sylvester Walsh-Hadamard transform along axis 0.
+///
+/// # Safety
+///
+/// `data` must be non-null, 4-byte aligned, and valid for `rows * cols` readable and writable
+/// `f32` elements in row-major order. `rows` must be a power of 2 >= 1, `cols >= 1`, and
+/// `normalize` must be `0` (unnormalized `H_R X`) or `1` (orthonormal `H_R X / sqrt(R)`).
+#[no_mangle]
+pub unsafe extern "C" fn vl_fwht_f32(
+    data: *mut f32,
+    rows: usize,
+    cols: usize,
+    normalize: u32,
+) -> i32 {
+    if data.is_null() || rows == 0 || !rows.is_power_of_two() || cols == 0 {
+        return -1;
+    }
+    if normalize > 1 {
+        return -2;
+    }
+    let Some(elems) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    if valid_slice_span(data as *const f32, elems).is_none() {
+        return -1;
+    }
+    let buf = slice::from_raw_parts_mut(data, elems);
+    match fwht_f32(buf, rows, cols, normalize != 0) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+/// Deterministic 24-bit `FAB-16M` Highest-Random-Weight (HRW) Rendezvous selector using
+/// FIPS 180-4 SHA-256 over `b"vl.fab16m.hrw.v1\0" || u32be(locus_id) || b"\0" || peer_hash_32`.
+///
+/// `locus_id` must satisfy `locus_id < 16_777_216` (`2^24`), and `peer_hashes` must contain
+/// `peer_count * 32` contiguous bytes (`1 <= peer_count <= i32::MAX`). Ties break deterministically
+/// by lexicographically larger 32-byte `peer_hash` (strictly `>` so identical duplicates keep the
+/// first index).
+pub fn fab16m_hrw_select(
+    locus_id: u32,
+    peer_hashes: &[u8],
+    peer_count: usize,
+) -> Result<usize, i32> {
+    if locus_id >= FAB16M_ADDRESS_SPACE {
+        return Err(-2);
+    }
+    if peer_count == 0 || peer_count > (i32::MAX as usize) {
+        return Err(-1);
+    }
+    let Some(expected_bytes) = peer_count.checked_mul(32) else {
+        return Err(-1);
+    };
+    if peer_hashes.len() != expected_bytes {
+        return Err(-1);
+    }
+
+    let mut msg = [0u8; 54];
+    msg[0..17].copy_from_slice(FAB16M_HRW_DOMAIN);
+    msg[17..21].copy_from_slice(&locus_id.to_be_bytes());
+    msg[21] = 0u8;
+
+    let mut best_idx = 0usize;
+    let mut best_peer = &peer_hashes[0..32];
+    msg[22..54].copy_from_slice(best_peer);
+    let mut best_weight = sha256_bytes(&msg);
+
+    for i in 1..peer_count {
+        let peer = &peer_hashes[i * 32..(i + 1) * 32];
+        msg[22..54].copy_from_slice(peer);
+        let weight = sha256_bytes(&msg);
+        if weight > best_weight || (weight == best_weight && peer > best_peer) {
+            best_idx = i;
+            best_weight = weight;
+            best_peer = peer;
+        }
+    }
+    Ok(best_idx)
+}
+
+/// Deterministic 24-bit `FAB-16M` Highest-Random-Weight (HRW) Rendezvous selector.
+///
+/// Returns the winning peer index (`0 <= idx < peer_count`) on success, `-2` if
+/// `locus_id >= 16_777_216`, or `-1` on invalid pointer / zero / overflowing `peer_count`.
+///
+/// # Safety
+///
+/// `peer_hashes_ptr` must be non-null and valid for `peer_count * 32` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vl_fab16m_hrw_select(
+    locus_id: u32,
+    peer_hashes_ptr: *const u8,
+    peer_count: usize,
+) -> i32 {
+    if locus_id >= FAB16M_ADDRESS_SPACE {
+        return -2;
+    }
+    if peer_hashes_ptr.is_null() || peer_count == 0 || peer_count > (i32::MAX as usize) {
+        return -1;
+    }
+    let Some(total_bytes) = peer_count.checked_mul(32) else {
+        return -1;
+    };
+    if valid_slice_span(peer_hashes_ptr, total_bytes).is_none() {
+        return -1;
+    }
+    let hashes = slice::from_raw_parts(peer_hashes_ptr, total_bytes);
+    match fab16m_hrw_select(locus_id, hashes, peer_count) {
+        Ok(idx) => idx as i32,
+        Err(code) => code,
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -4135,5 +4323,158 @@ mod tests {
         for &x in &[0.0_f64, 1e-15, 1e-6, 0.1, 0.3999, 0.4, 1.0, 512.0, 1e6] {
             assert!((det_ln1p_f64(x) - x.ln_1p()).abs() < 2e-15);
         }
+    }
+
+    #[test]
+    fn test_stage18_fwht_f32_sylvester_roundtrip_and_guards() {
+        // 1. Explicit H_4 verification on a 4x2 matrix
+        let mut m4 = [1.0_f32, -2.0, 3.0, 4.0, -5.0, 6.0, 7.0, -8.0];
+        let orig4 = m4;
+        assert_eq!(unsafe { vl_fwht_f32(m4.as_mut_ptr(), 4, 2, 0) }, 0);
+        // H_4 = [[1,1,1,1],[1,-1,1,-1],[1,1,-1,-1],[1,-1,-1,1]]
+        // col 0: [1, 3, -5, 7] -> [6, -14, 2, 10]
+        // col 1: [-2, 4, 6, -8] -> [0, 8, 4, -20]
+        let expected_h4 = [6.0_f32, 0.0, -14.0, 8.0, 2.0, 4.0, 10.0, -20.0];
+        for (got, exp) in m4.iter().zip(expected_h4.iter()) {
+            assert!((got - exp).abs() < 1e-6);
+        }
+        // Apply H_4 again: H_4 * H_4 = 4 * I_4
+        assert_eq!(unsafe { vl_fwht_f32(m4.as_mut_ptr(), 4, 2, 0) }, 0);
+        for (got, orig) in m4.iter().zip(orig4.iter()) {
+            assert!(((got / 4.0_f32) - orig).abs() < 1e-6);
+        }
+
+        // 2. H_R H_R^T = R I_R round-trip (< 1e-6) on 1x16, 16x128, and 32x256 matrices
+        for &(rows, cols) in &[(1usize, 16usize), (16, 128), (32, 256)] {
+            let n = rows * cols;
+            let mut orig = vec![0.0_f32; n];
+            for i in 0..n {
+                // Deterministic pseudo-random values in [-1.0, 1.0]
+                let z = ((i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 40) as f32;
+                orig[i] = (z / 8388608.0_f32) - 1.0_f32;
+            }
+
+            // Unnormalized round-trip: H_R (H_R X) / R == X
+            let mut buf_unnorm = orig.clone();
+            assert_eq!(unsafe { vl_fwht_f32(buf_unnorm.as_mut_ptr(), rows, cols, 0) }, 0);
+            assert_eq!(unsafe { vl_fwht_f32(buf_unnorm.as_mut_ptr(), rows, cols, 0) }, 0);
+            let inv_r = 1.0_f32 / (rows as f32);
+            let mut max_err_unnorm = 0.0_f32;
+            for (&g, &o) in buf_unnorm.iter().zip(orig.iter()) {
+                let err = (g * inv_r - o).abs();
+                if err > max_err_unnorm {
+                    max_err_unnorm = err;
+                }
+            }
+            assert!(max_err_unnorm < 1e-6, "unnorm round-trip err={max_err_unnorm} for {rows}x{cols}");
+
+            // Orthonormal involution round-trip: (H_R/sqrt(R))^2 X == X & Parseval energy
+            let mut buf_norm = orig.clone();
+            assert_eq!(unsafe { vl_fwht_f32(buf_norm.as_mut_ptr(), rows, cols, 1) }, 0);
+            let e_in: f64 = orig.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let e_mid: f64 = buf_norm.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            assert!(((e_in - e_mid) / e_in.max(1.0)).abs() < 1e-5);
+            assert_eq!(unsafe { vl_fwht_f32(buf_norm.as_mut_ptr(), rows, cols, 1) }, 0);
+            let mut max_err_norm = 0.0_f32;
+            for (&g, &o) in buf_norm.iter().zip(orig.iter()) {
+                let err = (g - o).abs();
+                if err > max_err_norm {
+                    max_err_norm = err;
+                }
+            }
+            assert!(max_err_norm < 1e-6, "norm round-trip err={max_err_norm} for {rows}x{cols}");
+        }
+
+        // 3. Fail-closed validation: invalid dims, null ptr, overflow, bad normalize, atomic NaN rejection
+        let mut dummy = [1.0_f32, 2.0, 3.0, 4.0];
+        assert_eq!(unsafe { vl_fwht_f32(core::ptr::null_mut(), 4, 1, 0) }, -1);
+        assert_eq!(unsafe { vl_fwht_f32(dummy.as_mut_ptr(), 0, 1, 0) }, -1);
+        assert_eq!(unsafe { vl_fwht_f32(dummy.as_mut_ptr(), 3, 1, 0) }, -1);
+        assert_eq!(unsafe { vl_fwht_f32(dummy.as_mut_ptr(), 4, 0, 0) }, -1);
+        assert_eq!(unsafe { vl_fwht_f32(dummy.as_mut_ptr(), 1usize << 30, 1usize << 35, 0) }, -1);
+        assert_eq!(unsafe { vl_fwht_f32(dummy.as_mut_ptr(), 4, 1, 2) }, -2);
+
+        let mut with_nan = [1.0_f32, f32::NAN, 3.0, 4.0];
+        assert_eq!(unsafe { vl_fwht_f32(with_nan.as_mut_ptr(), 4, 1, 1) }, -2);
+        assert_eq!(with_nan[0], 1.0_f32);
+        assert!(with_nan[1].is_nan());
+    }
+
+    #[test]
+    fn test_stage18_fab16m_hrw_select_determinism_and_bounds() {
+        let peer_names = [
+            "peer-alpha-01",
+            "peer-beta-02",
+            "peer-gamma-03",
+            "peer-delta-04",
+            "peer-epsilon-05",
+            "peer-zeta-06",
+            "peer-eta-07",
+            "peer-theta-08",
+        ];
+        let mut packed = Vec::with_capacity(peer_names.len() * 32);
+        let hashes: Vec<[u8; 32]> = peer_names.iter().map(|n| sha256_bytes(n.as_bytes())).collect();
+        for h in &hashes {
+            packed.extend_from_slice(h);
+        }
+
+        // Determinism + exact manual SHA-256 verification across boundary & interior 24-bit loci
+        for &locus in &[0u32, 1, 42, 65535, 8_388_608, 16_777_214, 16_777_215] {
+            let idx1 = unsafe { vl_fab16m_hrw_select(locus, packed.as_ptr(), hashes.len()) };
+            let idx2 = unsafe { vl_fab16m_hrw_select(locus, packed.as_ptr(), hashes.len()) };
+            assert!(idx1 >= 0 && (idx1 as usize) < hashes.len());
+            assert_eq!(idx1, idx2);
+
+            // Reversed peer order MUST select the exact same winning peer hash
+            let mut rev_packed = Vec::with_capacity(packed.len());
+            for h in hashes.iter().rev() {
+                rev_packed.extend_from_slice(h);
+            }
+            let idx_rev = unsafe { vl_fab16m_hrw_select(locus, rev_packed.as_ptr(), hashes.len()) };
+            assert!(idx_rev >= 0);
+            assert_eq!(hashes[idx1 as usize], hashes[hashes.len() - 1 - (idx_rev as usize)]);
+
+            // Manual independent FIPS 180-4 weight check
+            let mut best_i = 0usize;
+            let mut best_w = [0u8; 32];
+            for (i, h) in hashes.iter().enumerate() {
+                let mut msg = Vec::with_capacity(54);
+                msg.extend_from_slice(b"vl.fab16m.hrw.v1\0");
+                msg.extend_from_slice(&locus.to_be_bytes());
+                msg.push(0u8);
+                msg.extend_from_slice(h);
+                let w = sha256_bytes(&msg);
+                if i == 0 || w > best_w {
+                    best_w = w;
+                    best_i = i;
+                }
+            }
+            assert_eq!(idx1 as usize, best_i);
+        }
+
+        // Minimal disruption property: removing 1 of 8 peers remaps only loci owned by that peer (~1/8)
+        let mut remapped = 0usize;
+        let sample_n = 1000u32;
+        for i in 0..sample_n {
+            let locus = (i * 16777) & 0x00FF_FFFF;
+            let w8 = unsafe { vl_fab16m_hrw_select(locus, packed.as_ptr(), 8) };
+            let w7 = unsafe { vl_fab16m_hrw_select(locus, packed.as_ptr(), 7) };
+            if w8 != 7 {
+                assert_eq!(w8, w7, "Non-removed winner must never remap under HRW");
+            } else {
+                remapped += 1;
+            }
+        }
+        assert!(remapped > 60 && remapped < 220, "Unexpected HRW remap count={remapped}");
+
+        // Fail-closed bounds
+        assert_eq!(unsafe { vl_fab16m_hrw_select(16_777_216, packed.as_ptr(), 8) }, -2);
+        assert_eq!(unsafe { vl_fab16m_hrw_select(u32::MAX, packed.as_ptr(), 8) }, -2);
+        assert_eq!(unsafe { vl_fab16m_hrw_select(0, packed.as_ptr(), 0) }, -1);
+        assert_eq!(unsafe { vl_fab16m_hrw_select(0, core::ptr::null(), 8) }, -1);
+        assert_eq!(
+            unsafe { vl_fab16m_hrw_select(0, packed.as_ptr(), (i32::MAX as usize) + 1) },
+            -1
+        );
     }
 }

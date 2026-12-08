@@ -29,6 +29,7 @@ Subcommands:
 - `run`              — Execute a real `.vl` (`VL-Lang`) script bound to session handles and committed idempotently via `OperationLedger`.
 - `audit`            — Independently audit a persistent session directory (SQLite lineage + `FVJR` journal + receipt) or any receipt JSON via `audit.py`/`audit.mjs`.
 - `internet-vi`      — Observe revision-pinned Internet URLs under bounded RAM, optionally train with Stage 15 $H^1$ surgery, query via EG2, and emit `vl.internet-vi.v1`.
+- `bench`            — Run the reproducible live-stack benchmark suite (`VLKC`, Rust FWHT, `PHP(21,20)`, 64q/8q BQP, WAN Relay, Internet-VI) and emit `vl.benchmark-scorecard.v1`.
 """
 
 from __future__ import annotations
@@ -292,6 +293,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=str,
         default=None,
         help="Optional Bearer token for --daemon-url (falls back to VL_DAEMON_TOKEN).",
+    )
+
+    # Stage 18 Reproducible Empirical Benchmark Subcommand (28 existing + 1 new = 29)
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run the live empirical benchmark suite and emit a canonical zero-float vl.benchmark-scorecard.v1 receipt.",
+    )
+    p_bench.add_argument(
+        "--out",
+        type=str,
+        default=None,
+        help="Optional path to write the canonical vl.benchmark-scorecard.v1 receipt JSON.",
+    )
+    p_bench.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Print the formatted Markdown benchmark scorecard table instead of JSON.",
+    )
+    p_bench.add_argument(
+        "--scorecard-id",
+        type=str,
+        default=None,
+        help="Optional explicit scorecard_id.",
     )
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
@@ -1108,6 +1132,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             )
             print(f"vl internet-vi refused: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "bench":
+        _ensure_workspace_root()
+        from vl.bench import format_scorecard_markdown, run_benchmark_suite, verify_benchmark_scorecard
+
+        try:
+            res = run_benchmark_suite(scorecard_id=ns.scorecard_id)
+            ok, errs = verify_benchmark_scorecard(res["receipt"])
+            if not ok:
+                raise ValueError(f"vl.benchmark-scorecard.v1 self-verification failed: {errs}")
+            if ns.out:
+                out_path = Path(ns.out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    json.dumps(res["receipt"], indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+            if ns.markdown:
+                print(format_scorecard_markdown(res["receipt"], res.get("details")))
+            else:
+                _print_json(res)
+            return 0 if res["receipt"]["all_checks_passed"] else 1
+        except Exception as exc:  # noqa: BLE001
+            _print_json(
+                {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "refused": True,
+                    "status": "FAIL",
+                }
+            )
+            print(f"vl bench failed: {exc}", file=sys.stderr)
             return 1
 
     return 2
