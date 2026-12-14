@@ -3004,6 +3004,14 @@ const CAPSULE_ALL = new Set([
   "stream_observer",
   "external_window",
   "procedural_operator",
+  "gtns_container",
+  "vdnat_strand",
+]);
+const CAPSULE_VALID_SEAL_TAGS = new Set([
+  "istar8_2i_u64",
+  "sl2_z32_lane8",
+  "arx_involution_u32x8",
+  "vl_holonomy_envelope_v1",
 ]);
 const CAPSULE_UINT_RE = /^(?:0|[1-9][0-9]{0,20})$/;
 const U64_MAX_BIG = (1n << 64n) - 1n;
@@ -3264,6 +3272,59 @@ export function auditKeyStateCapsule(bundle) {
     reqInt(law.compression_ratio_num, "law.compression_ratio_num", 1);
     reqInt(law.compression_ratio_den, "law.compression_ratio_den", 1);
     reqInt(law.tensor_count, "law.tensor_count", 1);
+  } else if (sub === "vdnat_strand") {
+    if (
+      !hasExactKeysJs(st, ["atp_used", "conflict_h1", "k3_status", "lineage_hi32", "lineage_lo32", "state_digest"]) ||
+      !hasExactKeysJs(law, ["profile", "seal_tag", "strand_length", "strand_sha256"])
+    ) {
+      throw new AuditError("Malformed vdnat_strand capsule state/law");
+    }
+    reqInt(st.atp_used, "state.atp_used", 0);
+    reqInt(st.lineage_hi32, "state.lineage_hi32", 0, 0xffffffff);
+    reqInt(st.lineage_lo32, "state.lineage_lo32", 0, 0xffffffff);
+    if (typeof st.conflict_h1 !== "boolean") throw new AuditError("vdnat_strand state.conflict_h1 must be boolean");
+    if (st.k3_status !== "false" && st.k3_status !== "unknown" && st.k3_status !== "true") {
+      throw new AuditError("vdnat_strand state.k3_status invalid");
+    }
+    if (st.conflict_h1 && st.k3_status !== "unknown") {
+      throw new AuditError("vdnat_strand conflict_h1=true requires k3_status='unknown'");
+    }
+    requireSha256HexJs(st.state_digest, "state.state_digest");
+    if (law.profile !== "A" && law.profile !== "B" && law.profile !== "C") {
+      throw new AuditError("vdnat_strand law.profile must be A|B|C");
+    }
+    if (typeof law.seal_tag !== "string" || !CAPSULE_VALID_SEAL_TAGS.has(law.seal_tag)) {
+      throw new AuditError(`vdnat_strand invalid seal_tag ${law.seal_tag}`);
+    }
+    reqInt(law.strand_length, "law.strand_length", 1);
+    requireSha256HexJs(law.strand_sha256, "law.strand_sha256");
+  } else if (sub === "gtns_container") {
+    if (
+      !hasExactKeysJs(st, ["conflict_h1", "k3_status", "rho_ppm", "state_digest"]) ||
+      !hasExactKeysJs(law, ["codec_profile", "container_version", "five_adic_bucket", "seal_tag", "triple_seal_digest"])
+    ) {
+      throw new AuditError("Malformed gtns_container capsule state/law");
+    }
+    reqInt(st.rho_ppm, "state.rho_ppm", 0);
+    if (typeof st.conflict_h1 !== "boolean") throw new AuditError("gtns_container state.conflict_h1 must be boolean");
+    if (st.k3_status !== "false" && st.k3_status !== "unknown" && st.k3_status !== "true") {
+      throw new AuditError("gtns_container state.k3_status invalid");
+    }
+    if (st.conflict_h1 && st.k3_status !== "unknown") {
+      throw new AuditError("gtns_container conflict_h1=true requires k3_status='unknown'");
+    }
+    requireSha256HexJs(st.state_digest, "state.state_digest");
+    if (typeof law.codec_profile !== "string" || !law.codec_profile.trim()) {
+      throw new AuditError("Invalid gtns_container codec_profile");
+    }
+    if (typeof law.container_version !== "string" || !law.container_version.trim()) {
+      throw new AuditError("Invalid gtns_container container_version");
+    }
+    reqInt(law.five_adic_bucket, "law.five_adic_bucket", 0, 24);
+    if (typeof law.seal_tag !== "string" || !CAPSULE_VALID_SEAL_TAGS.has(law.seal_tag)) {
+      throw new AuditError(`gtns_container invalid seal_tag ${law.seal_tag}`);
+    }
+    requireSha256HexJs(law.triple_seal_digest, "law.triple_seal_digest");
   }
 
   const body = { ...bundle };

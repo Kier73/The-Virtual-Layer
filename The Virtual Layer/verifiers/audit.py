@@ -1720,7 +1720,10 @@ _CAPSULE_JUMPABLE: frozenset[str] = frozenset(
     {"lcg_mod", "cubic_shear_u32", "affine_z32", "gf2_affine", "rv32_block_z32", "rv32_block_gf2"}
 )
 _CAPSULE_ALL: frozenset[str] = _CAPSULE_JUMPABLE | frozenset(
-    {"stream_observer", "external_window", "procedural_operator"}
+    {"stream_observer", "external_window", "procedural_operator", "gtns_container", "vdnat_strand"}
+)
+_CAPSULE_VALID_SEAL_TAGS: frozenset[str] = frozenset(
+    {"istar8_2i_u64", "sl2_z32_lane8", "arx_involution_u32x8", "vl_holonomy_envelope_v1"}
 )
 _CAPSULE_UINT_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,20})\Z")
 
@@ -1971,6 +1974,48 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
         _req_i(law["compression_ratio_num"], "law.compression_ratio_num", 1)
         _req_i(law["compression_ratio_den"], "law.compression_ratio_den", 1)
         _req_i(law["tensor_count"], "law.tensor_count", 1)
+    elif substrate == "vdnat_strand":
+        req_s = {"atp_used", "conflict_h1", "k3_status", "lineage_hi32", "lineage_lo32", "state_digest"}
+        req_l = {"profile", "seal_tag", "strand_length", "strand_sha256"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed vdnat_strand capsule state/law.")
+        _req_i(st["atp_used"], "state.atp_used", 0)
+        _req_i(st["lineage_hi32"], "state.lineage_hi32", 0, 0xFFFF_FFFF)
+        _req_i(st["lineage_lo32"], "state.lineage_lo32", 0, 0xFFFF_FFFF)
+        if type(st["conflict_h1"]) is not bool:
+            raise AuditError("vdnat_strand state.conflict_h1 must be a strict bool.")
+        if st["k3_status"] not in ("false", "unknown", "true"):
+            raise AuditError("vdnat_strand state.k3_status must be 'false'|'unknown'|'true'.")
+        if st["conflict_h1"] and st["k3_status"] != "unknown":
+            raise AuditError("vdnat_strand conflict_h1=True requires k3_status='unknown'.")
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        if law["profile"] not in ("A", "B", "C"):
+            raise AuditError("vdnat_strand law.profile must be 'A'|'B'|'C'.")
+        if law["seal_tag"] not in _CAPSULE_VALID_SEAL_TAGS:
+            raise AuditError(f"vdnat_strand law.seal_tag {law['seal_tag']!r} not in canonical seal tags.")
+        _req_i(law["strand_length"], "law.strand_length", 1)
+        _require_sha256_hex(law["strand_sha256"], "law.strand_sha256")
+    elif substrate == "gtns_container":
+        req_s = {"conflict_h1", "k3_status", "rho_ppm", "state_digest"}
+        req_l = {"codec_profile", "container_version", "five_adic_bucket", "seal_tag", "triple_seal_digest"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed gtns_container capsule state/law.")
+        _req_i(st["rho_ppm"], "state.rho_ppm", 0)
+        if type(st["conflict_h1"]) is not bool:
+            raise AuditError("gtns_container state.conflict_h1 must be a strict bool.")
+        if st["k3_status"] not in ("false", "unknown", "true"):
+            raise AuditError("gtns_container state.k3_status must be 'false'|'unknown'|'true'.")
+        if st["conflict_h1"] and st["k3_status"] != "unknown":
+            raise AuditError("gtns_container conflict_h1=True requires k3_status='unknown'.")
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        if type(law["codec_profile"]) is not str or not law["codec_profile"].strip():
+            raise AuditError("Invalid gtns_container law.codec_profile.")
+        if type(law["container_version"]) is not str or not law["container_version"].strip():
+            raise AuditError("Invalid gtns_container law.container_version.")
+        _req_i(law["five_adic_bucket"], "law.five_adic_bucket", 0, 24)
+        if law["seal_tag"] not in _CAPSULE_VALID_SEAL_TAGS:
+            raise AuditError(f"gtns_container law.seal_tag {law['seal_tag']!r} not in canonical seal tags.")
+        _require_sha256_hex(law["triple_seal_digest"], "law.triple_seal_digest")
 
     body = {k: v for k, v in bundle.items() if k != "capsule_digest"}
     exp_dg = domain_digest("vl.key-state-capsule.v1", body)

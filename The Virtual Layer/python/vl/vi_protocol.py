@@ -641,6 +641,7 @@ class CognitiveSubstrate:
         *,
         claim_digests: Sequence[str] | None = None,
         quarantine_dissenters: bool = True,
+        protect_hypothesis_lane: bool = False,
     ) -> dict[str, Any]:
         r"""Run exact $\mathbb{Q}$ `CellularSheaf` $H^1$ consensus across VI agents' signed claims on `topic`.
 
@@ -725,6 +726,8 @@ class CognitiveSubstrate:
             if not sheaf_res.consistent:
                 for u in active_agents:
                     if f"obs->{u}" in sheaf_res.inconsistent_edge_ids or canonical_val_keys[u] != majority_key:
+                        if protect_hypothesis_lane and latest_by_agent[u].get("lane", "hypothesis") == "hypothesis":
+                            continue
                         newly_quarantined.append(u)
                 newly_quarantined.sort()
 

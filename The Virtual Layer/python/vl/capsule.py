@@ -63,7 +63,29 @@ _JUMPABLE_SUBSTRATES: frozenset[str] = frozenset(
 _ALL_SUBSTRATES: frozenset[str] = _JUMPABLE_SUBSTRATES | frozenset(
     {"stream_observer", "external_window", "procedural_operator", "vdnat_strand", "gtns_container"}
 )
+SEAL_SCHEMA_IDS: dict[str, int] = {
+    "istar8_2i_u64": 1,            # I_star 8-lane packed 7-bit 2I holonomy + sticky TRAP (8 B)
+    "sl2_z32_lane8": 2,            # VLD Genomic-Algebra integrity.py SL_2(Z/2^32Z)^8 (128 B)
+    "arx_involution_u32x8": 3,     # VLD Genomic-Algebra gtn_container.py 8-round ARX involution (32 B)
+    "vl_holonomy_envelope_v1": 4,  # The Virtual Layer canonical domain-separated envelope
+}
+SEAL_SCHEMA_TAGS_BY_ID: dict[int, str] = {v: k for k, v in SEAL_SCHEMA_IDS.items()}
 VALID_HOLONOMY_SEAL_TAGS: frozenset[str] = frozenset({"istar8_2i_u64", "sl2_z32_lane8"})
+ALL_HOLONOMY_SEAL_TAGS: frozenset[str] = frozenset(SEAL_SCHEMA_IDS.keys())
+
+
+def seal_schema_id_for_tag(seal_tag: str) -> int:
+    """Return canonical uint16 seal_schema_id (1..4) for a holonomy seal tag."""
+    if seal_tag not in SEAL_SCHEMA_IDS:
+        raise CapsuleError(f"Unknown holonomy seal_tag {seal_tag!r}; expected one of {sorted(ALL_HOLONOMY_SEAL_TAGS)}.")
+    return SEAL_SCHEMA_IDS[seal_tag]
+
+
+def seal_tag_for_schema_id(schema_id: int) -> str:
+    """Return canonical holonomy seal tag for uint16 seal_schema_id (1..4)."""
+    if isinstance(schema_id, bool) or not isinstance(schema_id, int) or schema_id not in SEAL_SCHEMA_TAGS_BY_ID:
+        raise CapsuleError(f"Invalid uint16 seal_schema_id {schema_id!r}; expected 1..4.")
+    return SEAL_SCHEMA_TAGS_BY_ID[schema_id]
 _MASK32: int = 0xFFFF_FFFF
 _U64_MAX: int = (1 << 64) - 1
 
@@ -412,8 +434,8 @@ def _validate_substrate_state_law(
         _req_hex64(state["state_digest"], "state.state_digest")
         if law["profile"] not in ("A", "B", "C"):
             raise CapsuleError("vdnat_strand law.profile must be 'A'|'B'|'C'.")
-        if law["seal_tag"] not in VALID_HOLONOMY_SEAL_TAGS:
-            raise CapsuleError(f"vdnat_strand law.seal_tag must be in {sorted(VALID_HOLONOMY_SEAL_TAGS)}.")
+        if law["seal_tag"] not in ALL_HOLONOMY_SEAL_TAGS:
+            raise CapsuleError(f"vdnat_strand law.seal_tag must be in {sorted(ALL_HOLONOMY_SEAL_TAGS)}.")
         if _req_safe_int(law["strand_length"], "law.strand_length") <= 0:
             raise CapsuleError("vdnat_strand law.strand_length must be > 0.")
         _req_hex64(law["strand_sha256"], "law.strand_sha256")
@@ -435,8 +457,8 @@ def _validate_substrate_state_law(
         b5 = _req_safe_int(law["five_adic_bucket"], "law.five_adic_bucket")
         if not (0 <= b5 < 25):
             raise CapsuleError("gtns_container law.five_adic_bucket must be in [0, 24].")
-        if law["seal_tag"] not in VALID_HOLONOMY_SEAL_TAGS:
-            raise CapsuleError(f"gtns_container law.seal_tag must be in {sorted(VALID_HOLONOMY_SEAL_TAGS)}.")
+        if law["seal_tag"] not in ALL_HOLONOMY_SEAL_TAGS:
+            raise CapsuleError(f"gtns_container law.seal_tag must be in {sorted(ALL_HOLONOMY_SEAL_TAGS)}.")
         _req_hex64(law["triple_seal_digest"], "law.triple_seal_digest")
 
 

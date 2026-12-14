@@ -912,6 +912,84 @@ def build_binary_increment_anf(width: int) -> tuple[tuple[int, ...], ...]:
     return tuple(rows)
 
 
+def _anf_xor(p: Sequence[int], q: Sequence[int]) -> tuple[int, ...]:
+    acc: set[int] = set(p)
+    for m in q:
+        if m in acc:
+            acc.remove(m)
+        else:
+            acc.add(m)
+    return tuple(sorted(acc))
+
+
+def _anf_mul(p: Sequence[int], q: Sequence[int]) -> tuple[int, ...]:
+    acc: set[int] = set()
+    for m1 in p:
+        for m2 in q:
+            m = m1 | m2
+            if m in acc:
+                acc.remove(m)
+            else:
+                acc.add(m)
+    return tuple(sorted(acc))
+
+
+def build_z2n_affine_anf(width: int, a: int, c: int) -> tuple[tuple[int, ...], ...]:
+    r"""Build exact Boolean ANF of $F(x) = (a \cdot x + c) \bmod 2^n$ via symbolic ripple-carry arithmetic."""
+    if not (2 <= width <= 64):
+        raise ValueError("Require 2 <= width <= 64.")
+    mask_n = (1 << width) - 1
+    a_mod = a & mask_n
+    c_mod = c & mask_n
+    if a_mod == 1 and c_mod == 1:
+        return build_binary_increment_anf(width)
+
+    # Start accumulator with constant c
+    acc: list[tuple[int, ...]] = [((0,) if ((c_mod >> k) & 1) else ()) for k in range(width)]
+
+    # Add shifted copies of x for each set bit of a
+    for shift in range(width):
+        if not ((a_mod >> shift) & 1):
+            continue
+        carry: tuple[int, ...] = ()
+        for k in range(shift, width):
+            xb: tuple[int, ...] = (1 << (k - shift),)
+            ab = acc[k]
+            s1 = _anf_xor(ab, xb)
+            new_sum = _anf_xor(s1, carry)
+            c1 = _anf_mul(ab, xb)
+            c2 = _anf_mul(s1, carry) if carry else ()
+            carry = _anf_xor(c1, c2)
+            acc[k] = new_sum
+    return tuple(_normalize_anf_poly(row, width) for row in acc)
+
+
+def _jump_z2n_affine(state_bits: int, a: int, c: int, steps: int, width: int) -> int:
+    r"""Exact $O(\log t)$ affine jump for $F(x) = (a \cdot x + c) \bmod 2^n$."""
+    mask_n = (1 << width) - 1
+    acc_a = 1
+    acc_c = 0
+    cur_a = a & mask_n
+    cur_c = c & mask_n
+    n = steps
+    while n > 0:
+        if n & 1:
+            acc_a = (cur_a * acc_a) & mask_n
+            acc_c = (cur_a * acc_c + cur_c) & mask_n
+        cur_c = (cur_a * cur_c + cur_c) & mask_n
+        cur_a = (cur_a * cur_a) & mask_n
+        n >>= 1
+    return (acc_a * (state_bits & mask_n) + acc_c) & mask_n
+
+
+def _eval_anf_vector(op_norm: Sequence[Sequence[int]], state_bits: int) -> int:
+    out = 0
+    for k, poly in enumerate(op_norm):
+        if anf_eval(poly, state_bits):
+            out |= 1 << k
+    return out
+
+
 def route_observable_with_representation_revision(
     width: int,
     operator_anf: Sequence[Sequence[int]],
@@ -922,8 +1000,8 @@ def route_observable_with_representation_revision(
     max_pfg_rank: int = 16,
 ) -> dict[str, Any]:
     r"""Attempt `PFG-001` observable polynomial flow within `max_pfg_rank`; if rank budget is refused,
-    check whether `operator_anf` is certified $\mathbb{Z}/2^n\mathbb{Z}$ modular increment ($x \mapsto x + 1 \bmod 2^n$)
-    and revise representation to $O(1)$ modular coordinate arithmetic!"""
+    recover any $\mathbb{Z}/2^n\mathbb{Z}$ affine map $F(x) = (a \cdot x + c) \bmod 2^n$ (Frontier Doc 15 fix)
+    via 2-probe Klimov–Shamir / symbolic carry-chain ANF certification and jump in $O(\log t)$!"""
     try:
         flow = ObservablePolynomialFlow.construct(width, operator_anf, observer_anf, max_rank=max_pfg_rank)
         return {
@@ -936,10 +1014,23 @@ def route_observable_with_representation_revision(
             raise
         op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
         obs_norm = _normalize_anf_poly(observer_anf, width)
+        mask_n = (1 << width) - 1
+        # Fast-path for x + 1 mod 2^n (any width <= 64)
         if op_norm == build_binary_increment_anf(width):
-            mask_n = (1 << width) - 1
             jumped_state = (state_bits + steps) & mask_n
             return {
+                "obstruction_reason": str(exc),
+                "result": anf_eval(obs_norm, jumped_state),
+                "route": "revised-z2n-coordinate-arithmetic",
+            }
+        # General Klimov-Shamir 2-probe Z/2^nZ affine recovery: c = F(0), a = (F(1) - c) mod 2^n
+        c_cand = _eval_anf_vector(op_norm, 0)
+        a_cand = (_eval_anf_vector(op_norm, 1) - c_cand) & mask_n
+        if width <= 16 and op_norm == build_z2n_affine_anf(width, a_cand, c_cand):
+            jumped_state = _jump_z2n_affine(state_bits, a_cand, c_cand, steps, width)
+            return {
+                "affine_a": a_cand,
+                "affine_c": c_cand,
                 "obstruction_reason": str(exc),
                 "result": anf_eval(obs_norm, jumped_state),
                 "route": "revised-z2n-coordinate-arithmetic",

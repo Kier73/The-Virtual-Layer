@@ -69,6 +69,12 @@ from adapters.ecosystem_bridge.triad_hooks import (
     VirtualLayerObserverHook,
     discover_sibling_chat_plugins,
 )
+from adapters.ecosystem_bridge.capstone_pipeline import (
+    CapstoneResult,
+    ScriptedHTTPRangeTransport,
+    build_synthetic_safetensors_blob,
+    run_capstone_pipeline,
+)
 
 __all__ = [
     # R-CPU bridge
@@ -121,4 +127,9 @@ __all__ = [
     "VLDGenomicAlgebraHook",
     "VirtualLayerObserverHook",
     "discover_sibling_chat_plugins",
+    # Minimal Viable Local Capstone Pipeline
+    "CapstoneResult",
+    "ScriptedHTTPRangeTransport",
+    "build_synthetic_safetensors_blob",
+    "run_capstone_pipeline",
 ]

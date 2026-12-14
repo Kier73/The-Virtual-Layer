@@ -79,17 +79,19 @@ def k3_to_wire_str(val: K3) -> str:
 
 
 def k3_from_wire_str(raw: str) -> K3:
-    """Parse canonical wire string (`false`|`unknown`|`true`, case-insensitive) into `K3`."""
+    """Parse canonical wire string (`false`|`unknown`|`true`, plus VLD alias `indeterminate`, case-insensitive) into `K3`."""
     if type(raw) is not str:
         raise ValueError(f"K3 wire string must be str, got {type(raw).__name__}.")
     norm = raw.strip().lower()
     if norm == "false":
         return K3.FALSE
-    if norm == "unknown":
+    if norm in ("unknown", "indeterminate"):
         return K3.UNKNOWN
     if norm == "true":
         return K3.TRUE
-    raise ValueError(f"Invalid K3 wire string {raw!r}; expected 'false', 'unknown', or 'true'.")
+    raise ValueError(
+        f"Invalid K3 wire string {raw!r}; expected 'false', 'unknown' (or 'indeterminate'), or 'true'."
+    )
 
 
 def savce_k3_int_to_vl(code: int) -> K3:
@@ -151,7 +153,7 @@ class OperationalEvidence:
         return k3_to_wire_str(self.to_k3()), self.is_conflict
 
     def join_knowledge(self, other: "OperationalEvidence") -> "OperationalEvidence":
-        """Knowledge-order join $\sqcup_k$: componentwise OR (preserves conflict veto)."""
+        r"""Knowledge-order join $\sqcup_k$: componentwise OR (preserves conflict veto)."""
         return OperationalEvidence(
             supported=self.supported or other.supported,
             refuted=self.refuted or other.refuted,
