@@ -3365,6 +3365,143 @@ def audit_benchmark_scorecard_receipt(bundle: Mapping[str, Any]) -> dict[str, An
     }
 
 
+def audit_bootstrap_manifest_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed standalone verification for Stage 19 `vl.bootstrap-manifest.v1` receipts."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("BootstrapManifest must be a JSON object.")
+    expected_keys = {
+        "active_nucleus",
+        "boot_epoch",
+        "boot_id",
+        "chat_turns_count",
+        "daemon_url",
+        "external_spaces_count",
+        "fleet_wal_entries",
+        "memory_grounds_count",
+        "mesh_registered_nodes",
+        "receipt_digest",
+        "registered_hooks",
+        "resumed",
+        "schema",
+        "substrates_available",
+        "wasm_sha256",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("BootstrapManifest key set mismatch.")
+    if bundle.get("schema") != "vl.bootstrap-manifest.v1":
+        raise AuditError("BootstrapManifest schema must be 'vl.bootstrap-manifest.v1'.")
+
+    boot_id = bundle["boot_id"]
+    if type(boot_id) is not str or not re.fullmatch(r"[A-Za-z0-9._:@/-]{1,128}", boot_id):
+        raise AuditError("BootstrapManifest invalid boot_id.")
+    boot_epoch = _req_stage11_int(bundle["boot_epoch"], "boot_epoch", lo=1)
+    if type(bundle["resumed"]) is not bool:
+        raise AuditError("BootstrapManifest resumed must be a strict bool.")
+    active_nucleus = bundle["active_nucleus"]
+    if active_nucleus not in ("rust_native", "wasm_zero_import", "python_exact"):
+        raise AuditError(f"BootstrapManifest invalid active_nucleus {active_nucleus!r}.")
+    subs = bundle["substrates_available"]
+    if not isinstance(subs, list) or not subs or any(type(s) is not str or not s.strip() for s in subs):
+        raise AuditError("BootstrapManifest substrates_available must be a non-empty list of strings.")
+    wasm_sha = _require_sha256_hex(bundle["wasm_sha256"], "wasm_sha256")
+    if type(bundle["daemon_url"]) is not str:
+        raise AuditError("BootstrapManifest daemon_url must be a string.")
+    for k in (
+        "fleet_wal_entries",
+        "mesh_registered_nodes",
+        "memory_grounds_count",
+        "external_spaces_count",
+        "chat_turns_count",
+    ):
+        _req_stage11_int(bundle[k], k, lo=0)
+    hooks = bundle["registered_hooks"]
+    if not isinstance(hooks, Mapping) or any(type(k) is not str or type(v) is not str for k, v in hooks.items()):
+        raise AuditError("BootstrapManifest registered_hooks must be a string-to-string object.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.bootstrap-manifest.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("BootstrapManifest receipt_digest mismatch.")
+    return {
+        "active_nucleus": active_nucleus,
+        "boot_epoch": boot_epoch,
+        "boot_id": boot_id,
+        "receipt_digest": exp_rdg,
+        "resumed": bundle["resumed"],
+        "status": "PASS",
+        "wasm_sha256": wasm_sha,
+    }
+
+
+def audit_chat_turn_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed standalone verification for Stage 19 `vl.chat-turn.v1` receipts."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("ChatTurnReceipt must be a JSON object.")
+    expected_keys = {
+        "epistemic_status",
+        "execution_receipt_digest",
+        "genomic_bucket_5adic",
+        "genomic_hook",
+        "intent_kind",
+        "observer_hook",
+        "prev_digest",
+        "prompt_sha256",
+        "receipt_digest",
+        "response_sha256",
+        "ribosome_hook",
+        "schema",
+        "session_id",
+        "target_engine",
+        "turn_seq",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("ChatTurnReceipt key set mismatch.")
+    if bundle.get("schema") != "vl.chat-turn.v1":
+        raise AuditError("ChatTurnReceipt schema must be 'vl.chat-turn.v1'.")
+
+    session_id = bundle["session_id"]
+    if type(session_id) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", session_id) or ".." in session_id:
+        raise AuditError("ChatTurnReceipt invalid session_id.")
+    turn_seq = _req_stage11_int(bundle["turn_seq"], "turn_seq", lo=1)
+    for hf in ("prev_digest", "prompt_sha256", "execution_receipt_digest", "response_sha256"):
+        _require_sha256_hex(bundle[hf], hf)
+    intent_kind = bundle["intent_kind"]
+    if intent_kind not in (
+        "vllang_exec",
+        "sequence_navigate",
+        "ca_navigate",
+        "capsule_navigate",
+        "vdna_strand",
+        "genomic_encode",
+        "system_inspect",
+        "nl_observe",
+    ):
+        raise AuditError(f"ChatTurnReceipt invalid intent_kind {intent_kind!r}.")
+    epistemic_status = bundle["epistemic_status"]
+    if epistemic_status not in ("certified_ground", "hypothesis", "refused"):
+        raise AuditError(f"ChatTurnReceipt invalid epistemic_status {epistemic_status!r}.")
+    bucket = _req_stage11_int(bundle["genomic_bucket_5adic"], "genomic_bucket_5adic", lo=0, hi=24)
+    for sf in ("target_engine", "observer_hook", "genomic_hook", "ribosome_hook"):
+        if type(bundle[sf]) is not str or not bundle[sf].strip():
+            raise AuditError(f"ChatTurnReceipt {sf} must be a non-empty string.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.chat-turn.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("ChatTurnReceipt receipt_digest mismatch.")
+    return {
+        "epistemic_status": epistemic_status,
+        "genomic_bucket_5adic": bucket,
+        "intent_kind": intent_kind,
+        "receipt_digest": exp_rdg,
+        "session_id": session_id,
+        "status": "PASS",
+        "turn_seq": turn_seq,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -4320,6 +4457,72 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.benchmark-scorecard.v1 unexpectedly accepted!")
 
+    # Stage 19 selftest: `vl.bootstrap-manifest.v1` & `vl.chat-turn.v1` positive & negative controls
+    stage19_checks = 0
+    zero64 = "0" * 64
+    bm_body: dict[str, Any] = {
+        "active_nucleus": "rust_native",
+        "boot_epoch": 1,
+        "boot_id": "vl-boot-selftest0001",
+        "chat_turns_count": 0,
+        "daemon_url": "http://127.0.0.1:7331",
+        "external_spaces_count": 0,
+        "fleet_wal_entries": 0,
+        "memory_grounds_count": 0,
+        "mesh_registered_nodes": 1,
+        "registered_hooks": {"genomic": "none", "observer": "builtin.observer.v1", "ribosome": "none"},
+        "resumed": False,
+        "schema": "vl.bootstrap-manifest.v1",
+        "substrates_available": ["rust_native", "python_exact"],
+        "wasm_sha256": zero64,
+    }
+    bm_ok = {**bm_body, "receipt_digest": domain_digest("vl.bootstrap-manifest.v1", bm_body)}
+    assert audit_bootstrap_manifest_receipt(bm_ok)["status"] == "PASS"
+    stage19_checks += 1
+    for bad_bm in (
+        {**bm_ok, "boot_epoch": 2},
+        {**bm_body, "boot_epoch": 1.5, "receipt_digest": bm_ok["receipt_digest"]},
+        {**bm_body, "active_nucleus": "unknown_cpu", "receipt_digest": bm_ok["receipt_digest"]},
+    ):
+        try:
+            audit_bootstrap_manifest_receipt(bad_bm)
+        except AuditError:
+            stage19_checks += 1
+        else:
+            raise AuditError("Forged vl.bootstrap-manifest.v1 unexpectedly accepted!")
+
+    ct_body: dict[str, Any] = {
+        "epistemic_status": "certified_ground",
+        "execution_receipt_digest": zero64,
+        "genomic_bucket_5adic": 17,
+        "genomic_hook": "vld-genomic.gtn-v2.2",
+        "intent_kind": "sequence_navigate",
+        "observer_hook": "vl-observer.v0.5",
+        "prev_digest": zero64,
+        "prompt_sha256": zero64,
+        "response_sha256": zero64,
+        "ribosome_hook": "vdna-lang.ribosome-v0.4",
+        "schema": "vl.chat-turn.v1",
+        "session_id": "selftest",
+        "target_engine": "vl.ir.VLRouter",
+        "turn_seq": 1,
+    }
+    ct_ok = {**ct_body, "receipt_digest": domain_digest("vl.chat-turn.v1", ct_body)}
+    assert audit_chat_turn_receipt(ct_ok)["status"] == "PASS"
+    stage19_checks += 1
+    for bad_ct in (
+        {**ct_ok, "turn_seq": 2},
+        {**ct_body, "genomic_bucket_5adic": 25, "receipt_digest": ct_ok["receipt_digest"]},
+        {**ct_body, "genomic_bucket_5adic": 1.5, "receipt_digest": ct_ok["receipt_digest"]},
+        {**ct_body, "epistemic_status": "fitted", "receipt_digest": ct_ok["receipt_digest"]},
+    ):
+        try:
+            audit_chat_turn_receipt(bad_ct)
+        except AuditError:
+            stage19_checks += 1
+        else:
+            raise AuditError("Forged vl.chat-turn.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -4330,6 +4533,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage16_checks": stage16_checks,
         "stage17_checks": stage17_checks,
         "stage18_checks": stage18_checks,
+        "stage19_checks": stage19_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -4356,6 +4560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.obstruction-route.v1",
             "vl.internet-vi.v1",
             "vl.benchmark-scorecard.v1",
+            "vl.bootstrap-manifest.v1",
+            "vl.chat-turn.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -4420,6 +4626,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_internet_vi_receipt(bundle)
         elif schema == "vl.benchmark-scorecard.v1":
             res = audit_benchmark_scorecard_receipt(bundle)
+        elif schema == "vl.bootstrap-manifest.v1":
+            res = audit_bootstrap_manifest_receipt(bundle)
+        elif schema == "vl.chat-turn.v1":
+            res = audit_chat_turn_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

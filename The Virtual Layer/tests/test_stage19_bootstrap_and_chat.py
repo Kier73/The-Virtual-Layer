@@ -272,3 +272,134 @@ def test_cli_boot_once_and_chat_e2e(tmp_path: Path) -> None:
     assert chat_out["epistemic_status"] == EpistemicStatus.CERTIFIED_GROUND.value
     ok_c, errs_c = verify_chat_turn_receipt(chat_out["receipt"])
     assert ok_c, errs_c
+
+
+def test_phase3b_operational_evidence_savce_and_vlmath_bridge() -> None:
+    from adapters.ecosystem_bridge.vlmath_bridge import verify_operational_lts_against_lean
+    from vl.triad import (
+        K3,
+        OperationalEvidence,
+        normalize_k3_and_conflict,
+        savce_k3_int_to_vl,
+        vl_k3_to_savce_int,
+    )
+
+    # Bijection between B^2 and (K3_wire, conflict_h1)
+    states = [OperationalEvidence(s, r) for s in (False, True) for r in (False, True)]
+    wires = [e.to_k3_with_conflict() for e in states]
+    assert len(set(wires)) == 4
+    for e, (k3s, c) in zip(states, wires):
+        assert OperationalEvidence.from_k3_with_conflict(k3s, c) == e
+
+    # SAVCE enum swap protection: SAVCE TRUE=1 <-> vl.triad TRUE=2, SAVCE UNKNOWN=2 <-> vl.triad UNKNOWN=1
+    assert savce_k3_int_to_vl(0) is K3.FALSE
+    assert savce_k3_int_to_vl(1) is K3.TRUE
+    assert savce_k3_int_to_vl(2) is K3.UNKNOWN
+    assert all(savce_k3_int_to_vl(vl_k3_to_savce_int(k)) is k for k in K3)
+    assert normalize_k3_and_conflict(1, from_savce_int=True) == ("true", False)
+    assert normalize_k3_and_conflict("true", conflict_h1=True) == ("unknown", True)
+
+    # Live VL-Math Lean 4 OperationalLogic + OperationalLTS bridge check
+    res = verify_operational_lts_against_lean()
+    assert res.passed, res.errors
+    assert res.checks_passed == res.checks_total == 6
+
+
+def test_phase3b_capsule_vdnat_gtns_envelopes_and_u64_folding() -> None:
+    from vl.capsule import (
+        CapsuleError,
+        KeyStateCapsule,
+        VALID_HOLONOMY_SEAL_TAGS,
+        fold_u64_to_pair,
+        unfold_pair_to_u64,
+    )
+
+    assert VALID_HOLONOMY_SEAL_TAGS == frozenset({"istar8_2i_u64", "sl2_z32_lane8"})
+    big_u64 = (1 << 63) + 0x1234_5678_9ABC_DEF0
+    hi32, lo32 = fold_u64_to_pair(big_u64)
+    assert hi32 < (1 << 32) and lo32 < (1 << 32)
+    assert unfold_pair_to_u64(hi32, lo32) == big_u64
+
+    vdna_cap = KeyStateCapsule.from_vdnat_envelope(
+        capsule_id="cap.vdnat.01",
+        strand_bytes=b"\x1b\xe4\x90\xff",
+        profile="C",
+        atp_used=16,
+        lineage_u64=big_u64,
+        k3_status="true",
+        conflict_h1=False,
+        seal_tag="istar8_2i_u64",
+    )
+    validate_canonical_metadata_v1(vdna_cap.to_dict())
+    assert vdna_cap.substrate == "vdnat_strand"
+    assert unfold_pair_to_u64(vdna_cap.state["lineage_hi32"], vdna_cap.state["lineage_lo32"]) == big_u64
+
+    gtns_cap = KeyStateCapsule.from_gtns_envelope(
+        capsule_id="cap.gtns.01",
+        triple_seal_digest=vdna_cap.capsule_digest,
+        codec_profile="FWHT_Q4G32",
+        container_version="2.2",
+        five_adic_bucket=11,
+        rho_ppm=125,
+        k3_status="true",
+        conflict_h1=False,
+        seal_tag="sl2_z32_lane8",
+    )
+    validate_canonical_metadata_v1(gtns_cap.to_dict())
+    assert gtns_cap.substrate == "gtns_container"
+    assert gtns_cap.law["seal_tag"] == "sl2_z32_lane8"
+
+    with pytest.raises(CapsuleError):
+        KeyStateCapsule.from_gtns_envelope(
+            capsule_id="cap.gtns.bad",
+            triple_seal_digest=vdna_cap.capsule_digest,
+            seal_tag="ambiguous_tag",
+        )
+
+
+def test_phase3b_auto_discovered_triad_hooks_and_standalone_auditors(tmp_path: Path) -> None:
+    data_dir = tmp_path / "vl_phase3b"
+    with VirtualLayerBootstrap(data_dir, start_http=False, auto_discover_hooks=True) as boot:
+        manifest = boot.status()["manifest"]
+        hooks = manifest["registered_hooks"]
+        assert hooks["observer"].startswith("vl-observer.")
+        assert hooks["genomic"].startswith("vld-genomic.")
+        assert hooks["ribosome"].startswith("vdna-lang.")
+
+        g_turn = boot.chat("genomic: encode algebraic manifold", session_id="triad")
+        assert g_turn["epistemic_status"] == EpistemicStatus.CERTIFIED_GROUND.value
+        assert g_turn["execution"]["genomic_result"]["seal_tag"] == "sl2_z32_lane8"
+
+        v_turn = boot.chat("vdna: ACGTACGTACGTACGT profile C", session_id="triad")
+        assert v_turn["epistemic_status"] == EpistemicStatus.CERTIFIED_GROUND.value
+        assert v_turn["execution"]["ribosome_result"]["seal_tag"] == "istar8_2i_u64"
+        assert v_turn["execution"]["ribosome_result"]["atp_used"] == 16
+
+        # Invalid non-quad strand must fail closed (REFUSED)
+        bad_turn = boot.chat("vdna: XYZINVALID", session_id="triad")
+        assert bad_turn["epistemic_status"] == EpistemicStatus.REFUSED.value
+
+        # Verify emitted manifests & chat receipts with BOTH standalone zero-import auditors!
+        bm_path = tmp_path / "manifest.json"
+        ct_path = tmp_path / "chat_turn.json"
+        bm_path.write_text(json.dumps(boot.status()["manifest"], sort_keys=True), encoding="utf-8")
+        ct_path.write_text(json.dumps(v_turn["receipt"], sort_keys=True), encoding="utf-8")
+
+        for bundle_path in (bm_path, ct_path):
+            p_py = subprocess.run(
+                [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(bundle_path)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert p_py.returncode == 0, p_py.stderr
+            assert json.loads(p_py.stdout)["status"] == "PASS"
+
+            p_js = subprocess.run(
+                ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(bundle_path)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert p_js.returncode == 0, p_js.stderr
+            assert json.loads(p_js.stdout)["status"] == "PASS"

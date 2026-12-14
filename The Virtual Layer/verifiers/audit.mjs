@@ -1874,6 +1874,82 @@ export function runSelftest(vectorsPath = null) {
     stage18Checks++;
   }
 
+  // Stage 19 selftest: vl.bootstrap-manifest.v1 & vl.chat-turn.v1
+  let stage19Checks = 0;
+  const zero64s19 = "0".repeat(64);
+  const bmBody = {
+    active_nucleus: "rust_native",
+    boot_epoch: 1,
+    boot_id: "vl-boot-selftest0001",
+    chat_turns_count: 0,
+    daemon_url: "http://127.0.0.1:7331",
+    external_spaces_count: 0,
+    fleet_wal_entries: 0,
+    memory_grounds_count: 0,
+    mesh_registered_nodes: 1,
+    registered_hooks: { genomic: "none", observer: "builtin.observer.v1", ribosome: "none" },
+    resumed: false,
+    schema: "vl.bootstrap-manifest.v1",
+    substrates_available: ["rust_native", "python_exact"],
+    wasm_sha256: zero64s19,
+  };
+  const bmOk = { ...bmBody, receipt_digest: domainDigest("vl.bootstrap-manifest.v1", bmBody) };
+  if (auditBootstrapManifestReceipt(bmOk).status !== "PASS") {
+    throw new AuditError("Valid vl.bootstrap-manifest.v1 failed selftest");
+  }
+  stage19Checks++;
+  for (const badBm of [
+    { ...bmOk, boot_epoch: 2 },
+    { ...bmBody, boot_epoch: 1.5, receipt_digest: bmOk.receipt_digest },
+    { ...bmBody, active_nucleus: "unknown_cpu", receipt_digest: bmOk.receipt_digest },
+  ]) {
+    let rejected = false;
+    try {
+      auditBootstrapManifestReceipt(badBm);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.bootstrap-manifest.v1 unexpectedly accepted");
+    stage19Checks++;
+  }
+
+  const ctBody = {
+    epistemic_status: "certified_ground",
+    execution_receipt_digest: zero64s19,
+    genomic_bucket_5adic: 17,
+    genomic_hook: "vld-genomic.gtn-v2.2",
+    intent_kind: "sequence_navigate",
+    observer_hook: "vl-observer.v0.5",
+    prev_digest: zero64s19,
+    prompt_sha256: zero64s19,
+    response_sha256: zero64s19,
+    ribosome_hook: "vdna-lang.ribosome-v0.4",
+    schema: "vl.chat-turn.v1",
+    session_id: "selftest",
+    target_engine: "vl.ir.VLRouter",
+    turn_seq: 1,
+  };
+  const ctOk = { ...ctBody, receipt_digest: domainDigest("vl.chat-turn.v1", ctBody) };
+  if (auditChatTurnReceipt(ctOk).status !== "PASS") {
+    throw new AuditError("Valid vl.chat-turn.v1 failed selftest");
+  }
+  stage19Checks++;
+  for (const badCt of [
+    { ...ctOk, turn_seq: 2 },
+    { ...ctBody, genomic_bucket_5adic: 25, receipt_digest: ctOk.receipt_digest },
+    { ...ctBody, genomic_bucket_5adic: 1.5, receipt_digest: ctOk.receipt_digest },
+    { ...ctBody, epistemic_status: "fitted", receipt_digest: ctOk.receipt_digest },
+  ]) {
+    let rejected = false;
+    try {
+      auditChatTurnReceipt(badCt);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.chat-turn.v1 unexpectedly accepted");
+    stage19Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -1885,6 +1961,7 @@ export function runSelftest(vectorsPath = null) {
     stage16_checks: stage16Checks,
     stage17_checks: stage17Checks,
     stage18_checks: stage18Checks,
+    stage19_checks: stage19Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -4649,6 +4726,186 @@ export function auditBenchmarkScorecardReceipt(bundle) {
   };
 }
 
+export function auditBootstrapManifestReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("BootstrapManifest must be a JSON object");
+  }
+  const expectedKeys = [
+    "active_nucleus",
+    "boot_epoch",
+    "boot_id",
+    "chat_turns_count",
+    "daemon_url",
+    "external_spaces_count",
+    "fleet_wal_entries",
+    "memory_grounds_count",
+    "mesh_registered_nodes",
+    "receipt_digest",
+    "registered_hooks",
+    "resumed",
+    "schema",
+    "substrates_available",
+    "wasm_sha256",
+  ];
+  const actualKeys = Object.keys(bundle).sort();
+  if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
+    throw new AuditError("BootstrapManifest key set mismatch");
+  }
+  if (bundle.schema !== "vl.bootstrap-manifest.v1") {
+    throw new AuditError("BootstrapManifest schema must be vl.bootstrap-manifest.v1");
+  }
+  if (typeof bundle.boot_id !== "string" || !/^[A-Za-z0-9._:@/-]{1,128}$/.test(bundle.boot_id)) {
+    throw new AuditError("BootstrapManifest invalid boot_id");
+  }
+  if (!Number.isSafeInteger(bundle.boot_epoch) || bundle.boot_epoch < 1) {
+    throw new AuditError("BootstrapManifest boot_epoch must be safe integer >= 1");
+  }
+  if (typeof bundle.resumed !== "boolean") {
+    throw new AuditError("BootstrapManifest resumed must be boolean");
+  }
+  if (!["rust_native", "wasm_zero_import", "python_exact"].includes(bundle.active_nucleus)) {
+    throw new AuditError(`BootstrapManifest invalid active_nucleus: ${bundle.active_nucleus}`);
+  }
+  if (
+    !Array.isArray(bundle.substrates_available) ||
+    bundle.substrates_available.length === 0 ||
+    bundle.substrates_available.some((s) => typeof s !== "string" || !s.trim())
+  ) {
+    throw new AuditError("BootstrapManifest substrates_available must be non-empty string array");
+  }
+  if (typeof bundle.wasm_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(bundle.wasm_sha256)) {
+    throw new AuditError("BootstrapManifest invalid wasm_sha256");
+  }
+  if (typeof bundle.daemon_url !== "string") {
+    throw new AuditError("BootstrapManifest daemon_url must be string");
+  }
+  for (const k of [
+    "fleet_wal_entries",
+    "mesh_registered_nodes",
+    "memory_grounds_count",
+    "external_spaces_count",
+    "chat_turns_count",
+  ]) {
+    if (!Number.isSafeInteger(bundle[k]) || bundle[k] < 0) {
+      throw new AuditError(`BootstrapManifest ${k} must be non-negative safe integer`);
+    }
+  }
+  if (
+    !bundle.registered_hooks ||
+    typeof bundle.registered_hooks !== "object" ||
+    Array.isArray(bundle.registered_hooks) ||
+    Object.entries(bundle.registered_hooks).some(([k, v]) => typeof k !== "string" || typeof v !== "string")
+  ) {
+    throw new AuditError("BootstrapManifest registered_hooks must be string-to-string object");
+  }
+  if (typeof bundle.receipt_digest !== "string" || !/^[0-9a-f]{64}$/.test(bundle.receipt_digest)) {
+    throw new AuditError("BootstrapManifest invalid receipt_digest");
+  }
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.bootstrap-manifest.v1", body);
+  if (bundle.receipt_digest !== expRdg) {
+    throw new AuditError("BootstrapManifest receipt_digest mismatch");
+  }
+  return {
+    active_nucleus: bundle.active_nucleus,
+    boot_epoch: bundle.boot_epoch,
+    boot_id: bundle.boot_id,
+    receipt_digest: expRdg,
+    resumed: bundle.resumed,
+    status: "PASS",
+    wasm_sha256: bundle.wasm_sha256,
+  };
+}
+
+export function auditChatTurnReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("ChatTurnReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "epistemic_status",
+    "execution_receipt_digest",
+    "genomic_bucket_5adic",
+    "genomic_hook",
+    "intent_kind",
+    "observer_hook",
+    "prev_digest",
+    "prompt_sha256",
+    "receipt_digest",
+    "response_sha256",
+    "ribosome_hook",
+    "schema",
+    "session_id",
+    "target_engine",
+    "turn_seq",
+  ];
+  const actualKeys = Object.keys(bundle).sort();
+  if (actualKeys.length !== expectedKeys.length || actualKeys.some((k, i) => k !== expectedKeys[i])) {
+    throw new AuditError("ChatTurnReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.chat-turn.v1") {
+    throw new AuditError("ChatTurnReceipt schema must be vl.chat-turn.v1");
+  }
+  if (
+    typeof bundle.session_id !== "string" ||
+    !/^[A-Za-z0-9._-]{1,64}$/.test(bundle.session_id) ||
+    bundle.session_id.includes("..")
+  ) {
+    throw new AuditError("ChatTurnReceipt invalid session_id");
+  }
+  if (!Number.isSafeInteger(bundle.turn_seq) || bundle.turn_seq < 1) {
+    throw new AuditError("ChatTurnReceipt turn_seq must be safe integer >= 1");
+  }
+  for (const hf of ["prev_digest", "prompt_sha256", "execution_receipt_digest", "response_sha256", "receipt_digest"]) {
+    if (typeof bundle[hf] !== "string" || !/^[0-9a-f]{64}$/.test(bundle[hf])) {
+      throw new AuditError(`ChatTurnReceipt invalid ${hf}`);
+    }
+  }
+  const validIntents = [
+    "vllang_exec",
+    "sequence_navigate",
+    "ca_navigate",
+    "capsule_navigate",
+    "vdna_strand",
+    "genomic_encode",
+    "system_inspect",
+    "nl_observe",
+  ];
+  if (!validIntents.includes(bundle.intent_kind)) {
+    throw new AuditError(`ChatTurnReceipt invalid intent_kind: ${bundle.intent_kind}`);
+  }
+  if (!["certified_ground", "hypothesis", "refused"].includes(bundle.epistemic_status)) {
+    throw new AuditError(`ChatTurnReceipt invalid epistemic_status: ${bundle.epistemic_status}`);
+  }
+  if (
+    !Number.isSafeInteger(bundle.genomic_bucket_5adic) ||
+    bundle.genomic_bucket_5adic < 0 ||
+    bundle.genomic_bucket_5adic > 24
+  ) {
+    throw new AuditError("ChatTurnReceipt genomic_bucket_5adic must be integer in [0, 24]");
+  }
+  for (const sf of ["target_engine", "observer_hook", "genomic_hook", "ribosome_hook"]) {
+    if (typeof bundle[sf] !== "string" || !bundle[sf].trim()) {
+      throw new AuditError(`ChatTurnReceipt ${sf} must be non-empty string`);
+    }
+  }
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.chat-turn.v1", body);
+  if (bundle.receipt_digest !== expRdg) {
+    throw new AuditError("ChatTurnReceipt receipt_digest mismatch");
+  }
+  return {
+    epistemic_status: bundle.epistemic_status,
+    genomic_bucket_5adic: bundle.genomic_bucket_5adic,
+    intent_kind: bundle.intent_kind,
+    receipt_digest: expRdg,
+    session_id: bundle.session_id,
+    status: "PASS",
+    turn_seq: bundle.turn_seq,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -4701,6 +4958,10 @@ export function auditAnyBundle(bundle) {
       return auditInternetViReceipt(bundle);
     case "vl.benchmark-scorecard.v1":
       return auditBenchmarkScorecardReceipt(bundle);
+    case "vl.bootstrap-manifest.v1":
+      return auditBootstrapManifestReceipt(bundle);
+    case "vl.chat-turn.v1":
+      return auditChatTurnReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -4733,7 +4994,9 @@ if (isMain) {
       (bundle.schema === "vl.workbench-session.v1" ||
         bundle.schema === "vl.obstruction-route.v1" ||
         bundle.schema === "vl.internet-vi.v1" ||
-        bundle.schema === "vl.benchmark-scorecard.v1")
+        bundle.schema === "vl.benchmark-scorecard.v1" ||
+        bundle.schema === "vl.bootstrap-manifest.v1" ||
+        bundle.schema === "vl.chat-turn.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

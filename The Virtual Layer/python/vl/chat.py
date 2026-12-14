@@ -45,7 +45,7 @@ from vl.canonical import (
     sha256_hex,
     validate_canonical_metadata_v1,
 )
-from vl.triad import EpistemicStatus
+from vl.triad import EpistemicStatus, normalize_k3_and_conflict
 
 CHAT_TURN_SCHEMA: str = "vl.chat-turn.v1"
 CHAT_TURN_REQUIRED_KEYS: frozenset[str] = frozenset(
@@ -720,17 +720,20 @@ class ConversationalPlane:
                     )
                 )
                 out_dg = rib_out.get("output_digest")
-                k3 = str(rib_out.get("k3_status", "TRUE")).upper()
-                if _is_hex64(out_dg) and k3 == "TRUE":
-                    exec_receipt_digest = out_dg
-                    epistemic_status = EpistemicStatus.CERTIFIED_GROUND.value
-                elif k3 == "FALSE":
+                k3_norm, conflict_h1 = normalize_k3_and_conflict(
+                    rib_out.get("k3_status", "true"),
+                    conflict_h1=bool(rib_out.get("conflict_h1", False)),
+                )
+                if conflict_h1 or k3_norm == "false":
                     epistemic_status = EpistemicStatus.REFUSED.value
                     exec_receipt_digest = out_dg if _is_hex64(out_dg) else GENESIS_DIGEST
-                execution_detail = {"ribosome_result": rib_out}
+                elif _is_hex64(out_dg) and k3_norm == "true":
+                    exec_receipt_digest = out_dg
+                    epistemic_status = EpistemicStatus.CERTIFIED_GROUND.value
+                execution_detail = {"conflict_h1": conflict_h1, "k3_status": k3_norm, "ribosome_result": rib_out}
                 response_text = (
                     f"Executed vDNA strand via {rib.hook_id} (profile={intent.payload.get('profile', 'C')}, "
-                    f"k3={k3}, atp_used={rib_out.get('atp_used', 0)})."
+                    f"k3={k3_norm}, conflict_h1={conflict_h1}, atp_used={rib_out.get('atp_used', 0)})."
                 )
 
         elif intent.intent_kind == "genomic_encode":
@@ -753,17 +756,20 @@ class ConversationalPlane:
                     )
                 )
                 seal_dg = gen_out.get("triple_seal_digest") or gen_out.get("vector_digest")
-                k3 = str(gen_out.get("k3_status", "TRUE")).upper()
-                if _is_hex64(seal_dg) and k3 == "TRUE":
-                    exec_receipt_digest = seal_dg
-                    epistemic_status = EpistemicStatus.CERTIFIED_GROUND.value
-                elif k3 == "FALSE":
+                k3_norm, conflict_h1 = normalize_k3_and_conflict(
+                    gen_out.get("k3_status", "true"),
+                    conflict_h1=bool(gen_out.get("conflict_h1", False)),
+                )
+                if conflict_h1 or k3_norm == "false":
                     epistemic_status = EpistemicStatus.REFUSED.value
                     exec_receipt_digest = seal_dg if _is_hex64(seal_dg) else GENESIS_DIGEST
-                execution_detail = {"genomic_result": gen_out}
+                elif _is_hex64(seal_dg) and k3_norm == "true":
+                    exec_receipt_digest = seal_dg
+                    epistemic_status = EpistemicStatus.CERTIFIED_GROUND.value
+                execution_detail = {"conflict_h1": conflict_h1, "genomic_result": gen_out, "k3_status": k3_norm}
                 response_text = (
                     f"Encoded genomic state via {gen.hook_id} (5-adic bucket={bucket_5adic}, "
-                    f"rho_ppm={gen_out.get('rho_ppm', 0)}, k3={k3})."
+                    f"rho_ppm={gen_out.get('rho_ppm', 0)}, k3={k3_norm}, conflict_h1={conflict_h1})."
                 )
 
         elif intent.intent_kind == "system_inspect":

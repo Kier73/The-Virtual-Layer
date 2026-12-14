@@ -59,8 +59,15 @@ from adapters.ecosystem_bridge.vlmath_bridge import (
     verify_adaptive_routing_against_lean,
     verify_finite_affine_packet_lean,
     verify_observation_continuity_against_lean,
+    verify_operational_lts_against_lean,
     verify_vl_binary_affine_packet_against_lean,
     vlmath_runtime_info,
+)
+from adapters.ecosystem_bridge.triad_hooks import (
+    VDNALangRibosomeHook,
+    VLDGenomicAlgebraHook,
+    VirtualLayerObserverHook,
+    discover_sibling_chat_plugins,
 )
 
 __all__ = [
@@ -106,6 +113,12 @@ __all__ = [
     "verify_adaptive_routing_against_lean",
     "verify_finite_affine_packet_lean",
     "verify_observation_continuity_against_lean",
+    "verify_operational_lts_against_lean",
     "verify_vl_binary_affine_packet_against_lean",
     "vlmath_runtime_info",
+    # Triad NL/Genomic/vDNA hooks
+    "VDNALangRibosomeHook",
+    "VLDGenomicAlgebraHook",
+    "VirtualLayerObserverHook",
+    "discover_sibling_chat_plugins",
 ]

@@ -61,10 +61,32 @@ _JUMPABLE_SUBSTRATES: frozenset[str] = frozenset(
     }
 )
 _ALL_SUBSTRATES: frozenset[str] = _JUMPABLE_SUBSTRATES | frozenset(
-    {"stream_observer", "external_window", "procedural_operator"}
+    {"stream_observer", "external_window", "procedural_operator", "vdnat_strand", "gtns_container"}
 )
+VALID_HOLONOMY_SEAL_TAGS: frozenset[str] = frozenset({"istar8_2i_u64", "sl2_z32_lane8"})
 _MASK32: int = 0xFFFF_FFFF
 _U64_MAX: int = (1 << 64) - 1
+
+
+def fold_u64_to_pair(val: int) -> tuple[int, int]:
+    """Fold an unsigned 64-bit integer into a JS/JSON-safe `(hi32, lo32)` pair (both `< 2^32 < 2^53`)."""
+    if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= _U64_MAX):
+        raise CapsuleError(f"Expected u64 integer in [0, 2^64-1], got {val!r}.")
+    return (val >> 32) & _MASK32, val & _MASK32
+
+
+def unfold_pair_to_u64(hi32: int, lo32: int) -> int:
+    """Losslessly unfold a `(hi32, lo32)` safe-integer pair back into an unsigned 64-bit integer."""
+    if (
+        isinstance(hi32, bool)
+        or isinstance(lo32, bool)
+        or not isinstance(hi32, int)
+        or not isinstance(lo32, int)
+        or not (0 <= hi32 <= _MASK32)
+        or not (0 <= lo32 <= _MASK32)
+    ):
+        raise CapsuleError(f"Invalid (hi32, lo32) pair: ({hi32!r}, {lo32!r}).")
+    return (hi32 << 32) | lo32
 
 
 class CapsuleError(ValueError):
@@ -376,6 +398,46 @@ def _validate_substrate_state_law(
         tc = _req_safe_int(law["tensor_count"], "law.tensor_count")
         if num <= 0 or den <= 0 or tc <= 0:
             raise CapsuleError("procedural_operator compression ratio and tensor_count must be > 0.")
+    elif substrate == "vdnat_strand":
+        req_s = {"atp_used", "conflict_h1", "k3_status", "lineage_hi32", "lineage_lo32", "state_digest"}
+        req_l = {"profile", "seal_tag", "strand_length", "strand_sha256"}
+        if set(state.keys()) != req_s or set(law.keys()) != req_l:
+            raise CapsuleError("Malformed vdnat_strand state or law keys.")
+        _req_safe_int(state["atp_used"], "state.atp_used")
+        unfold_pair_to_u64(state["lineage_hi32"], state["lineage_lo32"])
+        if type(state["conflict_h1"]) is not bool:
+            raise CapsuleError("vdnat_strand state.conflict_h1 must be a strict bool.")
+        if state["k3_status"] not in ("false", "unknown", "true"):
+            raise CapsuleError("vdnat_strand state.k3_status must be 'false'|'unknown'|'true'.")
+        _req_hex64(state["state_digest"], "state.state_digest")
+        if law["profile"] not in ("A", "B", "C"):
+            raise CapsuleError("vdnat_strand law.profile must be 'A'|'B'|'C'.")
+        if law["seal_tag"] not in VALID_HOLONOMY_SEAL_TAGS:
+            raise CapsuleError(f"vdnat_strand law.seal_tag must be in {sorted(VALID_HOLONOMY_SEAL_TAGS)}.")
+        if _req_safe_int(law["strand_length"], "law.strand_length") <= 0:
+            raise CapsuleError("vdnat_strand law.strand_length must be > 0.")
+        _req_hex64(law["strand_sha256"], "law.strand_sha256")
+    elif substrate == "gtns_container":
+        req_s = {"conflict_h1", "k3_status", "rho_ppm", "state_digest"}
+        req_l = {"codec_profile", "container_version", "five_adic_bucket", "seal_tag", "triple_seal_digest"}
+        if set(state.keys()) != req_s or set(law.keys()) != req_l:
+            raise CapsuleError("Malformed gtns_container state or law keys.")
+        _req_safe_int(state["rho_ppm"], "state.rho_ppm")
+        if type(state["conflict_h1"]) is not bool:
+            raise CapsuleError("gtns_container state.conflict_h1 must be a strict bool.")
+        if state["k3_status"] not in ("false", "unknown", "true"):
+            raise CapsuleError("gtns_container state.k3_status must be 'false'|'unknown'|'true'.")
+        _req_hex64(state["state_digest"], "state.state_digest")
+        if type(law["codec_profile"]) is not str or not law["codec_profile"].strip():
+            raise CapsuleError("gtns_container law.codec_profile must be a non-empty string.")
+        if type(law["container_version"]) is not str or not law["container_version"].strip():
+            raise CapsuleError("gtns_container law.container_version must be a non-empty string.")
+        b5 = _req_safe_int(law["five_adic_bucket"], "law.five_adic_bucket")
+        if not (0 <= b5 < 25):
+            raise CapsuleError("gtns_container law.five_adic_bucket must be in [0, 24].")
+        if law["seal_tag"] not in VALID_HOLONOMY_SEAL_TAGS:
+            raise CapsuleError(f"gtns_container law.seal_tag must be in {sorted(VALID_HOLONOMY_SEAL_TAGS)}.")
+        _req_hex64(law["triple_seal_digest"], "law.triple_seal_digest")
 
 
 def _validate_observable_time(ot: Mapping[str, Any]) -> dict[str, Any]:
@@ -854,6 +916,108 @@ class KeyStateCapsule:
             local_memory_budget=LocalMemoryBudget(
                 max_local_bytes=max(max_local_bytes, proc_bytes),
                 resident_bytes=proc_bytes,
+            ),
+            parent_capsule_digest=parent_capsule_digest,
+        )
+
+    @classmethod
+    def from_vdnat_envelope(
+        cls,
+        *,
+        capsule_id: str,
+        strand_bytes: bytes,
+        profile: str = "C",
+        atp_used: int = 0,
+        lineage_u64: int = 0,
+        k3_status: str = "true",
+        conflict_h1: bool = False,
+        seal_tag: str = "istar8_2i_u64",
+        state_digest: str | None = None,
+        clock_id: str = "obs.vdna",
+        intention_scope: str = "vdna:ribosome-strand",
+        max_local_bytes: int = 65_536,
+        parent_capsule_digest: str | None = None,
+    ) -> KeyStateCapsule:
+        if not isinstance(strand_bytes, (bytes, bytearray)) or len(strand_bytes) == 0:
+            raise CapsuleError("strand_bytes must be non-empty bytes.")
+        hi32, lo32 = fold_u64_to_pair(lineage_u64)
+        s_sha = sha256_hex(bytes(strand_bytes))
+        st_dg = state_digest if state_digest is not None else sha256_hex(f"{s_sha}:{profile}:{atp_used}".encode())
+        return cls(
+            capsule_id=capsule_id,
+            substrate="vdnat_strand",
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            observable_time={"clock_id": clock_id, "origin": 0, "stride": 1, "tick": atp_used},
+            intention_scope=intention_scope,
+            state={
+                "atp_used": atp_used,
+                "conflict_h1": conflict_h1,
+                "k3_status": k3_status,
+                "lineage_hi32": hi32,
+                "lineage_lo32": lo32,
+                "state_digest": st_dg,
+            },
+            law={
+                "profile": profile,
+                "seal_tag": seal_tag,
+                "strand_length": len(strand_bytes),
+                "strand_sha256": s_sha,
+            },
+            external_anchors=(),
+            local_memory_budget=LocalMemoryBudget(
+                max_local_bytes=max(max_local_bytes, len(strand_bytes)),
+                resident_bytes=len(strand_bytes),
+            ),
+            parent_capsule_digest=parent_capsule_digest,
+        )
+
+    @classmethod
+    def from_gtns_envelope(
+        cls,
+        *,
+        capsule_id: str,
+        triple_seal_digest: str,
+        codec_profile: str = "FWHT_Q4G32",
+        container_version: str = "2.2",
+        five_adic_bucket: int = 0,
+        rho_ppm: int = 0,
+        k3_status: str = "true",
+        conflict_h1: bool = False,
+        seal_tag: str = "sl2_z32_lane8",
+        state_digest: str | None = None,
+        resident_bytes: int = 4096,
+        max_local_bytes: int = 65_536,
+        clock_id: str = "obs.gtns",
+        intention_scope: str = "genomic:gtn-container",
+        parent_capsule_digest: str | None = None,
+    ) -> KeyStateCapsule:
+        _req_hex64(triple_seal_digest, "triple_seal_digest")
+        st_dg = state_digest if state_digest is not None else sha256_hex(
+            f"{triple_seal_digest}:{codec_profile}:{five_adic_bucket}".encode()
+        )
+        return cls(
+            capsule_id=capsule_id,
+            substrate="gtns_container",
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            observable_time={"clock_id": clock_id, "origin": 0, "stride": 1, "tick": five_adic_bucket},
+            intention_scope=intention_scope,
+            state={
+                "conflict_h1": conflict_h1,
+                "k3_status": k3_status,
+                "rho_ppm": rho_ppm,
+                "state_digest": st_dg,
+            },
+            law={
+                "codec_profile": codec_profile,
+                "container_version": container_version,
+                "five_adic_bucket": five_adic_bucket,
+                "seal_tag": seal_tag,
+                "triple_seal_digest": triple_seal_digest,
+            },
+            external_anchors=(),
+            local_memory_budget=LocalMemoryBudget(
+                max_local_bytes=max(max_local_bytes, resident_bytes),
+                resident_bytes=resident_bytes,
             ),
             parent_capsule_digest=parent_capsule_digest,
         )

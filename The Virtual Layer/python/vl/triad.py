@@ -64,6 +64,132 @@ class K3(IntEnum):
         return K3.UNKNOWN
 
 
+VALID_K3_WIRE_STRINGS: frozenset[str] = frozenset({"false", "unknown", "true"})
+
+
+def k3_to_wire_str(val: K3) -> str:
+    """Canonical lowercase wire string for K3 (`false`|`unknown`|`true`), immune to C/Python enum swaps."""
+    if val is K3.FALSE:
+        return "false"
+    if val is K3.UNKNOWN:
+        return "unknown"
+    if val is K3.TRUE:
+        return "true"
+    raise ValueError(f"Invalid K3 value: {val!r}")
+
+
+def k3_from_wire_str(raw: str) -> K3:
+    """Parse canonical wire string (`false`|`unknown`|`true`, case-insensitive) into `K3`."""
+    if type(raw) is not str:
+        raise ValueError(f"K3 wire string must be str, got {type(raw).__name__}.")
+    norm = raw.strip().lower()
+    if norm == "false":
+        return K3.FALSE
+    if norm == "unknown":
+        return K3.UNKNOWN
+    if norm == "true":
+        return K3.TRUE
+    raise ValueError(f"Invalid K3 wire string {raw!r}; expected 'false', 'unknown', or 'true'.")
+
+
+def savce_k3_int_to_vl(code: int) -> K3:
+    """Convert SAVCE C11 `savce_k3_t` (`FALSE=0, TRUE=1, UNKNOWN=2`) to `vl.triad.K3`
+    (`FALSE=0, UNKNOWN=1, TRUE=2`) without swapping TRUE <-> UNKNOWN."""
+    if isinstance(code, bool) or not isinstance(code, int):
+        raise ValueError(f"SAVCE K3 code must be int (0|1|2), got {code!r}.")
+    if code == 0:
+        return K3.FALSE
+    if code == 1:
+        return K3.TRUE
+    if code == 2:
+        return K3.UNKNOWN
+    raise ValueError(f"Invalid SAVCE K3 code {code!r}; expected 0 (FALSE), 1 (TRUE), or 2 (UNKNOWN).")
+
+
+def vl_k3_to_savce_int(val: K3) -> int:
+    """Convert `vl.triad.K3` (`FALSE=0, UNKNOWN=1, TRUE=2`) to SAVCE `savce_k3_t` (`FALSE=0, TRUE=1, UNKNOWN=2`)."""
+    if val is K3.FALSE:
+        return 0
+    if val is K3.TRUE:
+        return 1
+    if val is K3.UNKNOWN:
+        return 2
+    raise ValueError(f"Invalid K3 value: {val!r}")
+
+
+@dataclass(frozen=True)
+class OperationalEvidence:
+    r"""4-valued evidence `(supported, refuted) \in \mathbb{B}^2` matching `VLMath.Core.OperationalLogic`
+    and `VLMath.Core.OperationalLTS.toKleene3WithConflict_injective`:
+    $$\Phi(s, r) = (\pi_{\mathcal{K}_3}(s, r),\, s \land r) \in \{\texttt{"false"}, \texttt{"unknown"}, \texttt{"true"}\} \times \mathbb{B}.$$
+    """
+
+    supported: bool
+    refuted: bool
+
+    def __post_init__(self) -> None:
+        if type(self.supported) is not bool or type(self.refuted) is not bool:
+            raise ValueError("OperationalEvidence.supported and .refuted must be strict bools.")
+
+    @property
+    def is_conflict(self) -> bool:
+        return self.supported and self.refuted
+
+    @property
+    def is_accepted(self) -> bool:
+        return self.supported and not self.refuted
+
+    def to_k3(self) -> K3:
+        if self.supported and not self.refuted:
+            return K3.TRUE
+        if not self.supported and self.refuted:
+            return K3.FALSE
+        return K3.UNKNOWN
+
+    def to_k3_with_conflict(self) -> tuple[str, bool]:
+        """Injective 4-valued wire projection `(k3_status, conflict_h1)`."""
+        return k3_to_wire_str(self.to_k3()), self.is_conflict
+
+    def join_knowledge(self, other: "OperationalEvidence") -> "OperationalEvidence":
+        """Knowledge-order join $\sqcup_k$: componentwise OR (preserves conflict veto)."""
+        return OperationalEvidence(
+            supported=self.supported or other.supported,
+            refuted=self.refuted or other.refuted,
+        )
+
+    @classmethod
+    def from_k3_with_conflict(cls, k3_status: str | K3, conflict_h1: bool = False) -> "OperationalEvidence":
+        if type(conflict_h1) is not bool:
+            raise ValueError("conflict_h1 must be a strict bool.")
+        k3 = k3_status if isinstance(k3_status, K3) else k3_from_wire_str(k3_status)
+        if conflict_h1:
+            if k3 is not K3.UNKNOWN:
+                raise ValueError("conflict_h1=True is only valid with k3_status='unknown'.")
+            return cls(supported=True, refuted=True)
+        if k3 is K3.TRUE:
+            return cls(supported=True, refuted=False)
+        if k3 is K3.FALSE:
+            return cls(supported=False, refuted=True)
+        return cls(supported=False, refuted=False)
+
+
+def normalize_k3_and_conflict(k3_val: str | K3 | int, *, conflict_h1: bool = False, from_savce_int: bool = False) -> tuple[str, bool]:
+    """Normalize any K3 representation into canonical `(k3_status: 'false'|'unknown'|'true', conflict_h1: bool)`."""
+    if type(conflict_h1) is not bool:
+        raise ValueError("conflict_h1 must be a strict bool.")
+    if isinstance(k3_val, K3):
+        k3 = k3_val
+    elif type(k3_val) is str:
+        k3 = k3_from_wire_str(k3_val)
+    elif from_savce_int:
+        k3 = savce_k3_int_to_vl(k3_val)
+    else:
+        raise ValueError("Raw integer K3 codes are ambiguous across repos; pass string K3, K3 enum, or from_savce_int=True.")
+    if conflict_h1:
+        return "unknown", True
+    return k3_to_wire_str(k3), False
+
+
 class EpistemicStatus(str, Enum):
     """Strict epistemic status lattice: `fitted != certified`."""
 

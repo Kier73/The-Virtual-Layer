@@ -130,6 +130,19 @@ REQUIRED_LEAN_SYMBOLS: dict[str, tuple[str, ...]] = {
         "prepared_operation_cannot_publish",
         "published_operation_republish_is_idempotent",
     ),
+    "VLMath/Core/OperationalLogic.lean": (
+        "Evidence",
+        "noEvidence",
+        "conflict",
+        "ofBool",
+        "knowledgeJoin",
+    ),
+    "VLMath/Core/OperationalLTS.lean": (
+        "StepOutcome",
+        "toKleene3WithConflict_injective",
+        "step_eq_accepted_iff",
+        "joinGuards_conflict_veto",
+    ),
 }
 
 
@@ -1253,6 +1266,75 @@ def run_cross_repo_contract_audit(
     }
 
 
+def verify_operational_lts_against_lean(repo_root: Path | None = None) -> ContractCheckResult:
+    """Verify `vl.triad.OperationalEvidence` + SAVCE K3 bridge against `VLMath.Core.OperationalLogic`
+    & `VLMath.Core.OperationalLTS` (`#79` `toKleene3WithConflict_injective`, `joinGuards_conflict_veto`)."""
+    from vl.triad import K3, OperationalEvidence, savce_k3_int_to_vl, vl_k3_to_savce_int
+
+    root = discover_vlmath_repo(repo_root)
+    errors: list[str] = []
+    checks_passed = 0
+    checks_total = 6
+
+    op_logic = inspect_lean_module(root, "VLMath/Core/OperationalLogic.lean")
+    op_lts = inspect_lean_module(root, "VLMath/Core/OperationalLTS.lean")
+    if op_logic.verified:
+        checks_passed += 1
+    else:
+        errors.append(f"OperationalLogic missing symbols: {op_logic.missing_required}")
+    if op_lts.verified:
+        checks_passed += 1
+    else:
+        errors.append(f"OperationalLTS missing symbols: {op_lts.missing_required}")
+
+    all_ev = [OperationalEvidence(s, r) for s in (False, True) for r in (False, True)]
+    projected = [e.to_k3_with_conflict() for e in all_ev]
+    if len(set(projected)) == 4 and all(
+        OperationalEvidence.from_k3_with_conflict(k3s, c) == e for e, (k3s, c) in zip(all_ev, projected)
+    ):
+        checks_passed += 1
+    else:
+        errors.append("to_k3_with_conflict failed bijective roundtrip over B^2.")
+
+    sup = OperationalEvidence(True, False)
+    ref = OperationalEvidence(False, True)
+    joined = sup.join_knowledge(ref)
+    if joined.is_conflict and not joined.is_accepted and joined.to_k3_with_conflict() == ("unknown", True):
+        checks_passed += 1
+    else:
+        errors.append("join_knowledge conflict veto failed.")
+
+    if (
+        savce_k3_int_to_vl(0) is K3.FALSE
+        and savce_k3_int_to_vl(1) is K3.TRUE
+        and savce_k3_int_to_vl(2) is K3.UNKNOWN
+        and all(savce_k3_int_to_vl(vl_k3_to_savce_int(k)) is k for k in K3)
+    ):
+        checks_passed += 1
+    else:
+        errors.append("SAVCE <-> vl.triad.K3 enum bridge failed.")
+
+    if "toKleene3WithConflict_injective" in op_lts.declarations:
+        checks_passed += 1
+    else:
+        errors.append("OperationalLTS.lean missing toKleene3WithConflict_injective theorem.")
+
+    return ContractCheckResult(
+        contract_name="VLMath.Core.OperationalLTS",
+        lean_module="VLMath/Core/OperationalLTS.lean",
+        lean_sha256=op_lts.sha256,
+        passed=(checks_passed == checks_total),
+        checks_passed=checks_passed,
+        checks_total=checks_total,
+        errors=tuple(errors),
+        details={
+            "operational_logic_sha256": op_logic.sha256,
+            "operational_lts_sha256": op_lts.sha256,
+            "projected_4_states": [list(p) for p in projected],
+        },
+    )
+
+
 __all__ = [
     "ContractCheckResult",
     "LeanModuleSpec",
@@ -1277,6 +1359,7 @@ __all__ = [
     "verify_adaptive_routing_against_lean",
     "verify_finite_affine_packet_lean",
     "verify_observation_continuity_against_lean",
+    "verify_operational_lts_against_lean",
     "verify_vl_binary_affine_packet_against_lean",
     "vlmath_runtime_info",
 ]

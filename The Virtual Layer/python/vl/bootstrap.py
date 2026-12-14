@@ -339,6 +339,7 @@ class VirtualLayerBootstrap:
         observer_hook: ObserverPluginHook | None = None,
         genomic_hook: GenomicPluginHook | None = None,
         ribosome_hook: RibosomePluginHook | None = None,
+        auto_discover_hooks: bool = False,
     ) -> None:
         if isinstance(fleet_tick_interval_ms, bool) or not isinstance(fleet_tick_interval_ms, int) or fleet_tick_interval_ms < 0:
             raise BootstrapError("fleet_tick_interval_ms must be a non-negative integer.")
@@ -351,11 +352,30 @@ class VirtualLayerBootstrap:
         self.start_http = bool(start_http)
         self.fleet_tick_interval_ms = fleet_tick_interval_ms
 
-        self.plugins = ChatPluginRegistry(
-            observer=observer_hook,
-            genomic=genomic_hook,
-            ribosome=ribosome_hook,
-        )
+        if auto_discover_hooks:
+            try:
+                if str(WORKSPACE_ROOT) not in sys.path:
+                    sys.path.insert(0, str(WORKSPACE_ROOT))
+                from adapters.ecosystem_bridge.triad_hooks import discover_sibling_chat_plugins
+
+                discovered = discover_sibling_chat_plugins(WORKSPACE_ROOT)
+                self.plugins = ChatPluginRegistry(
+                    observer=observer_hook if observer_hook is not None else discovered.observer,
+                    genomic=genomic_hook if genomic_hook is not None else discovered.genomic,
+                    ribosome=ribosome_hook if ribosome_hook is not None else discovered.ribosome,
+                )
+            except Exception:  # noqa: BLE001
+                self.plugins = ChatPluginRegistry(
+                    observer=observer_hook,
+                    genomic=genomic_hook,
+                    ribosome=ribosome_hook,
+                )
+        else:
+            self.plugins = ChatPluginRegistry(
+                observer=observer_hook,
+                genomic=genomic_hook,
+                ribosome=ribosome_hook,
+            )
         self._manifest_path = self.data_dir / "bootstrap_manifest.json"
         self.probe: SubstrateProbeReport | None = None
         self.runtime: VLDaemonRuntime | None = None
