@@ -725,6 +725,7 @@ class VLDaemonRuntime:
         tls_ca_file: str | Path | None = None,
         tls_client_certfile: str | Path | None = None,
         tls_client_keyfile: str | Path | None = None,
+        chat_plugins: Any | None = None,
     ) -> None:
         if type(allow_internet_vi_loopback) is not bool:
             raise ValueError("allow_internet_vi_loopback must be a strict bool.")
@@ -800,6 +801,10 @@ class VLDaemonRuntime:
         self._workbench_lock = threading.RLock()
         self._workbench_sessions: dict[str, Any] = {}
         self._default_session_id: str = "default"
+        self._chat_lock = threading.RLock()
+        self._chat_plugins: Any | None = chat_plugins
+        self._chat_plane: Any | None = None
+        self._bootstrap_manifest: dict[str, Any] | None = None
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -1773,6 +1778,46 @@ class VLDaemonRuntime:
     def relay_status(self, channel: str | None = None) -> dict[str, Any]:
         return self._get_wan_relay().status(channel=channel)
 
+    @property
+    def chat_plane(self) -> Any:
+        with self._chat_lock:
+            if self._chat_plane is None:
+                from vl.chat import ConversationalPlane
+
+                self._chat_plane = ConversationalPlane(
+                    self,
+                    self.data_dir / "chat",
+                    plugins=self._chat_plugins,
+                )
+            return self._chat_plane
+
+    def set_bootstrap_manifest(self, manifest: Mapping[str, Any]) -> None:
+        self._bootstrap_manifest = dict(manifest)
+
+    def bootstrap_status(self) -> dict[str, Any]:
+        return {
+            "bootstrapped": self._bootstrap_manifest is not None,
+            "chat_turns_total": self.chat_plane.ledger.total_turns(),
+            "hooks": self.chat_plane.plugins.summary(),
+            "manifest": dict(self._bootstrap_manifest) if self._bootstrap_manifest is not None else None,
+            "mesh": self.mesh_status(),
+            "runtime": self.status(),
+        }
+
+    def chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("chat request must be a JSON object.")
+        prompt = payload.get("prompt")
+        if prompt is None:
+            prompt = payload.get("message")
+        if type(prompt) is not str or not prompt.strip():
+            raise VLRouterError("chat requires a non-empty string 'prompt' (or 'message').")
+        session_id = str(payload.get("session_id", "default"))
+        return self.chat_plane.handle_turn(prompt, session_id=session_id)
+
+    def chat_history(self, *, session_id: str = "default", limit: int = 20) -> dict[str, Any]:
+        return self.chat_plane.history(session_id=session_id, limit=limit)
+
 
 # ============================================================================
 # Local Threaded HTTP JSON Server & Client
@@ -2074,6 +2119,15 @@ class VLDaemonHTTPServer:
                         )
                         sid = (qs.get("session_id") or [None])[0]
                         self._send_json(200, rt.session_status(session_id=sid))
+                    elif path == "/v1/bootstrap/status":
+                        self._send_json(200, rt.bootstrap_status())
+                    elif path == "/v1/chat/history":
+                        qs = urllib.parse.parse_qs(
+                            self.path.split("?", 1)[1] if "?" in self.path else ""
+                        )
+                        sid = str((qs.get("session_id") or ["default"])[0])
+                        lim = int((qs.get("limit") or ["20"])[0])
+                        self._send_json(200, rt.chat_history(session_id=sid, limit=lim))
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
@@ -2151,6 +2205,8 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.workbench_solve(body))
                     elif path == "/v1/workbench/bqp":
                         self._send_json(200, rt.workbench_bqp(body))
+                    elif path == "/v1/chat":
+                        self._send_json(200, rt.chat(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except MeshVerificationError as exc:
@@ -2527,3 +2583,13 @@ class VLDaemonClient:
         if seed is not None:
             body["seed"] = seed
         return self._req("POST", "/v1/vi/internet", body)
+
+    def bootstrap_status(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/bootstrap/status")
+
+    def chat(self, prompt: str, *, session_id: str = "default") -> dict[str, Any]:
+        return self._req("POST", "/v1/chat", {"prompt": prompt, "session_id": session_id})
+
+    def chat_history(self, *, session_id: str = "default", limit: int = 20) -> dict[str, Any]:
+        q = urllib.parse.urlencode({"limit": limit, "session_id": session_id})
+        return self._req("GET", f"/v1/chat/history?{q}")

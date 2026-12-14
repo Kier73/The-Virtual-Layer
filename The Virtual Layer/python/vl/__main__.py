@@ -30,6 +30,8 @@ Subcommands:
 - `audit`            — Independently audit a persistent session directory (SQLite lineage + `FVJR` journal + receipt) or any receipt JSON via `audit.py`/`audit.mjs`.
 - `internet-vi`      — Observe revision-pinned Internet URLs under bounded RAM, optionally train with Stage 15 $H^1$ surgery, query via EG2, and emit `vl.internet-vi.v1`.
 - `bench`            — Run the reproducible live-stack benchmark suite (`VLKC`, Rust FWHT, `PHP(21,20)`, 64q/8q BQP, WAN Relay, Internet-VI) and emit `vl.benchmark-scorecard.v1`.
+- `boot`             — Continuous, hardware-agnostic OS bootstrap (`vl.bootstrap`) probing nuclei, mounting `ExternalMemoryBus` + `PersistentStructuralMemory`, and launching `VLDaemon` + `ContinuousFleetEngine` + `MeshBroker` + NL plane.
+- `chat`             — Post-bootstrap Natural-Language Conversation plane (`vl.chat` / `/v1/chat`) translating NL intent -> `VL-Lang`/`VLTask`/hooks -> certified execution -> grounded response.
 """
 
 from __future__ import annotations
@@ -317,6 +319,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional explicit scorecard_id.",
     )
+
+    # Continuous Hardware-Agnostic OS Bootstrap & Post-Bootstrap NL Plane (29 existing + 2 new = 31)
+    p_boot = sub.add_parser(
+        "boot",
+        help="Bootstrap The Virtual Layer OS (probe nuclei, mount durable memory, start daemon/fleet/mesh/chat).",
+    )
+    p_boot.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_boot.add_argument("--host", type=str, default="127.0.0.1")
+    p_boot.add_argument("--port", type=int, default=7331)
+    p_boot.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token (falls back to VL_DAEMON_TOKEN). Required for non-loopback --host.",
+    )
+    p_boot.add_argument("--max-local-bytes", type=int, default=262_144)
+    p_boot.add_argument(
+        "--fleet-tick-ms",
+        type=int,
+        default=0,
+        help="Optional background ContinuousFleetEngine tick interval in ms (0 disables auto-tick).",
+    )
+    p_boot.add_argument(
+        "--once",
+        action="store_true",
+        help="Boot, emit verified vl.bootstrap-manifest.v1 JSON, and shut down cleanly without blocking.",
+    )
+
+    p_chat = sub.add_parser(
+        "chat",
+        help="Interact with the post-bootstrap Natural-Language Conversation plane (standalone or via --daemon-url).",
+    )
+    p_chat.add_argument("prompt", nargs="?", default=None, help="Single NL utterance to execute (omit with --history or --interactive).")
+    p_chat.add_argument("--session", dest="session_id", type=str, default="default")
+    p_chat.add_argument("--data-dir", type=str, default=default_data_dir)
+    p_chat.add_argument("--daemon-url", type=str, default=None, help="Optional running VL-Daemon URL (POST /v1/chat).")
+    p_chat.add_argument(
+        "--auth-token",
+        type=str,
+        default=None,
+        help="Optional Bearer token for --daemon-url (falls back to VL_DAEMON_TOKEN).",
+    )
+    p_chat.add_argument("--history", action="store_true", help="Show persistent conversation ledger history for --session.")
+    p_chat.add_argument("--limit", type=int, default=20, help="Maximum history turns to show.")
+    p_chat.add_argument("--interactive", action="store_true", help="Run an interactive post-bootstrap NL REPL.")
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -1165,6 +1212,94 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             )
             print(f"vl bench failed: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "boot":
+        _ensure_workspace_root()
+        from vl.bootstrap import VirtualLayerBootstrap, verify_bootstrap_manifest
+
+        auth_token = _resolve_auth_token(ns.auth_token)
+        booter = VirtualLayerBootstrap(
+            ns.data_dir,
+            host=ns.host,
+            port=int(ns.port),
+            auth_token=auth_token,
+            max_external_local_bytes=int(ns.max_local_bytes),
+            start_http=not bool(ns.once),
+            fleet_tick_interval_ms=int(ns.fleet_tick_ms),
+        )
+        try:
+            res = booter.boot()
+            ok, errs = verify_bootstrap_manifest(res["manifest"])
+            if not ok:
+                raise ValueError(f"vl.bootstrap-manifest.v1 verification failed: {errs}")
+            _print_json(res)
+            if ns.once:
+                booter.shutdown()
+                return 0
+            try:
+                import time as _time
+
+                while True:
+                    _time.sleep(0.5)
+            except KeyboardInterrupt:
+                booter.shutdown()
+                return 0
+        except Exception as exc:  # noqa: BLE001
+            booter.shutdown()
+            _print_json({"error": str(exc), "error_type": type(exc).__name__, "status": "FAIL"})
+            print(f"vl boot failed: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "chat":
+        _ensure_workspace_root()
+        from vl.daemon import VLDaemonClient, VLDaemonRuntime
+
+        auth_token = _resolve_auth_token(ns.auth_token)
+        try:
+            if ns.daemon_url:
+                client = VLDaemonClient(ns.daemon_url, auth_token=auth_token)
+                if ns.history:
+                    _print_json(client.chat_history(session_id=ns.session_id, limit=int(ns.limit)))
+                    return 0
+                if ns.interactive:
+                    while True:
+                        try:
+                            line = input("vl> ").strip()
+                        except EOFError:
+                            break
+                        if not line or line.lower() in ("exit", "quit"):
+                            break
+                        out = client.chat(line, session_id=ns.session_id)
+                        print(f"[{out['epistemic_status']}] {out['response']}")
+                    return 0
+                if not ns.prompt:
+                    raise ValueError("Provide a prompt, --history, or --interactive.")
+                _print_json(client.chat(ns.prompt, session_id=ns.session_id))
+                return 0
+
+            rt = VLDaemonRuntime(ns.data_dir)
+            if ns.history:
+                _print_json(rt.chat_history(session_id=ns.session_id, limit=int(ns.limit)))
+                return 0
+            if ns.interactive:
+                while True:
+                    try:
+                        line = input("vl> ").strip()
+                    except EOFError:
+                        break
+                    if not line or line.lower() in ("exit", "quit"):
+                        break
+                    out = rt.chat({"prompt": line, "session_id": ns.session_id})
+                    print(f"[{out['epistemic_status']}] {out['response']}")
+                return 0
+            if not ns.prompt:
+                raise ValueError("Provide a prompt, --history, or --interactive.")
+            _print_json(rt.chat({"prompt": ns.prompt, "session_id": ns.session_id}))
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            _print_json({"error": str(exc), "error_type": type(exc).__name__, "status": "FAIL"})
+            print(f"vl chat failed: {exc}", file=sys.stderr)
             return 1
 
     return 2
