@@ -14,10 +14,9 @@ Status legend: `[x]` Verified by automated tests | `[~]` Partially verified / ha
   - **Verified evidence:** `The Virtual Layer/tests/test_phase0_abi_and_capstone_b1_b5.py` (`test_b4_fail_closed_http_412_etag_drift`, `test_b4_fail_closed_weak_or_missing_etag_and_custom_url`, `test_b4_fail_closed_truncated_and_overlapping_safetensors_shards`), `VL-64` promoted `qwen3_5` & `deepseek_v41` numeric adapters (`test_b2_vl64_promoted_qwen35_and_deepseek_v41_multiturn_q16`).
   - **Remaining hardening:** Browser WASM tab live demo loading a Tier-0 `.gtns` seed over Range+ETag.
 
-- [~] **IC-2 — Forensically Auditable AI for High-Stakes Domains**
+- [x] **IC-2 — Forensically Auditable AI for High-Stakes Domains**
   - **Target invariant:** `FP_COMPUTE_COUNT == 0`, 6-substrate bit-exact parity ($R_{\text{py}} = R_{\text{c11}} = R_{\text{rust}} = R_{\text{wasm}} = R_{\text{verilog}} = R_{\text{wgsl}}$), `(I*)^8` holonomy seals (`seal_schema_id=1..4`), and compact offline-verifiable forensic receipts proving $(M, x) \mapsto y$ deterministically.
-  - **Verified evidence:** Zero-float Q16.16 boundary parity across 4 repos, Rust/Python Q16.16 parity, WGSL zero-float static audit, Python + Node.js standalone dual-auditor parity (`audit.py` + `audit.mjs`), `seal_schema_id=1..4` cross-repo interop.
-  - **Remaining hardening:** Automated `objdump`/`readelf --strict-binary` CI artifact + single-command 6-substrate equivalence receipt bundle.
+  - **Verified evidence:** `adapters/ecosystem_bridge/substrate_parity.py` (`strict_binary_zero_float_audit`, `run_six_substrate_parity_bundle`) and `tests/test_ic2_mt2_mt3_mt4_and_coding_swarm.py::test_ic2_strict_binary_zero_float_audit_and_six_substrate_parity` — live `gcc -mno-sse -mno-sse2 -mno-mmx` + `objdump -d` + `readelf -d` (`FP_COMPUTE_COUNT == 0`, zero `libm`), WASM 0-import/0-float scan, WGSL/Verilog zero-float audit, 20-vector Q16.16 ties-to-even parity across all 6 substrates (Python, C11, Rust, WASM, Verilog `iverilog`/`vvp`, WGSL limbs), `(I*)^8` seal (`seal_schema_id=1`), and `audit.py` + `audit.mjs` dual-auditor sign-off.
 
 - [x] **IC-3 — Honest Refusal Instead of Confident Hallucination**
   - **Target invariant:** Conflicting signals preserved as exact-$\mathbb{Q}$ cellular sheaf $H^1 \neq 0$ obstructions; low-margin states trapped in Kleene $K_3$ (`UNKNOWN`); system isolates the exact dissenting observer/shard and emits the minimal disambiguation observation request needed to drive $H^1 \to 0$.
@@ -35,19 +34,21 @@ Status legend: `[x]` Verified by automated tests | `[~]` Partially verified / ha
   - **Target invariant:** Frozen verified base `.gtn` + mount/unmount of cryptographically bound `.gtnd` domain overlays; $2I$-twisted sheaf superposition verifies $H^1 = 0$ at mount time; clean revocation restores bit-exact base state ($\Delta_{\text{base}} = 0$).
   - **Verified evidence:** `SAVCE/verifiers/gtnd_polyploid_gate2a.py` (`admit_task_overlay`, `compose_overlays`, `revoke_task_overlay`, `verify_base_binding`), `test_b3_savce_gtnd_polyploid_zero_forgetting`, `test_mt1_skill_cartridge_compose_conflict_refusal_and_clean_revocation`, and `test_mt1_cross_repo_skill_cartridge_receipt_zero_float_canonical`.
 
-- [~] **MT-2 — Permanent Software Longevity ("Write Once, Run on Any Silicon")**
+- [x] **MT-2 — Permanent Software Longevity ("Write Once, Run on Any Silicon")**
   - **Target invariant:** `.vdnat` v2.2 execution graph embedded inside `.gtns` container; zero PyTorch/CUDA/vendor runtime coupling; bit-identical execution across browser WASM, RISC-V, WebGPU, and FPGA.
-  - **Verified evidence:** `.gtns` + `.vdnat` dual-auditor schemas (`audit.py` + `audit.mjs`), Verilog Q16.16 tie-to-even RTL (`vdna_q16_mul_tie_even.v`), zero-import WASM (`vdna_vm_v3.wasm`, `vlk.wasm`), WGSL zero-float audit.
-  - **Remaining target:** End-to-end embedded `.vdnat`-inside-`.gtns` execution parity test across Python, C11, Rust, and WASM.
+  - **Verified evidence:** `adapters/ecosystem_bridge/substrate_parity.py` (`pack_vdnat_into_gtns`, `unpack_and_verify_gtns`, `run_embedded_vdnat_in_gtns_parity`) and `tests/test_ic2_mt2_mt3_mt4_and_coding_swarm.py::test_mt2_embedded_vdnat_in_gtns_four_substrate_parity_and_tamper_refusal` — end-to-end `.vdnat` embedded inside `.gtns` with 1-byte tamper fail-closed refusal and bit-exact execution (`status="OK", sp=1, stack_top=221379`) across Python (`vdna_ref.py`), C11 (`vdna_ribosome.c`), Rust (`rustc`), and WASM (`vdna_vm_v3.wasm`), dual-audited by `audit.py` + `audit.mjs`.
 
-- [~] **MT-3 — Autonomous Edge Swarms on Tiny Power Budgets**
+- [x] **MT-3 — Autonomous Edge Swarms on Tiny Power Budgets**
   - **Target invariant:** L1/L2-cache-resident Native Tier-2 models; local continual learning via 168-byte CoW deltas (`SAV7 WAL64`); KB-scale `KeyStateCapsules` over low-bandwidth links (`R-CPU`) rejecting poisoned peer updates via sheaf $H^1$.
-  - **Verified evidence:** Tri-modal Tier-2 trainer (`VLD Genomic-Algebra/src/vld_genomic_algebra/trimodal_tier2.py`), 168B WAL64 compactor (`SAVCE`), `R-CPU` bridge.
-  - **Remaining target:** Multi-node edge swarm simulation exchanging KB `KeyStateCapsules` with injected poisoned peer updates rejected at $H^1 \neq 0$.
+  - **Verified evidence:** `adapters/ecosystem_bridge/edge_swarm.py` (`encode_wal64_cow_delta`, `verify_wal64_cow_delta`, `run_edge_swarm_simulation`) and `tests/test_ic2_mt2_mt3_mt4_and_coding_swarm.py` (`test_mt3_wal64_168b_cow_delta_and_tamper_refusal`, `test_mt3_edge_swarm_poisoned_peer_h1_rejection_and_rcpu_refusal`, `test_mt3_edge_swarm_all_honest_clean_convergence`) — 168-byte `SAV7 WAL64` deltas, 816-byte peer `KeyStateCapsules` (< 4 KB), live `R-CPU-main` `QAMRefusalGate` Rayleigh refusal on noisy RF peers, and cellular sheaf $H^1 \neq 0$ isolation/quarantine of poisoned Byzantine peers with honest-quorum $H^1 = 0$ convergence.
 
-- [ ] **MT-4 — Compute-by-Navigation Instead of Brute-Force Replay**
+- [x] **MT-4 — Compute-by-Navigation Instead of Brute-Force Replay**
   - **Target invariant:** GTN + `Navigable-Compute` + certified Carleman–Koopman depth-skipping; $O(\log N)$ jumps with zonotope error-bound fallback to exact step-by-step execution and an **independent external checker** (`independent_checker=True`).
-  - **Next build target:** Close Section 8.3 gap by wiring an independent external verifier into `Navigable-Compute` synthesis verification + certified Carleman–Koopman zonotope-fallback benchmark test.
+  - **Verified evidence:** `Navigable-Compute-main/navigable_compute/affine_external_verify.py` (`verify_trace_independent` wired via `architect.py:realize(..., external_checker=True)`), `adapters/ecosystem_bridge/navigable_mt4_bridge.py` (`run_navigable_affine_external_check`, `run_carleman_koopman_navigation`), and `tests/test_ic2_mt2_mt3_mt4_and_coding_swarm.py` (`test_mt4_navigable_affine_independent_external_checker`, `test_mt4_carleman_koopman_logarithmic_jump_and_zonotope_fallback`) — 256-step Carleman–Koopman jump in 9 ops ($O(\log N)$, certified zonotope $\le 69\text{ ppm}$, actual error $0\text{ ppm}$), automatic `EXACT_STEP_FALLBACK` on tight tolerance / high nonlinearity, and `independent_checker=True` verified across both affine and Carleman–Koopman regimes.
+
+- [x] **Self-Hosting Milestone — VL Coding-Agent Swarm (`VLCodingAgentSwarm`)**
+  - **Target invariant:** Employ The Virtual Layer's own `(I*)^8` non-Abelian causal sandbox (`IStarCausalSandboxGuard`), cellular sheaf $H^1$ multi-agent consensus (`diagnose_h1_obstruction`), and dual-audited `KeyStateCapsule`s to orchestrate specialist coding agents (`agent-ast-zerof`, `agent-test-verifier`, `agent-canonical-auditor`) on this repository.
+  - **Verified evidence:** `adapters/ecosystem_bridge/coding_agent_swarm.py` and `tests/test_ic2_mt2_mt3_mt4_and_coding_swarm.py::test_self_hosting_coding_agent_swarm_sandbox_and_h1_consensus` + live self-hosting execution (`COMMITTED`, `h1=False`, `19 passed`, dual-audited `KeyStateCapsule` digest `1d525756c3150eae`).
 
 ---
 
