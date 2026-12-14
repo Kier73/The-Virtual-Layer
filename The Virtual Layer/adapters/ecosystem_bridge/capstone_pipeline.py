@@ -247,10 +247,153 @@ def _refuse_result(
 
 @dataclass(frozen=True)
 class CapstoneResult:
-    status: str  # "COMMITTED" | "REFUSED_HTTP_412" | "REFUSED_WEAK_ETAG" | "REFUSED_CORRUPT_SHARD" | "QUARANTINED_H1_OBSTRUCTION" | "TRAP_ISTAR_HOLONOMY"
+    status: str  # "COMMITTED" | "REFUSED_HTTP_412" | "REFUSED_WEAK_ETAG" | "REFUSED_CORRUPT_SHARD" | "QUARANTINED_H1_OBSTRUCTION" | "TRAP_ISTAR_HOLONOMY" | "TRAP_ISTAR_ORDER_VIOLATION" | "TRAP_CAPABILITY_REPLAY"
     k3_status: str
     conflict_h1: bool
     receipt: dict[str, Any]
+
+
+def diagnose_h1_obstruction(
+    *,
+    edges: Sequence[Any],
+    observer_names: Sequence[str],
+    sampled_tensors: Sequence[Mapping[str, Any]],
+    etag: str,
+) -> dict[str, Any]:
+    """Isolate dissenting observers/shards and emit the minimal observation probe to resolve H^1 -> 0."""
+    conflicting_edges: list[dict[str, Any]] = []
+    observer_energy: dict[str, int] = {name: 0 for name in observer_names}
+    for edge in edges:
+        disc = int(getattr(edge, "discrepancy_ppm", 0))
+        gauge = int(getattr(edge, "gauge_diff_mod8", 0))
+        if disc > 0 or gauge != 0:
+            u = int(edge.u)
+            v = int(edge.v)
+            u_name = observer_names[u] if 0 <= u < len(observer_names) else f"observer_{u}"
+            v_name = observer_names[v] if 0 <= v < len(observer_names) else f"observer_{v}"
+            observer_energy[u_name] = observer_energy.get(u_name, 0) + disc
+            observer_energy[v_name] = observer_energy.get(v_name, 0) + disc
+            conflicting_edges.append(
+                {
+                    "discrepancy_ppm": disc,
+                    "gauge_diff_mod8": gauge,
+                    "u": u,
+                    "u_observer": u_name,
+                    "v": v,
+                    "v_observer": v_name,
+                }
+            )
+    dissenting_observers = sorted(
+        [name for name, energy in observer_energy.items() if energy > 0]
+    )
+    # Minimal observation probe targets the smallest audited tensor span to collapse H^1 -> 0
+    if sampled_tensors:
+        target_t = min(sampled_tensors, key=lambda t: int(t["tensor_bytes"]))
+        probe_target = {
+            "byte_end": int(target_t["offset"]) + len(target_t["raw_bytes"]) - 1,
+            "byte_start": int(target_t["offset"]),
+            "expected_etag": etag,
+            "required_max_discrepancy_ppm": 0,
+            "tensor_name": str(target_t["name"]),
+        }
+    else:
+        probe_target = {
+            "byte_end": 0,
+            "byte_start": 0,
+            "expected_etag": etag,
+            "required_max_discrepancy_ppm": 0,
+            "tensor_name": "none",
+        }
+    return {
+        "conflicting_edges": conflicting_edges,
+        "dissenting_observers": dissenting_observers,
+        "minimal_disambiguation_request": {
+            "action": "REPROBE_DISAGREEING_OBSERVERS",
+            "observers": dissenting_observers,
+            "probe": probe_target,
+        },
+    }
+
+
+class IStarCausalSandboxGuard:
+    """Non-Abelian 2I holonomy order verifier & monotonic capability anti-replay guard (IC-4).
+
+    Packs ordered tool-chain execution into a 2I holonomy word (where g_A * g_B != g_B * g_A
+    for non-commuting tool stages) and tracks consumed (capability_id, nonce) pairs so
+    replayed capabilities or out-of-order tool chains fail closed before state mutation.
+    """
+
+    def __init__(self) -> None:
+        _ensure_sys_path(ECOSYSTEM_ROOT / "I_star" / "istar-subos" / "python")
+        _ensure_sys_path(ECOSYSTEM_ROOT / "I_star" / "istar-subos" / "spec")
+        from istar_subos import IStarALU
+
+        self._alu = IStarALU()
+        self._consumed_nonces: dict[str, set[int]] = {}
+        self._max_epoch: dict[str, int] = {}
+
+    def stage_generator(self, stage_label: str) -> int:
+        """Map a tool/stage label deterministically to a non-identity 2I element in [1..119]."""
+        h = hashlib.sha256(f"istar.causal.stage:{stage_label}".encode("utf-8")).digest()
+        return (int.from_bytes(h[:2], "little") % 119) + 1
+
+    def fold_stage_order(self, stage_labels: Sequence[str]) -> int:
+        """Compute non-Abelian ordered product g(s_1) * g(s_2) * ... * g(s_k) in 2I."""
+        acc = 0
+        for label in stage_labels:
+            acc = self._alu.mul(acc, self.stage_generator(label))
+        return acc
+
+    def verify_and_consume(
+        self,
+        *,
+        capability_id: str,
+        nonce: int,
+        epoch: int,
+        observed_stages: Sequence[str],
+        expected_stages: Sequence[str],
+    ) -> dict[str, Any]:
+        """Verify monotonic capability anti-replay AND exact non-Abelian stage order."""
+        if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce < 0:
+            raise ValueError("nonce must be a non-negative int")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise ValueError("epoch must be a non-negative int")
+
+        used = self._consumed_nonces.setdefault(capability_id, set())
+        prev_epoch = self._max_epoch.get(capability_id, -1)
+        if epoch < prev_epoch or nonce in used:
+            return {
+                "allowed": False,
+                "capability_id": capability_id,
+                "epoch": epoch,
+                "nonce": nonce,
+                "reason": "CAPABILITY_REPLAY_OR_EPOCH_REGRESSION",
+                "status": "TRAP_CAPABILITY_REPLAY",
+            }
+
+        observed_hol = self.fold_stage_order(observed_stages)
+        expected_hol = self.fold_stage_order(expected_stages)
+        if observed_hol >= 120 or observed_hol != expected_hol:
+            return {
+                "allowed": False,
+                "capability_id": capability_id,
+                "expected_holonomy_2i": expected_hol,
+                "observed_holonomy_2i": observed_hol,
+                "reason": "NON_ABELIAN_STAGE_ORDER_VIOLATION",
+                "status": "TRAP_ISTAR_ORDER_VIOLATION",
+            }
+
+        used.add(nonce)
+        self._max_epoch[capability_id] = max(prev_epoch, epoch)
+        return {
+            "allowed": True,
+            "capability_id": capability_id,
+            "epoch": epoch,
+            "expected_holonomy_2i": expected_hol,
+            "nonce": nonce,
+            "observed_holonomy_2i": observed_hol,
+            "status": "ALLOWED",
+        }
 
 
 def run_capstone_pipeline(
@@ -263,6 +406,11 @@ def run_capstone_pipeline(
     inject_h1_contradiction: bool = False,
     inject_istar_trap: bool = False,
     state_dir: Path | str | None = None,
+    sandbox_guard: IStarCausalSandboxGuard | None = None,
+    capability_id: str = "capstone.default.cap",
+    capability_nonce: int = 1,
+    capability_epoch: int = 1,
+    observed_stage_order: Sequence[str] | None = None,
 ) -> CapstoneResult:
     """Execute the 5-stage Minimal Viable Local Capstone Pipeline in one process graph.
 
@@ -450,11 +598,20 @@ def run_capstone_pipeline(
 
     if sheaf_res.status != "RESOLVED":
         k3_str, conflict_h1 = normalize_k3_and_conflict("unknown", conflict_h1=True)
+        h1_diag = diagnose_h1_obstruction(
+            edges=edges,
+            observer_names=("filevisor-observer", "vlo-observer", "gtn-compiler"),
+            sampled_tensors=sampled_tensors,
+            etag=descriptor.etag or "",
+        )
         receipt = {
             "conflict_h1": conflict_h1,
+            "conflicting_edges": h1_diag["conflicting_edges"],
+            "dissenting_observers": h1_diag["dissenting_observers"],
             "frustrated_triangles": sheaf_res.frustrated_triangles,
             "k3_status": k3_str,
             "max_edge_discrepancy_ppm": sheaf_res.max_edge_discrepancy_ppm,
+            "minimal_disambiguation_request": h1_diag["minimal_disambiguation_request"],
             "revision_id": descriptor.revision_id,
             "sheaf_status": sheaf_res.status,
             "stage_failed": "vlo_sheaf_h1_coherence",
@@ -646,6 +803,34 @@ def run_capstone_pipeline(
     # ------------------------------------------------------------------
     # Stage 5: I*-Swarm (Non-Abelian 2I Holonomy Trace Auditor, schema_id=1)
     # ------------------------------------------------------------------
+    canonical_stage_order = (
+        "stage1.filevisor.http206_etag",
+        "stage2.vlo.sheaf_h1",
+        "stage3.gtn.triple_seal",
+        "stage4.vl.cognitive_substrate",
+        "stage5.istar.holonomy_commit",
+    )
+    sandbox_audit: dict[str, Any] | None = None
+    if sandbox_guard is not None or observed_stage_order is not None:
+        active_guard = sandbox_guard if sandbox_guard is not None else IStarCausalSandboxGuard()
+        sandbox_audit = active_guard.verify_and_consume(
+            capability_id=capability_id,
+            nonce=capability_nonce,
+            epoch=capability_epoch,
+            observed_stages=(
+                tuple(observed_stage_order)
+                if observed_stage_order is not None
+                else canonical_stage_order
+            ),
+            expected_stages=canonical_stage_order,
+        )
+        if not sandbox_audit["allowed"]:
+            return _refuse_result(
+                status=str(sandbox_audit["status"]),
+                stage_failed="istar_causal_sandbox_guard",
+                reason=str(sandbox_audit["reason"]),
+                extra={"sandbox_audit": sandbox_audit},
+            )
     _ensure_sys_path(ECOSYSTEM_ROOT / "I_star" / "istar-subos" / "python")
     _ensure_sys_path(ECOSYSTEM_ROOT / "I_star" / "istar-subos" / "spec")
     import istar_spec
@@ -794,6 +979,8 @@ def run_capstone_pipeline(
             "tier_decisions": tier_hyp.parameters.get("decisions", []),
         },
     }
+    if sandbox_audit is not None:
+        receipt["istar"]["sandbox_audit"] = sandbox_audit
     validate_canonical_metadata_v1(receipt)
     return CapstoneResult(
         status="COMMITTED",

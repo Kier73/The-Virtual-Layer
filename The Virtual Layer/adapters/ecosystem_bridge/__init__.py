@@ -71,8 +71,10 @@ from adapters.ecosystem_bridge.triad_hooks import (
 )
 from adapters.ecosystem_bridge.capstone_pipeline import (
     CapstoneResult,
+    IStarCausalSandboxGuard,
     ScriptedHTTPRangeTransport,
     build_synthetic_safetensors_blob,
+    diagnose_h1_obstruction,
     run_capstone_pipeline,
 )
 
