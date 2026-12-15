@@ -1,7 +1,7 @@
 # VLD-GTN-V.I. Capability & Roadmap Benchmark Checklist
 
 > **Canonical Mirror:** Synced with Google Doc [`VLD_GTN_VI_UNIFIED_ARCHITECTURE_AND_BUILD_PLAN.md`](https://docs.google.com/document/d/1V4SaMdO3VfWIf0NqLKxoNb2ojhkcQFKEa82lpiHFmDE/edit) (Section 9) and Google Drive folder [`The Virtual Layer`](https://drive.google.com/drive/folders/1DRPMajOdwmf5hU6hpTD-AxadCZ61pml4).
-> **Baseline Sync Commit:** `892dbf1` (2026-12-14) — Phase-0 ABI lock, hardened 5-stage Capstone Pipeline, GTN v2.2 C11 frontier patches (`conn02–conn07`, Doc 15, `B17`), and unified B1–B5 gates (29/29 passing).
+> **Baseline Sync Commit:** `1db7cc5` (2026-12-15) — Rounds 1–4 complete: Phase-0 ABI lock, hardened 5-stage Capstone Pipeline, unified B1–B5 gates, IC-1..IC-4, MT-1..MT-4, Self-Hosting VL Coding-Agent Swarm, and LT-1..LT-3 frontier (45/45 passing across 5 suites).
 
 Status legend: `[x]` Verified by automated tests | `[~]` Partially verified / hardening in progress | `[ ]` Open build target
 
