@@ -29,7 +29,7 @@ on:
         default: "gtn_directed_kernel"
         type: string
       target_file:
-        description: "Repo-relative file path (for score_code)"
+        description: "Repo-relative file path inside The Virtual Layer (for score_code)"
         required: false
         default: "python/vl/gtn_repo_pack.py"
         type: string
@@ -71,14 +71,16 @@ jobs:
         run: python -m pip install --quiet pytest
 
       - name: Run standalone GTN Repo Pack & Director self-tests
+        working-directory: "The Virtual Layer"
         env:
-          PYTHONPATH: "${{ github.workspace }}/python:${{ github.workspace }}"
+          PYTHONPATH: "${{ github.workspace }}/The Virtual Layer/python:${{ github.workspace }}/The Virtual Layer"
         run: python -m pytest -q -W error::SyntaxWarning tests/test_gtn_repo_pack_and_director.py
 
       - name: Direct in-repo GTN model collection
         id: run_gtn
+        working-directory: "The Virtual Layer"
         env:
-          PYTHONPATH: "${{ github.workspace }}/python:${{ github.workspace }}"
+          PYTHONPATH: "${{ github.workspace }}/The Virtual Layer/python:${{ github.workspace }}/The Virtual Layer"
           EVENT_NAME: "${{ github.event_name }}"
           INPUT_DIRECTIVE: "${{ inputs.directive }}"
           INPUT_PROMPT: "${{ inputs.prompt }}"
@@ -92,7 +94,6 @@ jobs:
           event = os.environ["EVENT_NAME"]
           if event == "issue_comment":
               body = os.environ.get("COMMENT_BODY", "").strip()
-              # Format: /gtn <directive> <prompt...>
               parts = body.split(None, 2)
               directive = parts[1] if len(parts) > 1 else "embed_route"
               prompt = parts[2] if len(parts) > 2 else "verify sha256 seal"
@@ -126,8 +127,8 @@ jobs:
         with:
           name: gtn-director-receipt-${{ github.run_id }}
           path: |
-            gtn_action_receipt.json
-            gtn_action_summary.md
+            The Virtual Layer/gtn_action_receipt.json
+            The Virtual Layer/gtn_action_summary.md
 
       - name: Commit audited GTN-generated module to dedicated branch (if requested)
         if: >-
@@ -142,8 +143,8 @@ jobs:
           git config user.name "VL-GTN-Actions-Agent"
           git config user.email "kier73research@gmail.com"
           git checkout -b "${BRANCH}"
-          cp gtn_action_receipt.json "generated_by_gtn/${MODULE_NAME}_receipt.json"
-          git add generated_by_gtn/
+          cp "The Virtual Layer/gtn_action_receipt.json" "The Virtual Layer/generated_by_gtn/${MODULE_NAME}_receipt.json"
+          git add "The Virtual Layer/generated_by_gtn/"
           git commit -m "feat(gtn-agent): audited zero-float module ${MODULE_NAME} (run ${RUN_ID})"
           git push origin "${BRANCH}"
           echo "### Audited In-Repo Coding Branch Pushed" >> "$GITHUB_STEP_SUMMARY"
@@ -155,7 +156,7 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const summary = fs.readFileSync('gtn_action_summary.md', 'utf8');
+            const summary = fs.readFileSync('The Virtual Layer/gtn_action_summary.md', 'utf8');
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
