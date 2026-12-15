@@ -1,0 +1,33 @@
+{
+  "active_vocab_size": 4096,
+  "models": {
+    "eg2_spine": {
+      "bytes": 1586176,
+      "codec": "FWHT_TERNARY5_EXACT_OPTIMAL",
+      "filename": "eg2_real_spine_opt_ternary.gtn",
+      "sha256": "c2a1c3e629e903b0e3cadf687e0fea22308640cd7d3fc8eeb9551ec999eb1df9"
+    },
+    "polyploid_cartridges": {
+      "bytes": 12672,
+      "domains": [
+        "code_synth",
+        "crypto_audit",
+        "math_lean",
+        "net_virtual"
+      ],
+      "filename": "vl_polyploid_cartridges.gtn",
+      "sha256": "771d6851cb0af20db8279fc949994159f7141f6f3c652d91d4d6101fb387de35"
+    },
+    "tier2_code_lm": {
+      "bytes": 262336,
+      "corpus_bytes_trained": 180359,
+      "filename": "vl_tier2_code_lm.gtn",
+      "sha256": "63832d41aa2708ea5c9936b56b7c5093195d2268e06bf7fd8c9729dc15fe868b"
+    }
+  },
+  "polyploid_base_sha256": "c2a1c3e629e903b0e3cadf687e0fea22308640cd7d3fc8eeb9551ec999eb1df9",
+  "schema": "vl.gtn-repo-pack.manifest.v1",
+  "source_checkpoint_bytes": 1488915288,
+  "total_pack_bytes": 1920409,
+  "vocab_filename": "vocab_active_4096.json"
+}
