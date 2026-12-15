@@ -13,6 +13,7 @@ on:
           - score_code
           - polyploid_compose
           - synthesize_and_audit_module
+          - continuous_cycle
       prompt:
         description: "Prompt or coding instruction for the GTN model collection"
         required: true
@@ -74,7 +75,7 @@ jobs:
         working-directory: "The Virtual Layer"
         env:
           PYTHONPATH: "${{ github.workspace }}/The Virtual Layer/python:${{ github.workspace }}/The Virtual Layer"
-        run: python -m pytest -q -W error::SyntaxWarning tests/test_gtn_repo_pack_and_director.py
+        run: python -m pytest -q -W error::SyntaxWarning tests/test_gtn_repo_pack_and_director.py tests/test_gtn_continuous_pipeline.py
 
       - name: Direct in-repo GTN model collection
         id: run_gtn

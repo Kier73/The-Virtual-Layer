@@ -33,7 +33,8 @@ import warnings
 
 from vl.canonical import domain_digest, validate_canonical_metadata_v1
 from vl.capsule import KeyStateCapsule
-from vl.gtn_repo_pack import GTNPackError, GTNRepoPackRuntime
+from vl.gtn_continuous_pipeline import run_continuous_gtn_cycle
+from vl.gtn_repo_pack import GTNRepoPackRuntime
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PACK_DIR = REPO_ROOT / "models" / "gtn_repo_pack"
@@ -43,7 +44,13 @@ AUDIT_MJS_PATH = REPO_ROOT / "verifiers" / "audit.mjs"
 
 _SAFE_MODULE_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 VALID_DIRECTIVES = frozenset(
-    {"embed_route", "score_code", "polyploid_compose", "synthesize_and_audit_module"}
+    {
+        "embed_route",
+        "score_code",
+        "polyploid_compose",
+        "synthesize_and_audit_module",
+        "continuous_cycle",
+    }
 )
 
 
@@ -472,6 +479,49 @@ def execute_gtn_directive(
                 }
             )
 
+    elif directive == "continuous_cycle":
+        repo_resolved = REPO_ROOT.resolve()
+        raw_targets = [t.strip() for t in target_file.split(",") if t.strip()] if target_file.strip() else [
+            "python/vl/gtn_repo_pack.py",
+            "python/vl/gtn_continuous_pipeline.py",
+        ]
+        resolved_targets: list[Path] = []
+        for rel in raw_targets:
+            candidate = (repo_resolved / rel).resolve()
+            if not candidate.is_relative_to(repo_resolved) or not candidate.is_file():
+                raise DirectorSecurityError(f"Continuous cycle target outside repo or missing: {rel!r}")
+            resolved_targets.append(candidate)
+
+        cyc = run_continuous_gtn_cycle(
+            rt=rt,
+            prompt=prompt,
+            observe_files=resolved_targets,
+            allowlisted_roots=[repo_resolved],
+            cartridges=clean_cartridges,
+        )
+        if not cyc["ok"]:
+            conflict_h1 = True
+            status = str(cyc["status"])
+            result_body["sheaf_check"] = cyc["sheaf_check"]
+            result_body["dag_execution_order"] = cyc["dag_execution_order"]
+        else:
+            summary = cyc["summary"]
+            result_body.update(
+                {
+                    "cycle_digest": cyc["cycle_digest"],
+                    "dag_execution_order": summary["dag_execution_order"],
+                    "dag_nodes": summary["dag_nodes"],
+                    "byte_vision": summary["byte_vision"],
+                    "joint_attention": summary["joint_attention"],
+                    "sheaf_check": summary["sheaf_check"],
+                    "routing": summary["routing"],
+                    "tier2_corpus_score": summary["tier2_corpus_score"],
+                    "interaction_plan": summary["interaction_plan"],
+                    "event_chain_head": summary["event_chain_head"],
+                    "event_count": summary["event_count"],
+                }
+            )
+
     result_body["status"] = status
     result_body["conflict_h1"] = conflict_h1
     validate_canonical_metadata_v1(result_body)
@@ -524,6 +574,13 @@ def format_markdown_summary(receipt: dict[str, Any]) -> str:
     if "generated_module_path" in res and res["generated_module_path"]:
         lines.append(f"- **Audited Generated Module:** `{res['generated_module_path']}` (`sha256={res['generated_module_sha256'][:16]}...`)")
         lines.append(f"- **Audited Generated Test:** `{res['generated_test_path']}` (`pytest_passed={res['pytest_passed']}`)")
+    if "cycle_digest" in res:
+        bv = res["byte_vision"]
+        lines.append(f"- **Continuous E-CPU DAG Nodes:** `{len(res['dag_execution_order'])}` (`event_head={res['event_chain_head'][:16]}...`)")
+        lines.append(f"- **Byte Vision Windows:** `{bv['window_count']}` (`{bv['observed_byte_count']} B` observed, `mean_entropy={bv['global_mean_features']['entropy_milli_bits']} milli-bits`)")
+        if res.get("joint_attention"):
+            top = res["joint_attention"][0]
+            lines.append(f"- **Top Joint Attention Target:** `{top['window_id']}` (`sv_residual={top['sv_residual_l1']}`, `tier2_milli_bpb={top['tier2_milli_bpb']}`, `joint={top['joint_attention_score']}`)")
     return "\n".join(lines) + "\n"
 
 
