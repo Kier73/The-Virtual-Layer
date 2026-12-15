@@ -1,0 +1,60 @@
+{
+  "capsule_id": "gtn-director-synthesize_and_audit_module-f175a159e4d8",
+  "dual_audit": {
+    "audit_mjs_checked": true,
+    "audit_mjs_digest": "00445d7af0a6a1fa8e5910f7252ca9ae3a4f4bc5c21b4d6b6ada2e03150613a5",
+    "audit_py_digest": "00445d7af0a6a1fa8e5910f7252ca9ae3a4f4bc5c21b4d6b6ada2e03150613a5",
+    "dual_auditor_parity": true
+  },
+  "ok": true,
+  "payload_digest": "f175a159e4d827c06f971bb02885359c1601fb479d32cb08ea564e3f315b524b",
+  "result": {
+    "all_master_seals_verified": true,
+    "ast_module_audit": {
+      "ok": true,
+      "violations": []
+    },
+    "ast_test_audit": {
+      "ok": true,
+      "violations": []
+    },
+    "conflict_h1": false,
+    "directive": "synthesize_and_audit_module",
+    "eg2_spine_sha256": "c2a1c3e629e903b0e3cadf687e0fea22308640cd7d3fc8eeb9551ec999eb1df9",
+    "generated_module_path": "generated_by_gtn/gtn_actions_fwht_verifier.py",
+    "generated_module_sha256": "3c74b783117d0b261c5d7c0e84ed0f130598966b8a2f409ed35be6e75466f7d4",
+    "generated_test_path": "generated_by_gtn/test_gtn_actions_fwht_verifier.py",
+    "module_name": "gtn_actions_fwht_verifier",
+    "mounted_cartridges": [
+      "math_lean"
+    ],
+    "pack_total_bytes": 1920409,
+    "polyploid_sha256": "771d6851cb0af20db8279fc949994159f7141f6f3c652d91d4d6101fb387de35",
+    "prompt": "prove fwht parseval isometry in lean theorem",
+    "pytest_passed": true,
+    "pytest_returncode": 0,
+    "routed_domain": "math_lean",
+    "routing": {
+      "best_domain": "math_lean",
+      "best_score_q16": 21822,
+      "embedding_digest": "3246ea0d6cfe0cd3",
+      "margin_q16": 15921,
+      "revocation_exact_zero": true,
+      "scores_q16": {
+        "code_synth": -13158,
+        "crypto_audit": 5901,
+        "math_lean": 21822,
+        "net_virtual": -10663
+      },
+      "token_count": 17
+    },
+    "status": "COMMITTED",
+    "tier2_generated_code_score": {
+      "bytes_scored": 1492,
+      "milli_bpb": 5218,
+      "top1_acc_ppm": 258713
+    },
+    "tier2_lm_sha256": "63832d41aa2708ea5c9936b56b7c5093195d2268e06bf7fd8c9729dc15fe868b"
+  },
+  "status": "COMMITTED"
+}
