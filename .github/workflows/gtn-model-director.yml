@@ -1,6 +1,16 @@
 name: GTN Multi-Model Repo Director
 
 on:
+  push:
+    paths:
+      - "The Virtual Layer/python/vl/gtn_*.py"
+      - "The Virtual Layer/tests/test_gtn_*.py"
+      - ".github/workflows/gtn-model-director.yml"
+  pull_request:
+    paths:
+      - "The Virtual Layer/python/vl/gtn_*.py"
+      - "The Virtual Layer/tests/test_gtn_*.py"
+      - ".github/workflows/gtn-model-director.yml"
   workflow_dispatch:
     inputs:
       directive:
@@ -49,6 +59,8 @@ permissions:
 jobs:
   direct-gtn-pack:
     if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' &&
        github.actor == github.repository_owner &&
@@ -116,6 +128,10 @@ jobs:
                   prompt = toks[1] if len(toks) > 1 else "compose polyploid cartridges"
               else:
                   prompt = rest or "verify sha256 seal"
+          elif event in ("push", "pull_request"):
+              directive = "continuous_cycle"
+              prompt = "stream http range etag virtual ground shard and scan byte vision"
+              target_file = "python/vl/gtn_repo_pack.py,python/vl/gtn_continuous_pipeline.py"
           else:
               directive = (os.environ.get("INPUT_DIRECTIVE") or "embed_route").strip()
               prompt = os.environ.get("INPUT_PROMPT") or "prove fwht parseval isometry"

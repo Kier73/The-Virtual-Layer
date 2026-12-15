@@ -11,7 +11,10 @@ Verifies:
 from __future__ import annotations
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
+import threading
 import pytest
 
 from vl.gtn_continuous_pipeline import (
@@ -50,6 +53,11 @@ def test_pure_integer_log2_and_zero_float_ast_compliance() -> None:
     src_path = REPO_ROOT / "python" / "vl" / "gtn_continuous_pipeline.py"
     ast_res = audit_python_source_strict(src_path.read_text(encoding="utf-8"), src_path.name)
     assert ast_res["ok"] is True, f"AST violations: {ast_res['violations']}"
+
+    # Augmented true division (/=) must be rejected as float-producing
+    aug_div = audit_python_source_strict("x = 4\nx /= 2\n", "aug_div.py")
+    assert aug_div["ok"] is False
+    assert any("TRUE_DIV_FLOAT" in v for v in aug_div["violations"])
 
 
 def test_byte_vision_observer_attention_anomaly_and_edge_cases() -> None:
@@ -115,15 +123,164 @@ def test_ecpu_dag_execution_and_fail_closed_gates(tmp_path: Path) -> None:
     finally:
         outside.unlink(missing_ok=True)
 
-    # 4. Weak ETag & invalid byte range must fail closed
+    # 4. Weak ETag, malformed RFC 9110 ETag (CRLF/internal quote/single quote), & invalid byte range must fail closed
     assert validate_strong_etag('"abc"') is True
     assert validate_strong_etag('W/"abc"') is False
     assert validate_strong_etag("abc") is False
+    assert validate_strong_etag('"') is False
+    assert validate_strong_etag('"a"b"') is False
+    assert validate_strong_etag('"a\r\nX-Injected: 1"') is False
 
     weak_dag = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
     weak_dag.add_node("w", "http_etag_observe", params={"etag": 'W/"weak"', "range_start": 0, "range_end": 1, "total_bytes": 10})
     with pytest.raises(ContinuousPipelineError, match="weak or invalid ETag"):
         weak_dag.execute()
+
+    # 5. Offline expected_sha256 mismatch & invalid max_bytes must fail closed
+    bad_sha_dag = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+    bad_sha_dag.add_node(
+        "s",
+        "http_etag_observe",
+        params={
+            "etag": '"strong-1"',
+            "range_start": 0,
+            "range_end": 3,
+            "total_bytes": 16,
+            "fixture_text": "abcd",
+            "expected_sha256": "0" * 64,
+        },
+    )
+    with pytest.raises(ContinuousPipelineError, match="sha256 mismatch"):
+        bad_sha_dag.execute()
+
+    neg_dag = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+    neg_dag.add_node("n", "repo_file_observe", params={"path": str(sample), "max_bytes": -1})
+    with pytest.raises(ContinuousPipelineError, match="max_bytes"):
+        neg_dag.execute()
+
+
+def test_ecpu_dag_live_http_etag_observe_harness(tmp_path: Path) -> None:
+    payload = b"ECPU-DAG-LIVE-PAYLOAD-0123456789"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/weak":
+                self.send_response(200)
+                self.send_header("ETag", 'W/"weak-etag"')
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/range":
+                rng = self.headers.get("Range", "")
+                if rng == "bytes=0-3":
+                    part = payload[:4]
+                    self.send_response(206)
+                    self.send_header("ETag", '"strong-range"')
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+            if self.headers.get("If-None-Match") == '"strong-v1"':
+                self.send_response(304)
+                self.send_header("ETag", '"strong-v1"')
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("ETag", '"strong-v1"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+
+        # Default (allow_local_http=False) must refuse non-https URLs
+        dag_no_http = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_no_http.add_node("h", "http_etag_observe", params={"url": f"{base}/ok", "live_fetch": True})
+        with pytest.raises(ContinuousPipelineError, match="requires https://"):
+            dag_no_http.execute()
+
+        # 200 OK with strong ETag + matching expected_sha256
+        dag_200 = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_200.add_node(
+            "h",
+            "http_etag_observe",
+            params={"url": f"{base}/ok", "live_fetch": True, "allow_local_http": True, "expected_sha256": payload_sha},
+        )
+        out_200 = dag_200.execute()
+        assert out_200["node_results"]["h"]["http_status"] == 200
+        assert out_200["node_results"]["h"]["sha256"] == payload_sha
+        assert out_200["raw_blobs"]["h"] == payload
+
+        # 206 Partial Content with Range header + expected_sha256 verified
+        dag_206 = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_206.add_node(
+            "h",
+            "http_etag_observe",
+            params={
+                "url": f"{base}/range",
+                "live_fetch": True,
+                "allow_local_http": True,
+                "range_start": 0,
+                "range_end": 3,
+                "expected_sha256": hashlib.sha256(payload[:4]).hexdigest(),
+            },
+        )
+        out_206 = dag_206.execute()
+        assert out_206["node_results"]["h"]["http_status"] == 206
+        assert out_206["raw_blobs"]["h"] == payload[:4]
+
+        # 304 Not Modified with If-None-Match
+        dag_304 = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_304.add_node(
+            "h",
+            "http_etag_observe",
+            params={"url": f"{base}/ok", "etag": '"strong-v1"', "live_fetch": True, "allow_local_http": True},
+        )
+        out_304 = dag_304.execute()
+        assert out_304["node_results"]["h"]["http_status"] == 304
+        assert out_304["node_results"]["h"]["byte_length"] == 0
+
+        # Weak ETag response must fail closed
+        dag_weak = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_weak.add_node(
+            "h",
+            "http_etag_observe",
+            params={"url": f"{base}/weak", "live_fetch": True, "allow_local_http": True},
+        )
+        with pytest.raises(ContinuousPipelineError, match="weak or invalid ETag"):
+            dag_weak.execute()
+
+        # SHA-256 mismatch on 200 must fail closed
+        dag_mismatch = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+        dag_mismatch.add_node(
+            "h",
+            "http_etag_observe",
+            params={"url": f"{base}/ok", "live_fetch": True, "allow_local_http": True, "expected_sha256": "0" * 64},
+        )
+        with pytest.raises(ContinuousPipelineError, match="sha256 mismatch"):
+            dag_mismatch.execute()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Transport error (closed port) must wrap cleanly in ContinuousPipelineError
+    dag_err = ECPUDataGatheringDAG(allowlisted_roots=[tmp_path])
+    dag_err.add_node(
+        "h",
+        "http_etag_observe",
+        params={"url": f"http://127.0.0.1:{port}/closed", "live_fetch": True, "allow_local_http": True},
+    )
+    with pytest.raises(ContinuousPipelineError, match="transport error"):
+        dag_err.execute()
 
 
 def test_append_only_event_chain_tamper_detection() -> None:
@@ -138,6 +295,12 @@ def test_append_only_event_chain_tamper_detection() -> None:
     chain.events[0]["payload"]["step"] = 99
     with pytest.raises(ContinuousPipelineError, match="digest tampered"):
         chain.verify()
+
+    # Float in initial_events must fail closed via canonical metadata validation
+    bad_body = {"seq": 1, "kind": "BAD", "payload": {"x": 1.5}, "prev": "0" * 64}
+    bad_dig = hashlib.sha256(json.dumps(bad_body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+    with pytest.raises(Exception):
+        AppendOnlyEventChain([{**bad_body, "digest": bad_dig}])
 
 
 def test_gtn_director_continuous_cycle_end_to_end() -> None:

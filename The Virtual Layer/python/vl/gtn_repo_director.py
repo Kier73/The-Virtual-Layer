@@ -131,6 +131,8 @@ def audit_python_source_strict(src: str, filename: str) -> dict[str, Any]:
             violations.append(f"FLOAT_LITERAL:{filename}:{node.lineno}")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             violations.append(f"TRUE_DIV_FLOAT:{filename}:{node.lineno}")
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Div):
+            violations.append(f"TRUE_DIV_FLOAT:{filename}:{node.lineno}")
 
     return {"ok": len(violations) == 0, "violations": violations}
 
@@ -232,7 +234,13 @@ def _synthesize_domain_module_and_test(
         mod_body = (
             "def validate_strong_etag_range(etag: str, start: int, end: int, total: int) -> dict[str, int | bool]:\n"
             '    """Fail-closed strong-ETag & inclusive HTTP 206 byte-range validator (zero floats)."""\n'
-            '    strong = bool(etag) and not etag.startswith("W/") and etag.startswith(\'"\') and etag.endswith(\'"\')\n'
+            '    strong = (\n'
+            '        len(etag) >= 2\n'
+            '        and not etag.startswith("W/")\n'
+            '        and etag.startswith(\'"\')\n'
+            '        and etag.endswith(\'"\')\n'
+            '        and all(ord(c) == 0x21 or (0x23 <= ord(c) <= 0x7E) for c in etag[1:-1])\n'
+            '    )\n'
             "    bounds_ok = 0 <= start <= end < total\n"
             "    span = (end - start + 1) if bounds_ok else 0\n"
             "    return {\n"
@@ -419,8 +427,8 @@ def execute_gtn_directive(
                     if not init_file.exists():
                         init_file.write_text('"""GTN-directed audited modules."""\n', encoding="utf-8")
 
-                mod_path.write_text(mod_src, encoding="utf-8")
-                test_path.write_text(test_src, encoding="utf-8")
+                mod_path.write_bytes(mod_src.encode("utf-8"))
+                test_path.write_bytes(test_src.encode("utf-8"))
 
                 # Run real pytest -W error::SyntaxWarning on the newly generated test file
                 env = dict(os.environ)

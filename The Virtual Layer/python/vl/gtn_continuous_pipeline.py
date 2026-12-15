@@ -78,8 +78,20 @@ def git_blob_sha1(data: bytes) -> str:
 
 
 def validate_strong_etag(etag: str) -> bool:
-    """Fail-closed RFC 9110 strong-ETag predicate (matches E-CPU PATH-GROUND-003)."""
-    return bool(etag) and not etag.startswith("W/") and etag.startswith('"') and etag.endswith('"') and len(etag) >= 2
+    """Fail-closed RFC 9110 strong-ETag predicate (matches E-CPU PATH-GROUND-003).
+
+    Enforces `opaque-tag = DQUOTE *etagc DQUOTE` where `etagc = %x21 / %x23-7E`
+    (rejects weak `W/` prefixes, single-quote `"`, internal quotes, spaces, and CR/LF).
+    """
+    if not etag or etag.startswith("W/") or len(etag) < 2:
+        return False
+    if not (etag.startswith('"') and etag.endswith('"')):
+        return False
+    for ch in etag[1:-1]:
+        code = ord(ch)
+        if not (code == 0x21 or (0x23 <= code <= 0x7E)):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +118,7 @@ class AppendOnlyEventChain:
             "payload": ev.get("payload"),
             "prev": ev.get("prev"),
         }
+        validate_canonical_metadata_v1(body["payload"])
         if body["seq"] != expected_seq or body["prev"] != self.head:
             raise ContinuousPipelineError(f"event chain discontinuity at seq={expected_seq}")
         expected_digest = hashlib.sha256(_canon_json(body).encode("utf-8")).hexdigest()
@@ -137,6 +150,7 @@ class AppendOnlyEventChain:
                 "payload": ev.get("payload"),
                 "prev": ev.get("prev"),
             }
+            validate_canonical_metadata_v1(body["payload"])
             if body["seq"] != idx or body["prev"] != prev:
                 raise ContinuousPipelineError(f"event chain broken at seq={idx}")
             dig = hashlib.sha256(_canon_json(body).encode("utf-8")).hexdigest()
@@ -383,8 +397,11 @@ class ECPUDataGatheringDAG:
             spec = self.nodes[nid]
             if spec.op == "repo_file_observe":
                 max_bytes = int(spec.params.get("max_bytes", 32768))
+                if max_bytes < 1:
+                    raise ContinuousPipelineError(f"max_bytes must be >= 1, got {max_bytes}")
                 fpath = self._resolve_allowlisted_file(str(spec.params["path"]))
-                data = fpath.read_bytes()[:max_bytes]
+                with fpath.open("rb") as fh:
+                    data = fh.read(max_bytes)
                 raw_blobs[nid] = data
                 res = {
                     "node_id": nid,
@@ -398,30 +415,49 @@ class ECPUDataGatheringDAG:
                 url = str(spec.params.get("url", ""))
                 etag = str(spec.params.get("etag", ""))
                 live_fetch = bool(spec.params.get("live_fetch", False))
+                allow_local_http = bool(spec.params.get("allow_local_http", False))
                 expected_sha256 = str(spec.params.get("expected_sha256", ""))
+                max_bytes = int(spec.params.get("max_bytes", 32768))
+                if max_bytes < 1:
+                    raise ContinuousPipelineError(f"max_bytes must be >= 1, got {max_bytes}")
                 if live_fetch:
-                    if not url.startswith("https://"):
+                    is_local = allow_local_http and (
+                        url.startswith("http://127.0.0.1:") or url.startswith("http://localhost:")
+                    )
+                    if not (url.startswith("https://") or is_local):
                         raise ContinuousPipelineError("live http_etag_observe requires https:// URL")
                     req = urllib.request.Request(url, headers={"User-Agent": "VL-ECPU-DAG/1.0"})
                     if etag:
+                        if not validate_strong_etag(etag):
+                            raise ContinuousPipelineError(f"weak or invalid ETag refused: {etag!r}")
                         req.add_header("If-None-Match", etag)
+                    if "range_start" in spec.params and "range_end" in spec.params:
+                        r_start = int(spec.params["range_start"])
+                        r_end = int(spec.params["range_end"])
+                        if not (0 <= r_start <= r_end):
+                            raise ContinuousPipelineError(f"invalid live byte range [{r_start}, {r_end}]")
+                        req.add_header("Range", f"bytes={r_start}-{r_end}")
                     try:
                         with urllib.request.urlopen(req, timeout=10) as resp:
-                            body = resp.read()[: int(spec.params.get("max_bytes", 32768))]
+                            body = resp.read(max_bytes)
                             resp_etag = str(resp.headers.get("ETag", ""))
                             http_status = int(resp.status)
                     except urllib.error.HTTPError as exc:
                         if exc.code == 304:
                             body = b""
-                            resp_etag = etag
+                            resp_etag = str(exc.headers.get("ETag", "")) if exc.headers else ""
+                            if not resp_etag:
+                                resp_etag = etag
                             http_status = 304
                         else:
                             raise ContinuousPipelineError(f"HTTP observe failed: {exc.code}") from exc
+                    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                        raise ContinuousPipelineError(f"HTTP observe transport error: {exc}") from exc
                     if not validate_strong_etag(resp_etag):
                         raise ContinuousPipelineError(f"weak or invalid ETag refused: {resp_etag!r}")
                     raw_blobs[nid] = body
                     sha = hashlib.sha256(body).hexdigest()
-                    if expected_sha256 and http_status == 200 and sha != expected_sha256:
+                    if expected_sha256 and http_status != 304 and sha != expected_sha256:
                         raise ContinuousPipelineError("live HTTP payload sha256 mismatch")
                     res = {
                         "node_id": nid,
@@ -441,7 +477,10 @@ class ECPUDataGatheringDAG:
                         raise ContinuousPipelineError(f"weak or invalid ETag refused: {etag!r}")
                     if not (0 <= start <= end < total):
                         raise ContinuousPipelineError(f"invalid inclusive byte range [{start}, {end}] of {total}")
-                    fixture_bytes = str(spec.params.get("fixture_text", "")).encode("utf-8")
+                    fixture_bytes = str(spec.params.get("fixture_text", "")).encode("utf-8")[:max_bytes]
+                    sha = hashlib.sha256(fixture_bytes).hexdigest()
+                    if expected_sha256 and sha != expected_sha256:
+                        raise ContinuousPipelineError("offline HTTP payload sha256 mismatch")
                     raw_blobs[nid] = fixture_bytes
                     res = {
                         "node_id": nid,
@@ -450,7 +489,7 @@ class ECPUDataGatheringDAG:
                         "strong_etag": True,
                         "span_bytes": end - start + 1,
                         "byte_length": len(fixture_bytes),
-                        "sha256": hashlib.sha256(fixture_bytes).hexdigest(),
+                        "sha256": sha,
                         "git_blob_sha1": git_blob_sha1(fixture_bytes),
                     }
             else:  # byte_vision_scan
