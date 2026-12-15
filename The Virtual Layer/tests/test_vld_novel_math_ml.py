@@ -22,7 +22,10 @@ def test_vld_novel_math_ml_lean436_theorems_and_real_eg2_empirical() -> None:
     assert res["lean_certificate"]["verified"] is True
     assert res["lean_certificate"]["zero_sorry_verified"] is True
     assert res["lean_certificate"]["axioms_clean"] is True
-    assert len(res["lean_certificate"]["required_theorems"]) == 7
+    assert len(res["lean_certificate"]["required_theorems"]) == 10
+    assert "hfwht_pow2_parseval" in res["lean_certificate"]["required_theorems"]
+    assert "hfwht_pow2_involution" in res["lean_certificate"]["required_theorems"]
+    assert "hfwht_pow2_distortion_equiv" in res["lean_certificate"]["required_theorems"]
     assert res["dual_audit"]["dual_auditor_parity"] is True
 
     emp = res["empirical_real_eg2"]

@@ -1,8 +1,8 @@
 {
-  "capsule_id": "vld-novel-math-ml-954e723a4b12dba0",
+  "capsule_id": "vld-novel-math-ml-28081afc344fb45a",
   "dual_audit": {
-    "audit_mjs_digest": "148670391030b552ae2c12f45bf3085a11825b68a9e7bceabd239f08e6514cb5",
-    "audit_py_digest": "148670391030b552ae2c12f45bf3085a11825b68a9e7bceabd239f08e6514cb5",
+    "audit_mjs_digest": "d96aeb1449a1249e8839b6c67baa2bb4148d4cb196580753f3562d43abb91b0a",
+    "audit_py_digest": "d96aeb1449a1249e8839b6c67baa2bb4148d4cb196580753f3562d43abb91b0a",
     "dual_auditor_parity": true
   },
   "empirical_real_eg2": {
@@ -46,6 +46,21 @@
         "Classical.choice",
         "Quot.sound"
       ],
+      "hfwht_pow2_distortion_equiv": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "hfwht_pow2_involution": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "hfwht_pow2_parseval": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
       "sheaf_byzantine_zero_false_negative": [
         "propext",
         "Classical.choice",
@@ -68,7 +83,7 @@
       ]
     },
     "axioms_clean": true,
-    "certificate_sha256": "0f1a7b6f4746f4881abc61e2e7386bbe70e8a5f076d6f3248a14767884c1f369",
+    "certificate_sha256": "05696d45ac232e52ababe4f167ccc5a774578ed8cc35e835fef520391ecce3c6",
     "disallowed_axioms": [],
     "lean_version": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
     "missing_axioms_reports": [],
@@ -79,7 +94,10 @@
       "ternary_optimal_scale_decomp",
       "ternary_cross_mul_equiv",
       "sheaf_byzantine_zero_false_negative",
-      "exact_int_polyploid_revocation"
+      "exact_int_polyploid_revocation",
+      "hfwht_pow2_parseval",
+      "hfwht_pow2_involution",
+      "hfwht_pow2_distortion_equiv"
     ],
     "returncode": 0,
     "stderr_excerpt": "",
@@ -115,8 +133,8 @@
       ]
     },
     "lean_axioms_clean": true,
-    "lean_source_sha256": "0f1a7b6f4746f4881abc61e2e7386bbe70e8a5f076d6f3248a14767884c1f369",
-    "lean_theorem_count": 7,
+    "lean_source_sha256": "05696d45ac232e52ababe4f167ccc5a774578ed8cc35e835fef520391ecce3c6",
+    "lean_theorem_count": 10,
     "lean_theorems_proved": [
       "fwht8_parseval_exact",
       "fwht8_distortion_equiv",
@@ -124,11 +142,14 @@
       "ternary_optimal_scale_decomp",
       "ternary_cross_mul_equiv",
       "sheaf_byzantine_zero_false_negative",
-      "exact_int_polyploid_revocation"
+      "exact_int_polyploid_revocation",
+      "hfwht_pow2_parseval",
+      "hfwht_pow2_involution",
+      "hfwht_pow2_distortion_equiv"
     ],
     "lean_verified": true,
     "lean_version": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
     "schema": "vl.novel-math-ml.receipt.v1"
   },
-  "payload_digest": "954e723a4b12dba09815d6d4e30490a4d78dde2441e740e979ebbf5f17fdc7c1"
+  "payload_digest": "28081afc344fb45a73edde63f7f4cbe3742b9765fb5ee8147d3de423f845a0bb"
 }

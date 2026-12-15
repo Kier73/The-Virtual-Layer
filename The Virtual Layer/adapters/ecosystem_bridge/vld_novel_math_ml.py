@@ -236,6 +236,156 @@ theorem sheaf_byzantine_zero_false_negative
 theorem exact_int_polyploid_revocation (h0 delta : Int) :
     (h0 + delta) - delta = h0 := by
   omega
+
+/-
+  Inductive Generalization for ALL k : Nat (n = 2^k, including n = 32 = 2^5
+  deployed in FWHT_TERNARY5):
+    8.  hfwht_pow2_parseval        : ||H_{2^k} x||_2^2 = 2^k ||x||_2^2 over Z
+    9.  hfwht_pow2_involution      : H_{2^k}(H_{2^k}(x)) = 2^k x over Z
+    10. hfwht_pow2_distortion_equiv: ||2^k x - a H_{2^k} q||_2^2 = 2^k ||H_{2^k} x - a q||_2^2
+-/
+
+inductive HVec : Nat -> Type where
+  | leaf (v : Int) : HVec 0
+  | node {k : Nat} (l r : HVec k) : HVec (k + 1)
+
+def hadd : {k : Nat} -> HVec k -> HVec k -> HVec k
+  | 0, .leaf a, .leaf b => .leaf (a + b)
+  | _ + 1, .node l1 r1, .node l2 r2 => .node (hadd l1 l2) (hadd r1 r2)
+
+def hsub : {k : Nat} -> HVec k -> HVec k -> HVec k
+  | 0, .leaf a, .leaf b => .leaf (a - b)
+  | _ + 1, .node l1 r1, .node l2 r2 => .node (hsub l1 l2) (hsub r1 r2)
+
+def hscale : {k : Nat} -> Int -> HVec k -> HVec k
+  | 0, c, .leaf a => .leaf (c * a)
+  | _ + 1, c, .node l r => .node (hscale c l) (hscale c r)
+
+def hnormSq : {k : Nat} -> HVec k -> Int
+  | 0, .leaf a => a * a
+  | _ + 1, .node l r => hnormSq l + hnormSq r
+
+def hfwht : {k : Nat} -> HVec k -> HVec k
+  | 0, .leaf a => .leaf a
+  | _ + 1, .node l r =>
+    let fl := hfwht l
+    let fr := hfwht r
+    .node (hadd fl fr) (hsub fl fr)
+
+theorem hadd_hsub_parallelogram :
+    ∀ {k : Nat} (x y : HVec k),
+      hnormSq (hadd x y) + hnormSq (hsub x y) = 2 * (hnormSq x + hnormSq y)
+  | 0, .leaf a, .leaf b => by simp only [hadd, hsub, hnormSq]; grind
+  | _ + 1, .node l1 r1, .node l2 r2 => by
+    simp only [hadd, hsub, hnormSq]
+    have ihl := hadd_hsub_parallelogram l1 l2
+    have ihr := hadd_hsub_parallelogram r1 r2
+    omega
+
+theorem hfwht_pow2_parseval :
+    ∀ {k : Nat} (x : HVec k),
+      hnormSq (hfwht x) = ((2 ^ k : Nat) : Int) * hnormSq x
+  | 0, .leaf a => by simp [hfwht, hnormSq]
+  | k + 1, .node l r => by
+    simp only [hfwht, hnormSq]
+    have hp := hadd_hsub_parallelogram (hfwht l) (hfwht r)
+    have ihl := hfwht_pow2_parseval l
+    have ihr := hfwht_pow2_parseval r
+    rw [hp, ihl, ihr]
+    have hpow : (((2 ^ (k + 1) : Nat) : Int)) = 2 * (((2 ^ k : Nat) : Int)) := by
+      rw [Nat.pow_succ]; push_cast; omega
+    rw [hpow]; grind
+
+theorem hadd_hsub_cancel_add :
+    ∀ {k : Nat} (x y : HVec k), hadd (hadd x y) (hsub x y) = hscale 2 x
+  | 0, .leaf a, .leaf b => by simp only [hadd, hsub, hscale]; congr 1; omega
+  | _ + 1, .node l1 r1, .node l2 r2 => by
+    simp only [hadd, hsub, hscale]
+    rw [hadd_hsub_cancel_add l1 l2, hadd_hsub_cancel_add r1 r2]
+
+theorem hadd_hsub_cancel_sub :
+    ∀ {k : Nat} (x y : HVec k), hsub (hadd x y) (hsub x y) = hscale 2 y
+  | 0, .leaf a, .leaf b => by simp only [hadd, hsub, hscale]; congr 1; omega
+  | _ + 1, .node l1 r1, .node l2 r2 => by
+    simp only [hadd, hsub, hscale]
+    rw [hadd_hsub_cancel_sub l1 l2, hadd_hsub_cancel_sub r1 r2]
+
+theorem hscale_mul :
+    ∀ {k : Nat} (c d : Int) (x : HVec k), hscale c (hscale d x) = hscale (c * d) x
+  | 0, c, d, .leaf a => by simp only [hscale]; congr 1; grind
+  | _ + 1, c, d, .node l r => by simp only [hscale]; rw [hscale_mul c d l, hscale_mul c d r]
+
+theorem hfwht_hadd :
+    ∀ {k : Nat} (x y : HVec k), hfwht (hadd x y) = hadd (hfwht x) (hfwht y)
+  | 0, .leaf a, .leaf b => by simp [hfwht, hadd]
+  | _ + 1, .node l1 r1, .node l2 r2 => by
+    simp only [hfwht, hadd]
+    rw [hfwht_hadd l1 l2, hfwht_hadd r1 r2]
+    have h1 : ∀ {m : Nat} (a b c d : HVec m),
+        hadd (hadd a b) (hadd c d) = hadd (hadd a c) (hadd b d) := by
+      intro m; induction m with
+      | zero => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd]; congr 1; omega
+      | succ m ih => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd]; congr 1 <;> apply ih
+    have h2 : ∀ {m : Nat} (a b c d : HVec m),
+        hsub (hadd a b) (hadd c d) = hadd (hsub a c) (hsub b d) := by
+      intro m; induction m with
+      | zero => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd, hsub]; congr 1; omega
+      | succ m ih => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd, hsub]; congr 1 <;> apply ih
+    rw [h1, h2]
+
+theorem hfwht_hsub :
+    ∀ {k : Nat} (x y : HVec k), hfwht (hsub x y) = hsub (hfwht x) (hfwht y)
+  | 0, .leaf a, .leaf b => by simp [hfwht, hsub]
+  | _ + 1, .node l1 r1, .node l2 r2 => by
+    simp only [hfwht, hsub]
+    rw [hfwht_hsub l1 l2, hfwht_hsub r1 r2]
+    have h1 : ∀ {m : Nat} (a b c d : HVec m),
+        hadd (hsub a b) (hsub c d) = hsub (hadd a c) (hadd b d) := by
+      intro m; induction m with
+      | zero => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd, hsub]; congr 1; omega
+      | succ m ih => intro a b c d; cases a; cases b; cases c; cases d; simp only [hadd, hsub]; congr 1 <;> apply ih
+    have h2 : ∀ {m : Nat} (a b c d : HVec m),
+        hsub (hsub a b) (hsub c d) = hsub (hsub a c) (hsub b d) := by
+      intro m; induction m with
+      | zero => intro a b c d; cases a; cases b; cases c; cases d; simp only [hsub]; congr 1; omega
+      | succ m ih => intro a b c d; cases a; cases b; cases c; cases d; simp only [hsub]; congr 1 <;> apply ih
+    rw [h1, h2]
+
+theorem hfwht_hscale :
+    ∀ {k : Nat} (c : Int) (x : HVec k), hfwht (hscale c x) = hscale c (hfwht x)
+  | 0, c, .leaf a => by simp [hfwht, hscale]
+  | _ + 1, c, .node l r => by
+    simp only [hfwht, hscale]
+    rw [hfwht_hscale c l, hfwht_hscale c r]
+    have h1 : ∀ {m : Nat} (a b : HVec m), hadd (hscale c a) (hscale c b) = hscale c (hadd a b) := by
+      intro m; induction m with
+      | zero => intro a b; cases a; cases b; simp only [hadd, hscale]; congr 1; grind
+      | succ m ih => intro a b; cases a; cases b; simp only [hadd, hscale]; congr 1 <;> apply ih
+    have h2 : ∀ {m : Nat} (a b : HVec m), hsub (hscale c a) (hscale c b) = hscale c (hsub a b) := by
+      intro m; induction m with
+      | zero => intro a b; cases a; cases b; simp only [hsub, hscale]; congr 1; grind
+      | succ m ih => intro a b; cases a; cases b; simp only [hsub, hscale]; congr 1 <;> apply ih
+    rw [h1, h2]
+
+theorem hfwht_pow2_involution :
+    ∀ {k : Nat} (x : HVec k), hfwht (hfwht x) = hscale ((2 ^ k : Nat) : Int) x
+  | 0, .leaf a => by simp only [hfwht, hscale]; congr 1; omega
+  | k + 1, .node l r => by
+    simp only [hfwht, hscale]
+    rw [hfwht_hadd, hfwht_hsub, hfwht_pow2_involution l, hfwht_pow2_involution r]
+    rw [hadd_hsub_cancel_add, hadd_hsub_cancel_sub, hscale_mul, hscale_mul]
+    have hpow : (2 : Int) * (((2 ^ k : Nat) : Int)) = (((2 ^ (k + 1) : Nat) : Int)) := by
+      rw [Nat.pow_succ]; push_cast; omega
+    rw [hpow]
+
+theorem hfwht_pow2_distortion_equiv :
+    ∀ {k : Nat} (x q : HVec k) (a : Int),
+      hnormSq (hsub (hscale ((2 ^ k : Nat) : Int) x) (hscale a (hfwht q))) =
+      ((2 ^ k : Nat) : Int) * hnormSq (hsub (hfwht x) (hscale a q)) := by
+  intro k x q a
+  have hp := hfwht_pow2_parseval (hsub (hfwht x) (hscale a q))
+  rw [hfwht_hsub, hfwht_pow2_involution, hfwht_hscale] at hp
+  exact hp
 """
 
 NOVEL_VLD_THEOREM_NAMES: tuple[str, ...] = (
@@ -246,6 +396,9 @@ NOVEL_VLD_THEOREM_NAMES: tuple[str, ...] = (
     "ternary_cross_mul_equiv",
     "sheaf_byzantine_zero_false_negative",
     "exact_int_polyploid_revocation",
+    "hfwht_pow2_parseval",
+    "hfwht_pow2_involution",
+    "hfwht_pow2_distortion_equiv",
 )
 
 

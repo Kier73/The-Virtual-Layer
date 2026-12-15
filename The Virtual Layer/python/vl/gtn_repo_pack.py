@@ -516,13 +516,13 @@ class GTNRepoPackRuntime:
 
     def tokenize(self, text: str) -> list[int]:
         """Deterministic zero-float greedy longest-match / wordpiece tokenizer over active EG2 vocab."""
-        if not text:
+        if not text or not text.strip():
             return [0]
         rows: list[int] = []
         t2r = self.token_to_row
         # Split on whitespace while preserving word-boundary marker '▁' (SentencePiece style)
-        for idx, word in enumerate(text.strip().split()):
-            sp_word = ("\u2581" + word) if idx > 0 else ("\u2581" + word)
+        for word in text.strip().split():
+            sp_word = "\u2581" + word
             if sp_word in t2r:
                 rows.append(t2r[sp_word])
                 continue

@@ -68,10 +68,18 @@ def test_gtn_repo_pack_768d_routing_revocation_and_tier2_scoring() -> None:
         ("stream http range etag virtual ground shard", "net_virtual"),
     ]
     for prompt, expected_domain in cases:
-        res = rt.route_domain(prompt, active_cartridges=[expected_domain])
-        assert res["best_domain"] == expected_domain
-        assert res["margin_q16"] > 0
-        assert res["revocation_exact_zero"] is True
+        # 1. Unbiased routing with ZERO cartridges mounted (no test leakage!)
+        unbiased = rt.route_domain(prompt)
+        assert unbiased["best_domain"] == expected_domain
+        assert unbiased["margin_q16"] > 0
+        # 2. Polyploid cartridge mount + exact Z^768 revocation (Delta_base == 0)
+        mounted = rt.route_domain(prompt, active_cartridges=[expected_domain])
+        assert mounted["best_domain"] == expected_domain
+        assert mounted["revocation_exact_zero"] is True
+
+    # Empty and whitespace-only prompts tokenize consistently
+    assert rt.tokenize("") == [0]
+    assert rt.tokenize("   \t\n  ") == [0]
 
     # Native Tier-2 Q16.16 LM scores real Python code well below uniform 8.000 bpb
     code_sample = b"def verify_seal(data: bytes) -> bool:\n    return (len(data) % 64) == 0\n"
@@ -118,28 +126,24 @@ def test_gtn_repo_director_all_directives_and_audited_in_repo_coding(tmp_path: P
     assert r3_bad["ok"] is False
     assert r3_bad["status"] == "REFUSED_H1_CONFLICT"
 
-    # 4. Audited in-repo coding inside temporary sandbox (actually runs pytest + AST + dual audit!)
-    # Note: generated test imports `from generated_by_gtn.<mod> import ...`, so use real sandbox_dir
-    # with a unique test module name and clean it up in finally.
-    from vl.gtn_repo_director import GENERATED_SANDBOX_DIR
-
+    # 4. Audited in-repo coding inside an isolated temporary sandbox (verifies custom sandbox_dir
+    #    works cleanly AND adversarial/unicode/metacharacter prompts cause zero injection)
     mname = "gtn_test_ephemeral_kernel"
-    try:
-        r4 = execute_gtn_directive(
-            directive="synthesize_and_audit_module",
-            prompt="prove fwht parseval isometry in lean theorem",
-            module_name=mname,
-            sandbox_dir=GENERATED_SANDBOX_DIR,
-        )
-        assert r4["ok"] is True
-        assert r4["status"] == "COMMITTED"
-        assert r4["result"]["routed_domain"] == "math_lean"
-        assert r4["result"]["pytest_passed"] is True
-        assert r4["result"]["ast_module_audit"]["ok"] is True
-        assert r4["dual_audit"]["dual_auditor_parity"] is True
-    finally:
-        (GENERATED_SANDBOX_DIR / f"{mname}.py").unlink(missing_ok=True)
-        (GENERATED_SANDBOX_DIR / f"test_{mname}.py").unlink(missing_ok=True)
+    adv_prompt = 'prove fwht parseval isometry in lean theorem; $(rm -rf /) """ \\n \u2603'
+    r4 = execute_gtn_directive(
+        directive="synthesize_and_audit_module",
+        prompt=adv_prompt,
+        module_name=mname,
+        sandbox_dir=tmp_path,
+    )
+    assert r4["ok"] is True
+    assert r4["status"] == "COMMITTED"
+    assert r4["result"]["routed_domain"] == "math_lean"
+    assert r4["result"]["pytest_passed"] is True
+    assert r4["result"]["ast_module_audit"]["ok"] is True
+    assert r4["dual_audit"]["dual_auditor_parity"] is True
+    assert (tmp_path / f"{mname}.py").is_file()
+    assert (tmp_path / f"test_{mname}.py").is_file()
 
 
 def test_gtn_director_security_refusals() -> None:
@@ -160,10 +164,37 @@ def test_gtn_director_security_refusals() -> None:
             target_file="../../Windows/win.ini",
         )
 
-    # AST auditor catches float literals and eval()
+    # Sibling-directory prefix-confusion traversal in target_file must be rejected fail-closed
+    from vl.gtn_repo_director import REPO_ROOT
+
+    sibling_dir = REPO_ROOT.parent / (REPO_ROOT.name + "-sibling-sec-test")
+    sibling_file = sibling_dir / "outside.py"
+    try:
+        sibling_dir.mkdir(exist_ok=True)
+        sibling_file.write_text("SECRET = 1\n", encoding="utf-8")
+        with pytest.raises(DirectorSecurityError):
+            execute_gtn_directive(
+                directive="score_code",
+                prompt="sibling escape",
+                target_file=f"../{sibling_dir.name}/outside.py",
+            )
+    finally:
+        sibling_file.unlink(missing_ok=True)
+        if sibling_dir.exists():
+            sibling_dir.rmdir()
+
+    # AST auditor catches float literals, true division, float() calls, complex literals, and eval()
     bad_float = audit_python_source_strict("x = 1.5\n", "bad.py")
     assert bad_float["ok"] is False
     assert any("FLOAT_LITERAL" in v for v in bad_float["violations"])
+
+    bad_div = audit_python_source_strict("x = 1 / 2\n", "bad.py")
+    assert bad_div["ok"] is False
+    assert any("TRUE_DIV_FLOAT" in v for v in bad_div["violations"])
+
+    bad_float_call = audit_python_source_strict("x = float(1)\n", "bad.py")
+    assert bad_float_call["ok"] is False
+    assert any("FORBIDDEN_CALL" in v for v in bad_float_call["violations"])
 
     bad_eval = audit_python_source_strict("eval('1+1')\n", "bad.py")
     assert bad_eval["ok"] is False

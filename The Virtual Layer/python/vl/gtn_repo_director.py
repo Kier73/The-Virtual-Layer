@@ -118,10 +118,12 @@ def audit_python_source_strict(src: str, filename: str) -> dict[str, Any]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in ("eval", "exec", "__import__", "compile"):
+            if node.func.id in ("eval", "exec", "__import__", "compile", "float", "complex"):
                 violations.append(f"FORBIDDEN_CALL:{filename}:{node.func.id}:{node.lineno}")
-        if isinstance(node, ast.Constant) and isinstance(node.value, float):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (float, complex)):
             violations.append(f"FLOAT_LITERAL:{filename}:{node.lineno}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            violations.append(f"TRUE_DIV_FLOAT:{filename}:{node.lineno}")
 
     return {"ok": len(violations) == 0, "violations": violations}
 
@@ -135,6 +137,8 @@ def _synthesize_domain_module_and_test(
     prompt: str,
     route_digest: str,
     base_model_sha256: str,
+    *,
+    import_prefix: str = "generated_by_gtn.",
 ) -> tuple[str, str]:
     """Generate a deterministic, strictly zero-float Python module + pytest test suite
     guided by the GTN model's semantic domain routing."""
@@ -183,7 +187,7 @@ def _synthesize_domain_module_and_test(
             "    }\n"
         )
         test_body = (
-            f"from generated_by_gtn.{module_name} import fwht8_int, verify_parseval_and_involution\n\n"
+            f"from {import_prefix}{module_name} import fwht8_int, verify_parseval_and_involution\n\n"
             "def test_gtn_generated_fwht8_parseval_and_involution() -> None:\n"
             "    res = verify_parseval_and_involution([3, -7, 11, 0, -5, 13, 2, -1])\n"
             '    assert res["parseval_exact"] is True\n'
@@ -209,7 +213,7 @@ def _synthesize_domain_module_and_test(
             "    }\n"
         )
         test_body = (
-            f"from generated_by_gtn.{module_name} import dual_integrity_seal, val5_guard\n\n"
+            f"from {import_prefix}{module_name} import dual_integrity_seal, val5_guard\n\n"
             "def test_gtn_generated_crypto_seal_tamper_sensitivity() -> None:\n"
             '    s1 = dual_integrity_seal(b"virtual-layer-gtn-seal")\n'
             '    s2 = dual_integrity_seal(b"virtual-layer-gtn-seak")\n'
@@ -232,7 +236,7 @@ def _synthesize_domain_module_and_test(
             "    }\n"
         )
         test_body = (
-            f"from generated_by_gtn.{module_name} import validate_strong_etag_range\n\n"
+            f"from {import_prefix}{module_name} import validate_strong_etag_range\n\n"
             "def test_gtn_generated_strong_etag_range_validator() -> None:\n"
             '    ok = validate_strong_etag_range(\'"abc123"\', 0, 4095, 1000000)\n'
             '    assert ok["admitted"] is True and ok["span_bytes"] == 4096\n'
@@ -261,7 +265,7 @@ def _synthesize_domain_module_and_test(
             "    return revoked == [int(b) for b in base]\n"
         )
         test_body = (
-            f"from generated_by_gtn.{module_name} import canonical_q16_dot, exact_polyploid_roundtrip\n\n"
+            f"from {import_prefix}{module_name} import canonical_q16_dot, exact_polyploid_roundtrip\n\n"
             "def test_gtn_generated_q16_dot_and_polyploid_roundtrip() -> None:\n"
             "    assert canonical_q16_dot([65536, 32768], [65536, 65536]) == 98304\n"
             "    assert exact_polyploid_roundtrip([16777216, -4096], [1, 777]) is True\n"
@@ -325,8 +329,9 @@ def execute_gtn_directive(
 
     elif directive == "score_code":
         rel = target_file.strip() or "python/vl/gtn_repo_pack.py"
-        candidate = (REPO_ROOT / rel).resolve()
-        if not str(candidate).startswith(str(REPO_ROOT.resolve())) or not candidate.is_file():
+        repo_resolved = REPO_ROOT.resolve()
+        candidate = (repo_resolved / rel).resolve()
+        if not candidate.is_relative_to(repo_resolved) or not candidate.is_file():
             raise DirectorSecurityError(f"Target file outside repo or missing: {rel!r}")
         raw = candidate.read_bytes()[:16384]
         lm_score = rt.score_bytes_tier2(raw)
@@ -374,46 +379,81 @@ def execute_gtn_directive(
             result_body["sheaf_check"] = sheaf
         else:
             mounted_route = rt.route_domain(prompt, active_cartridges=mount_list)
+            sandbox_resolved = Path(sandbox_dir).resolve()
+            in_default_sandbox = sandbox_resolved == GENERATED_SANDBOX_DIR.resolve()
+            import_prefix = "generated_by_gtn." if in_default_sandbox else ""
+
             mod_src, test_src = _synthesize_domain_module_and_test(
                 mname,
                 routed_domain,
                 prompt,
                 mounted_route["embedding_digest"],
                 rt.models["eg2_spine"]["container_sha256"],
+                import_prefix=import_prefix,
             )
             ast_mod = audit_python_source_strict(mod_src, f"{mname}.py")
             ast_test = audit_python_source_strict(test_src, f"test_{mname}.py")
             lm_code_score = rt.score_bytes_tier2(mod_src.encode("utf-8"))
 
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-            init_file = sandbox_dir / "__init__.py"
-            if not init_file.exists():
-                init_file.write_text('"""GTN-directed audited modules."""\n', encoding="utf-8")
+            mod_path = sandbox_resolved / f"{mname}.py"
+            test_path = sandbox_resolved / f"test_{mname}.py"
 
-            mod_path = sandbox_dir / f"{mname}.py"
-            test_path = sandbox_dir / f"test_{mname}.py"
-            mod_path.write_text(mod_src, encoding="utf-8")
-            test_path.write_text(test_src, encoding="utf-8")
-
-            # Run real pytest -W error::SyntaxWarning on the newly generated test file
-            env = dict(os.environ)
-            env["PYTHONPATH"] = f"{REPO_ROOT / 'python'}{os.pathsep}{REPO_ROOT}"
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-W", "error::SyntaxWarning", str(test_path)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            pytest_ok = proc.returncode == 0
-            all_agents_ok = bool(ast_mod["ok"] and ast_test["ok"] and pytest_ok and mounted_route["revocation_exact_zero"])
-
-            if not all_agents_ok:
-                # Fail-closed: remove unverified files
-                mod_path.unlink(missing_ok=True)
-                test_path.unlink(missing_ok=True)
+            # Fail-closed security ordering: NEVER write or execute code that fails AST audit
+            if not (ast_mod["ok"] and ast_test["ok"]):
+                pytest_rc = -1
+                pytest_ok = False
+                all_agents_ok = False
                 conflict_h1 = True
-                status = "REFUSED_AUDIT_FAILED"
+                status = "REFUSED_AST_AUDIT_FAILED"
+            else:
+                sandbox_resolved.mkdir(parents=True, exist_ok=True)
+                if in_default_sandbox:
+                    init_file = sandbox_resolved / "__init__.py"
+                    if not init_file.exists():
+                        init_file.write_text('"""GTN-directed audited modules."""\n', encoding="utf-8")
+
+                mod_path.write_text(mod_src, encoding="utf-8")
+                test_path.write_text(test_src, encoding="utf-8")
+
+                # Run real pytest -W error::SyntaxWarning on the newly generated test file
+                env = dict(os.environ)
+                py_paths = [str(REPO_ROOT / "python"), str(REPO_ROOT)]
+                if not in_default_sandbox:
+                    py_paths.insert(0, str(sandbox_resolved))
+                env["PYTHONPATH"] = os.pathsep.join(py_paths)
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-W", "error::SyntaxWarning", str(test_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                pytest_rc = int(proc.returncode)
+                pytest_ok = pytest_rc == 0
+                all_agents_ok = bool(pytest_ok and mounted_route["revocation_exact_zero"])
+
+                if not all_agents_ok:
+                    # Fail-closed: remove unverified files
+                    mod_path.unlink(missing_ok=True)
+                    test_path.unlink(missing_ok=True)
+                    conflict_h1 = True
+                    status = "REFUSED_AUDIT_FAILED"
+
+            repo_resolved = REPO_ROOT.resolve()
+            if all_agents_ok:
+                rel_mod = (
+                    str(mod_path.relative_to(repo_resolved)).replace("\\", "/")
+                    if mod_path.is_relative_to(repo_resolved)
+                    else str(mod_path).replace("\\", "/")
+                )
+                rel_test = (
+                    str(test_path.relative_to(repo_resolved)).replace("\\", "/")
+                    if test_path.is_relative_to(repo_resolved)
+                    else str(test_path).replace("\\", "/")
+                )
+            else:
+                rel_mod = ""
+                rel_test = ""
 
             result_body.update(
                 {
@@ -424,10 +464,10 @@ def execute_gtn_directive(
                     "ast_module_audit": ast_mod,
                     "ast_test_audit": ast_test,
                     "tier2_generated_code_score": lm_code_score,
-                    "pytest_returncode": int(proc.returncode),
+                    "pytest_returncode": pytest_rc,
                     "pytest_passed": pytest_ok,
-                    "generated_module_path": str(mod_path.relative_to(REPO_ROOT)).replace("\\", "/") if all_agents_ok else "",
-                    "generated_test_path": str(test_path.relative_to(REPO_ROOT)).replace("\\", "/") if all_agents_ok else "",
+                    "generated_module_path": rel_mod,
+                    "generated_test_path": rel_test,
                     "generated_module_sha256": hashlib.sha256(mod_src.encode("utf-8")).hexdigest() if all_agents_ok else "",
                 }
             )
