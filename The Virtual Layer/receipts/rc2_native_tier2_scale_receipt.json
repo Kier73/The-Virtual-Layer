@@ -1,26 +1,29 @@
 {
-  "capsule_digest": "b9baf6517c82a7cc8a3a71c031988c34ba374bebb359334c74aa3ee99b014bbd",
+  "capsule_digest": "e9c7ccaa655695439b8ed979bb70c03f3177ea347eab67c9432a5ea54aedde6e",
   "contains_float": false,
   "dual_audit": {
-    "audit_mjs_digest": "6df17991677f0fb0ad6586f8ea84d43a7c0a3c56f75187f927f3a5a201af6f1a",
-    "audit_py_digest": "6df17991677f0fb0ad6586f8ea84d43a7c0a3c56f75187f927f3a5a201af6f1a",
+    "audit_mjs_digest": "50b83242e300c48881c216160275380cedc313ce2ea570b6c030f790d97e18fa",
+    "audit_py_digest": "50b83242e300c48881c216160275380cedc313ce2ea570b6c030f790d97e18fa",
     "dual_auditor_parity": true
   },
   "part_a_real_corpus_tier2_vs_fp64": {
-    "active_order3_contexts": 11119,
-    "corpus_sha256": "6e51813f9738b7c483801adfba0798a668c8d5472e5f1dd9e792dbd8c542684a",
-    "dense_fp64_val_milli_bpb": 2828,
-    "elapsed_ms": 280,
-    "entropy_reduction_ppm": 647375,
-    "native_tier2_q16_val_milli_bpb": 2821,
-    "q16_vs_fp64_gap_milli_bpb": 7,
+    "active_contexts": 256,
+    "corpus_sha256": "6c51b6eab1d73ce0eaa3b501aaab4496ec9ad2f1ab9c0416caa65eb8ebf26c7a",
+    "dense_fp64_val_milli_bpb": 4246,
+    "elapsed_ms": 1357,
+    "entropy_reduction_ppm": 469125,
+    "fp64_top1_next_byte_acc_ppm": 333298,
+    "learned_parameters": 65536,
+    "native_tier2_q16_val_milli_bpb": 4247,
+    "q16_vs_fp64_gap_milli_bpb": 1,
     "tracks_fp64_within_50_milli_bpb": true,
-    "train_bytes": 226646,
+    "train_bytes": 228075,
     "train_file_count": 11,
+    "training_epochs": 24,
     "uniform_baseline_milli_bpb": 8000,
     "val_bytes": 28973,
     "val_file_count": 2,
-    "val_top1_next_byte_acc_ppm": 509198
+    "val_top1_next_byte_acc_ppm": 333298
   },
   "part_b_real_768d_multimodal_polyploid": {
     "audio_12l_real_weight_layers": 12,
@@ -38,12 +41,13 @@
       "genomics_bio",
       "distributed_bft"
     ],
-    "elapsed_ms": 73427,
+    "elapsed_ms": 100265,
     "embedding_dim": 768,
     "full_gtn_bytes": 358250240,
     "full_gtn_file": "eg2_full_hybrid_v1.gtn",
     "mean_base_margin_q16": 2722,
-    "mean_mounted_margin_q16": 3737,
+    "mean_mounted_margin_q16": 2865,
+    "mounted_recall_at_1_ppm": 1000000,
     "polyploid_768d_admissions": [
       {
         "admitted": true,
@@ -81,11 +85,12 @@
     "text_gtn_bytes": 149827840,
     "text_gtn_file": "eg2_text_hybrid_v1.gtn",
     "tokenizer_vocab_size": 262144,
-    "vision_16l_real_weight_layers": 16
+    "vision_16l_real_weight_layers": 16,
+    "zero_test_leakage": true
   },
   "schema": "vl.rc2.native-tier2-scale.receipt.v1",
   "summary": {
     "rc2_passed": true,
-    "receipt_digest": "9bf5b70e7d7fbd87363a21131b1457eff8650787b76bad9fabecb5c05944ac3b"
+    "receipt_digest": "b3dbf488cb32491ca53df8a4f7fa31fe9013d7ccf70e4dd86e3c9b97b4637acb"
   }
 }

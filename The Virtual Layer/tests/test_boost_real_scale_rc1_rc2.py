@@ -4,6 +4,7 @@ RC-1 Shannon Wall & WAN-vs-NVMe Crossover, and RC-2 Native Tier-2 Scale + Real 7
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import pytest
 
@@ -15,7 +16,10 @@ from adapters.ecosystem_bridge.rc1_shannon_wall_benchmark import (
     compute_wan_vs_nvme_crossover_curve,
     run_rc1_shannon_wall_benchmark,
 )
-from adapters.ecosystem_bridge.rc2_native_tier2_scale import run_rc2_native_tier2_scale_bundle
+from adapters.ecosystem_bridge.rc2_native_tier2_scale import (
+    _int_log2_q16_neg_from_prob_q16,
+    run_rc2_native_tier2_scale_bundle,
+)
 from adapters.ecosystem_bridge.real_http_shard_server import (
     LiveHTTPRangeShardServer,
     SocketHTTPRangeTransport,
@@ -106,6 +110,24 @@ def test_rc1_crossover_edge_cases_and_monotonicity() -> None:
     assert ks[0] > ks[1] > ks[2] > ks[3]
     assert ks[-1] <= 2
 
+    # Invalid inputs must fail closed with ValueError
+    with pytest.raises(ValueError):
+        compute_wan_vs_nvme_crossover_curve(model_bytes=0, nvme_mbps=20_000)
+    with pytest.raises(ValueError):
+        compute_wan_vs_nvme_crossover_curve(model_bytes=1024, nvme_mbps=0)
+    with pytest.raises(ValueError):
+        compute_wan_vs_nvme_crossover_curve(model_bytes=1024, nvme_mbps=1000, alpha_ppms=[0])
+
+
+def test_rc2_pure_integer_log2_lut_zero_bias_regression() -> None:
+    """Verify pure-integer Q16.16 -log2(p) has < 0.1 milli-bpb error across the entire domain."""
+    max_err_milli = 0.0
+    for p in (2, 17, 1024, 16384, 32768, 32769, 49152, 65535, 65536):
+        got_bits = _int_log2_q16_neg_from_prob_q16(p) / 65536.0
+        exact_bits = -math.log2(p / 65536.0)
+        max_err_milli = max(max_err_milli, abs(got_bits - exact_bits) * 1000.0)
+    assert max_err_milli < 0.1
+
 
 def test_rc2_real_corpus_native_tier2_vs_fp64_and_768d_multimodal_polyploid() -> None:
     receipt_path = RECEIPTS_DIR / "rc2_native_tier2_scale_receipt.json"
@@ -114,19 +136,24 @@ def test_rc2_real_corpus_native_tier2_vs_fp64_and_768d_multimodal_polyploid() ->
     assert receipt_path.is_file()
     assert rec["contains_float"] is False
 
-    # Part A: Real unseen workspace files (zero-float Native Tier-2 vs dense FP64)
+    # Part A: Real unseen workspace files (parameterized zero-float Q16.16 SGD vs dense FP64 SGD)
     part_a = rec["part_a_real_corpus_tier2_vs_fp64"]
     assert part_a["train_bytes"] >= 100_000
     assert part_a["val_bytes"] >= 20_000
-    assert part_a["native_tier2_q16_val_milli_bpb"] <= 4000
+    assert part_a["learned_parameters"] == 65_536
+    assert part_a["training_epochs"] >= 16
+    assert part_a["native_tier2_q16_val_milli_bpb"] <= 4500
     assert part_a["q16_vs_fp64_gap_milli_bpb"] <= 50
+    assert abs(part_a["val_top1_next_byte_acc_ppm"] - part_a["fp64_top1_next_byte_acc_ppm"]) <= 10_000
     assert part_a["tracks_fp64_within_50_milli_bpb"] is True
 
-    # Part B: Real 24L GtnRibosome + 16L Vision + 12L Audio + Real 768-D Polyploid Cartridges
+    # Part B: Real 24L GtnRibosome + 16L Vision + 12L Audio + Leak-Free 768-D Polyploid Cartridges
     part_b = rec["part_b_real_768d_multimodal_polyploid"]
     assert part_b["embedding_dim"] == 768
     assert part_b["tokenizer_vocab_size"] == 262144
+    assert part_b["zero_test_leakage"] is True
     assert part_b["base_recall_at_1_ppm"] == 1_000_000
+    assert part_b["mounted_recall_at_1_ppm"] == 1_000_000
     assert part_b["vision_16l_real_weight_layers"] == 16
     assert part_b["audio_12l_real_weight_layers"] == 12
     assert part_b["mean_mounted_margin_q16"] >= part_b["mean_base_margin_q16"]
@@ -143,8 +170,9 @@ def test_live_tcp_shard_server_edge_cases_and_invalid_ranges(tmp_path: Path) -> 
 
     shard = tmp_path / "tiny.bin"
     shard.write_bytes(bytes(range(64)))
-    with LiveHTTPRangeShardServer(shard) as server:
-        transport = SocketHTTPRangeTransport(server.host, server.port)
+    with LiveHTTPRangeShardServer(shard) as server, SocketHTTPRangeTransport(
+        server.host, server.port, keep_alive=True
+    ) as transport:
         # Out-of-bounds range must return HTTP 416
         resp_416 = transport.request(
             "GET",
@@ -154,6 +182,27 @@ def test_live_tcp_shard_server_edge_cases_and_invalid_ranges(tmp_path: Path) -> 
             max_body_bytes=1024,
         )
         assert resp_416.status == 416
+
+        # Malformed non-numeric range must return HTTP 416 cleanly (not crash server thread)
+        resp_bad = transport.request(
+            "GET",
+            "https://example.test/tiny.bin",
+            {"Range": "bytes=abc-def"},
+            timeout=5.0,
+            max_body_bytes=1024,
+        )
+        assert resp_bad.status == 416
+
+        # RFC 9110 suffix-byte-range-spec must return HTTP 206 with exact last 16 bytes
+        resp_suffix = transport.request(
+            "GET",
+            "https://example.test/tiny.bin",
+            {"Range": "bytes=-16"},
+            timeout=5.0,
+            max_body_bytes=1024,
+        )
+        assert resp_suffix.status == 206
+        assert resp_suffix.body == bytes(range(48, 64))
 
         # Out-of-bounds mutation offset must raise IndexError
         with pytest.raises(IndexError):

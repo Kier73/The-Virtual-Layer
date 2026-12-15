@@ -1,9 +1,9 @@
 {
-  "capsule_digest": "cc308e0cd1f61917e86be1e67611a128c9fca50130093c54fa49ae5dabcfb703",
+  "capsule_digest": "73c693b0ba9c174ad59f31fd8b9e3f463d0c2b5ddc61cdff69bbc2dae0da5d63",
   "contains_float": false,
   "dual_audit": {
-    "audit_mjs_digest": "ad8285d1dd991dac02d5d5c0bd50d47b58bd120944ddb40041519f8322f51848",
-    "audit_py_digest": "ad8285d1dd991dac02d5d5c0bd50d47b58bd120944ddb40041519f8322f51848",
+    "audit_mjs_digest": "46ddb0e94c498d6eea293f83dd7df5fd006ee3bc414a4e96b9389ada6372ff7f",
+    "audit_py_digest": "46ddb0e94c498d6eea293f83dd7df5fd006ee3bc414a4e96b9389ada6372ff7f",
     "dual_auditor_parity": true
   },
   "eg2_crossover_curve": [
@@ -16,37 +16,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 476453328,
+          "t_nvme_cold_us": 476453369,
           "t_wan_us": 516452,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 476454636,
+          "t_nvme_cold_us": 476454800,
           "t_wan_us": 2065808,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 476459868,
+          "t_nvme_cold_us": 476460524,
           "t_wan_us": 8263232,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 476480796,
+          "t_nvme_cold_us": 476483420,
           "t_wan_us": 33052928,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 476564508,
+          "t_nvme_cold_us": 476575004,
           "t_wan_us": 132211712,
           "winner": "WAN_TIER0_GTNS"
         }
       ],
       "t_download_us": 476452892,
-      "t_step_nvme_us": 436,
+      "t_step_nvme_us": 477,
       "t_step_wan_us": 516452,
       "wan_mbps": 25
     },
@@ -59,37 +59,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 476457258,
+          "t_nvme_cold_us": 476457670,
           "t_wan_us": 4804528,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 476470356,
+          "t_nvme_cold_us": 476472004,
           "t_wan_us": 19218112,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 476522748,
+          "t_nvme_cold_us": 476529340,
           "t_wan_us": 76872448,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 476732316,
+          "t_nvme_cold_us": 476758684,
           "t_wan_us": 307489792,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 477570588,
+          "t_nvme_cold_us": 477676060,
           "t_wan_us": 1229959168,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 476452892,
-      "t_step_nvme_us": 4366,
+      "t_step_nvme_us": 4778,
       "t_step_wan_us": 4804528,
       "wan_mbps": 25
     },
@@ -102,37 +102,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 476474723,
+          "t_nvme_cold_us": 476476783,
           "t_wan_us": 23862644,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 476540216,
+          "t_nvme_cold_us": 476548456,
           "t_wan_us": 95450576,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 476802188,
+          "t_nvme_cold_us": 476835148,
           "t_wan_us": 381802304,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 477850076,
+          "t_nvme_cold_us": 477981916,
           "t_wan_us": 1527209216,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 482041628,
+          "t_nvme_cold_us": 482568988,
           "t_wan_us": 6108836864,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 476452892,
-      "t_step_nvme_us": 21831,
+      "t_step_nvme_us": 23891,
       "t_step_wan_us": 23862644,
       "wan_mbps": 25
     },
@@ -145,37 +145,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 476889524,
+          "t_nvme_cold_us": 476930721,
           "t_wan_us": 476492892,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 478199420,
+          "t_nvme_cold_us": 478364208,
           "t_wan_us": 1905971568,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 483439004,
+          "t_nvme_cold_us": 484098156,
           "t_wan_us": 7623886272,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 504397340,
+          "t_nvme_cold_us": 507033948,
           "t_wan_us": 30495545088,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 588230684,
+          "t_nvme_cold_us": 598777116,
           "t_wan_us": 121982180352,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 476452892,
-      "t_step_nvme_us": 436632,
+      "t_step_nvme_us": 477829,
       "t_step_wan_us": 476492892,
       "wan_mbps": 25
     },
@@ -188,37 +188,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 119113659,
+          "t_nvme_cold_us": 119113700,
           "t_wan_us": 144113,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 119114967,
+          "t_nvme_cold_us": 119115131,
           "t_wan_us": 576452,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 119120199,
+          "t_nvme_cold_us": 119120855,
           "t_wan_us": 2305808,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 119141127,
+          "t_nvme_cold_us": 119143751,
           "t_wan_us": 9223232,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 119224839,
+          "t_nvme_cold_us": 119235335,
           "t_wan_us": 36892928,
           "winner": "WAN_TIER0_GTNS"
         }
       ],
       "t_download_us": 119113223,
-      "t_step_nvme_us": 436,
+      "t_step_nvme_us": 477,
       "t_step_wan_us": 144113,
       "wan_mbps": 100
     },
@@ -231,37 +231,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 119117589,
+          "t_nvme_cold_us": 119118001,
           "t_wan_us": 1216132,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 119130687,
+          "t_nvme_cold_us": 119132335,
           "t_wan_us": 4864528,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 119183079,
+          "t_nvme_cold_us": 119189671,
           "t_wan_us": 19458112,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 119392647,
+          "t_nvme_cold_us": 119419015,
           "t_wan_us": 77832448,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 120230919,
+          "t_nvme_cold_us": 120336391,
           "t_wan_us": 311329792,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 119113223,
-      "t_step_nvme_us": 4366,
+      "t_step_nvme_us": 4778,
       "t_step_wan_us": 1216132,
       "wan_mbps": 100
     },
@@ -274,37 +274,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 119135054,
+          "t_nvme_cold_us": 119137114,
           "t_wan_us": 5980661,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 119200547,
+          "t_nvme_cold_us": 119208787,
           "t_wan_us": 23922644,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 119462519,
+          "t_nvme_cold_us": 119495479,
           "t_wan_us": 95690576,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 120510407,
+          "t_nvme_cold_us": 120642247,
           "t_wan_us": 382762304,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 124701959,
+          "t_nvme_cold_us": 125229319,
           "t_wan_us": 1531049216,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 119113223,
-      "t_step_nvme_us": 21831,
+      "t_step_nvme_us": 23891,
       "t_step_wan_us": 5980661,
       "wan_mbps": 100
     },
@@ -317,80 +317,80 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 119549855,
+          "t_nvme_cold_us": 119591052,
           "t_wan_us": 119138223,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 120859751,
+          "t_nvme_cold_us": 121024539,
           "t_wan_us": 476552892,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 126099335,
+          "t_nvme_cold_us": 126758487,
           "t_wan_us": 1906211568,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 147057671,
+          "t_nvme_cold_us": 149694279,
           "t_wan_us": 7624846272,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 230891015,
+          "t_nvme_cold_us": 241437447,
           "t_wan_us": 30499385088,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 119113223,
-      "t_step_nvme_us": 436632,
+      "t_step_nvme_us": 477829,
       "t_step_wan_us": 119138223,
       "wan_mbps": 100
     },
     {
       "active_bytes_per_step": 1488915,
       "alpha_ppm": 1000,
-      "k_crossover_steps": 621,
+      "k_crossover_steps": 622,
       "regime": "SPARSE",
       "rtt_ms": 15,
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 23823080,
+          "t_nvme_cold_us": 23823121,
           "t_wan_us": 38822,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 23824388,
+          "t_nvme_cold_us": 23824552,
           "t_wan_us": 155288,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 23829620,
+          "t_nvme_cold_us": 23830276,
           "t_wan_us": 621152,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 23850548,
+          "t_nvme_cold_us": 23853172,
           "t_wan_us": 2484608,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 23934260,
+          "t_nvme_cold_us": 23944756,
           "t_wan_us": 9938432,
           "winner": "WAN_TIER0_GTNS"
         }
       ],
       "t_download_us": 23822644,
-      "t_step_nvme_us": 436,
+      "t_step_nvme_us": 477,
       "t_step_wan_us": 38822,
       "wan_mbps": 500
     },
@@ -403,37 +403,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 23827010,
+          "t_nvme_cold_us": 23827422,
           "t_wan_us": 253226,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 23840108,
+          "t_nvme_cold_us": 23841756,
           "t_wan_us": 1012904,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 23892500,
+          "t_nvme_cold_us": 23899092,
           "t_wan_us": 4051616,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 24102068,
+          "t_nvme_cold_us": 24128436,
           "t_wan_us": 16206464,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 24940340,
+          "t_nvme_cold_us": 25045812,
           "t_wan_us": 64825856,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 23822644,
-      "t_step_nvme_us": 4366,
+      "t_step_nvme_us": 4778,
       "t_step_wan_us": 253226,
       "wan_mbps": 500
     },
@@ -446,37 +446,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 23844475,
+          "t_nvme_cold_us": 23846535,
           "t_wan_us": 1206132,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 23909968,
+          "t_nvme_cold_us": 23918208,
           "t_wan_us": 4824528,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 24171940,
+          "t_nvme_cold_us": 24204900,
           "t_wan_us": 19298112,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 25219828,
+          "t_nvme_cold_us": 25351668,
           "t_wan_us": 77192448,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 29411380,
+          "t_nvme_cold_us": 29938740,
           "t_wan_us": 308769792,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 23822644,
-      "t_step_nvme_us": 21831,
+      "t_step_nvme_us": 23891,
       "t_step_wan_us": 1206132,
       "wan_mbps": 500
     },
@@ -489,80 +489,80 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 24259276,
+          "t_nvme_cold_us": 24300473,
           "t_wan_us": 23837644,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 25569172,
+          "t_nvme_cold_us": 25733960,
           "t_wan_us": 95350576,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 30808756,
+          "t_nvme_cold_us": 31467908,
           "t_wan_us": 381402304,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 51767092,
+          "t_nvme_cold_us": 54403700,
           "t_wan_us": 1525609216,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 135600436,
+          "t_nvme_cold_us": 146146868,
           "t_wan_us": 6102436864,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 23822644,
-      "t_step_nvme_us": 436632,
+      "t_step_nvme_us": 477829,
       "t_step_wan_us": 23837644,
       "wan_mbps": 500
     },
     {
       "active_bytes_per_step": 1488915,
       "alpha_ppm": 1000,
-      "k_crossover_steps": 555,
+      "k_crossover_steps": 556,
       "regime": "SPARSE",
       "rtt_ms": 10,
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 11911758,
+          "t_nvme_cold_us": 11911799,
           "t_wan_us": 21911,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 11913066,
+          "t_nvme_cold_us": 11913230,
           "t_wan_us": 87644,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 11918298,
+          "t_nvme_cold_us": 11918954,
           "t_wan_us": 350576,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 11939226,
+          "t_nvme_cold_us": 11941850,
           "t_wan_us": 1402304,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 12022938,
+          "t_nvme_cold_us": 12033434,
           "t_wan_us": 5609216,
           "winner": "WAN_TIER0_GTNS"
         }
       ],
       "t_download_us": 11911322,
-      "t_step_nvme_us": 436,
+      "t_step_nvme_us": 477,
       "t_step_wan_us": 21911,
       "wan_mbps": 1000
     },
@@ -575,37 +575,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 11915688,
+          "t_nvme_cold_us": 11916100,
           "t_wan_us": 129113,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 11928786,
+          "t_nvme_cold_us": 11930434,
           "t_wan_us": 516452,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 11981178,
+          "t_nvme_cold_us": 11987770,
           "t_wan_us": 2065808,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 12190746,
+          "t_nvme_cold_us": 12217114,
           "t_wan_us": 8263232,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 13029018,
+          "t_nvme_cold_us": 13134490,
           "t_wan_us": 33052928,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 11911322,
-      "t_step_nvme_us": 4366,
+      "t_step_nvme_us": 4778,
       "t_step_wan_us": 129113,
       "wan_mbps": 1000
     },
@@ -618,37 +618,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 11933153,
+          "t_nvme_cold_us": 11935213,
           "t_wan_us": 605566,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 11998646,
+          "t_nvme_cold_us": 12006886,
           "t_wan_us": 2422264,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 12260618,
+          "t_nvme_cold_us": 12293578,
           "t_wan_us": 9689056,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 13308506,
+          "t_nvme_cold_us": 13440346,
           "t_wan_us": 38756224,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 17500058,
+          "t_nvme_cold_us": 18027418,
           "t_wan_us": 155024896,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 11911322,
-      "t_step_nvme_us": 21831,
+      "t_step_nvme_us": 23891,
       "t_step_wan_us": 605566,
       "wan_mbps": 1000
     },
@@ -661,37 +661,37 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 12347954,
+          "t_nvme_cold_us": 12389151,
           "t_wan_us": 11921322,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 4,
-          "t_nvme_cold_us": 13657850,
+          "t_nvme_cold_us": 13822638,
           "t_wan_us": 47685288,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 18897434,
+          "t_nvme_cold_us": 19556586,
           "t_wan_us": 190741152,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 39855770,
+          "t_nvme_cold_us": 42492378,
           "t_wan_us": 762964608,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 123689114,
+          "t_nvme_cold_us": 134235546,
           "t_wan_us": 3051858432,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 11911322,
-      "t_step_nvme_us": 436632,
+      "t_step_nvme_us": 477829,
       "t_step_wan_us": 11921322,
       "wan_mbps": 1000
     }
@@ -857,31 +857,31 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 42951247361,
+          "t_nvme_cold_us": 42951395909,
           "t_wan_us": 429521729,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 42974863376,
+          "t_nvme_cold_us": 42977240144,
           "t_wan_us": 6872347664,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 43050434624,
+          "t_nvme_cold_us": 43059941696,
           "t_wan_us": 27489390656,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 43352719616,
+          "t_nvme_cold_us": 43390747904,
           "t_wan_us": 109957562624,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 42949672960,
-      "t_step_nvme_us": 1574401,
+      "t_step_nvme_us": 1722949,
       "t_step_wan_us": 429521729,
       "wan_mbps": 100
     },
@@ -894,68 +894,68 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 43107113110,
+          "t_nvme_cold_us": 43121967861,
           "t_wan_us": 42949697960,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 45468715360,
+          "t_nvme_cold_us": 45706391376,
           "t_wan_us": 687195167360,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 53025842560,
+          "t_nvme_cold_us": 53976546624,
           "t_wan_us": 2748780669440,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 83254351360,
+          "t_nvme_cold_us": 87057167616,
           "t_wan_us": 10995122677760,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 42949672960,
-      "t_step_nvme_us": 157440150,
+      "t_step_nvme_us": 172294901,
       "t_step_wan_us": 42949697960,
       "wan_mbps": 100
     },
     {
       "active_bytes_per_step": 5368709120,
       "alpha_ppm": 10000,
-      "k_crossover_steps": 104,
+      "k_crossover_steps": 105,
       "regime": "SPARSE",
       "rtt_ms": 10,
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 4296541697,
+          "t_nvme_cold_us": 4296690245,
           "t_wan_us": 42959672,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 4320157712,
+          "t_nvme_cold_us": 4322534480,
           "t_wan_us": 687354752,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 4395728960,
+          "t_nvme_cold_us": 4405236032,
           "t_wan_us": 2749419008,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 4698013952,
+          "t_nvme_cold_us": 4736042240,
           "t_wan_us": 10997676032,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 4294967296,
-      "t_step_nvme_us": 1574401,
+      "t_step_nvme_us": 1722949,
       "t_step_wan_us": 42959672,
       "wan_mbps": 1000
     },
@@ -968,31 +968,31 @@
       "steps": [
         {
           "steps_k": 1,
-          "t_nvme_cold_us": 4452407446,
+          "t_nvme_cold_us": 4467262197,
           "t_wan_us": 4294977296,
           "winner": "WAN_TIER0_GTNS"
         },
         {
           "steps_k": 16,
-          "t_nvme_cold_us": 6814009696,
+          "t_nvme_cold_us": 7051685712,
           "t_wan_us": 68719636736,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 64,
-          "t_nvme_cold_us": 14371136896,
+          "t_nvme_cold_us": 15321840960,
           "t_wan_us": 274878546944,
           "winner": "LOCAL_NVME"
         },
         {
           "steps_k": 256,
-          "t_nvme_cold_us": 44599645696,
+          "t_nvme_cold_us": 48402461952,
           "t_wan_us": 1099514187776,
           "winner": "LOCAL_NVME"
         }
       ],
       "t_download_us": 4294967296,
-      "t_step_nvme_us": 157440150,
+      "t_step_nvme_us": 172294901,
       "t_step_wan_us": 4294977296,
       "wan_mbps": 1000
     }
@@ -1007,18 +1007,18 @@
   },
   "io_benchmark": {
     "disk_sparse_bytes": 2097152,
-    "disk_sparse_us": 615,
+    "disk_sparse_us": 673,
     "file_bytes": 1488915288,
-    "nvme_rand_mbps": 27280,
-    "nvme_seq_mbps": 22392,
+    "nvme_rand_mbps": 24928,
+    "nvme_seq_mbps": 16312,
     "seq_read_bytes": 8388608,
-    "seq_read_us": 2997,
+    "seq_read_us": 4114,
     "slice_bytes": 65536,
     "sparse_slices": 32,
     "tcp_http206_bytes": 2097152,
-    "tcp_http206_per_req_us": 10626,
-    "tcp_http206_us": 340043,
-    "tcp_loopback_http206_mbps": 49
+    "tcp_http206_per_req_us": 837,
+    "tcp_http206_us": 26815,
+    "tcp_loopback_http206_mbps": 625
   },
   "model_file": "model.safetensors",
   "schema": "vl.rc1.shannon-wall-crossover.receipt.v1",

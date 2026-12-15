@@ -40,17 +40,27 @@ def _compute_file_strong_etag(file_path: Path, mutation_epoch: int = 0) -> str:
 
 
 def _parse_range_header(range_header: str, total: int) -> tuple[int, int] | None:
-    """Parse RFC 9110 `Range: bytes=start-end` or `bytes=start-` into inclusive `(start, end)`."""
-    if not range_header or not range_header.lower().startswith("bytes="):
+    """Parse RFC 9110 `Range: bytes=start-end`, `bytes=start-`, or suffix `bytes=-N` into inclusive `(start, end)`."""
+    if total <= 0 or not range_header or not range_header.lower().startswith("bytes="):
         return None
     spec = range_header[6:].strip()
     if "," in spec or "-" not in spec:
         return None
     start_s, end_s = spec.split("-", 1)
-    if not start_s:
+    try:
+        if not start_s:
+            # RFC 9110 §14.1.2 suffix-byte-range-spec: bytes=-N
+            if not end_s:
+                return None
+            suffix_len = int(end_s)
+            if suffix_len <= 0:
+                return None
+            start = max(0, total - suffix_len)
+            return start, total - 1
+        start = int(start_s)
+        end = (total - 1) if end_s == "" else min(int(end_s), total - 1)
+    except ValueError:
         return None
-    start = int(start_s)
-    end = (total - 1) if end_s == "" else min(int(end_s), total - 1)
     if start < 0 or start >= total or end < start:
         return None
     return start, end
@@ -79,15 +89,23 @@ class LiveHTTPRangeShardServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def _should_close(self) -> bool:
+                conn_hdr = (self.headers.get("Connection") or "").lower()
+                return "close" in conn_hdr
+
             def _send_empty(self, status: int, headers: dict[str, str]) -> None:
+                close = self._should_close()
                 self.send_response(status)
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "close" if close else "keep-alive")
                 self.end_headers()
+                if close:
+                    self.close_connection = True
 
             def do_HEAD(self) -> None:  # noqa: N802
+                close = self._should_close()
                 with server_ref._lock:
                     cur_etag = server_ref._etag
                     total = server_ref.total_bytes
@@ -99,8 +117,10 @@ class LiveHTTPRangeShardServer:
                 self.send_header("Content-Length", str(total))
                 self.send_header("ETag", cur_etag)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "close" if close else "keep-alive")
                 self.end_headers()
+                if close:
+                    self.close_connection = True
 
             def do_GET(self) -> None:  # noqa: N802
                 with server_ref._lock:
@@ -158,6 +178,7 @@ class LiveHTTPRangeShardServer:
                         }
                     )
 
+                close = self._should_close()
                 self.send_response(status)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("ETag", cur_etag)
@@ -165,9 +186,11 @@ class LiveHTTPRangeShardServer:
                 if status == 206:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "close" if close else "keep-alive")
                 self.end_headers()
                 self.wfile.write(body)
+                if close:
+                    self.close_connection = True
 
         self._httpd = ThreadingHTTPServer((host, port), _ShardHandler)
         self.host, self.port = self._httpd.server_address[:2]
@@ -213,11 +236,29 @@ class SocketHTTPRangeTransport:
     """Real TCP socket HTTP/1.1 transport for FileVisor `RemoteHTTPSource` backed by `http.client`.
 
     Connects to a real `LiveHTTPRangeShardServer` over loopback TCP sockets (no in-process mocks).
+    Supports optional persistent HTTP/1.1 keep-alive connection reuse (`keep_alive=True`).
     """
 
-    def __init__(self, target_host: str, target_port: int) -> None:
+    def __init__(self, target_host: str, target_port: int, *, keep_alive: bool = False) -> None:
         self.target_host = target_host
         self.target_port = int(target_port)
+        self.keep_alive = bool(keep_alive)
+        self._conn: http.client.HTTPConnection | None = None
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self) -> "SocketHTTPRangeTransport":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def request(
         self,
@@ -235,14 +276,48 @@ class SocketHTTPRangeTransport:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        conn = http.client.HTTPConnection(self.target_host, self.target_port, timeout=timeout)
-        try:
-            conn.request(method, path, headers=dict(headers))
-            resp = conn.getresponse()
-            body = b"" if method == "HEAD" else resp.read(max_body_bytes + 1)
-            if len(body) > max_body_bytes:
-                raise ValueError(f"Response body exceeded max_body_bytes={max_body_bytes}")
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return HTTPResponse(status=resp.status, headers=resp_headers, body=body)
-        finally:
-            conn.close()
+        req_headers = dict(headers)
+        if not self.keep_alive:
+            req_headers.setdefault("Connection", "close")
+            conn = http.client.HTTPConnection(self.target_host, self.target_port, timeout=timeout)
+            try:
+                conn.request(method, path, headers=req_headers)
+                resp = conn.getresponse()
+                body = b"" if method == "HEAD" else resp.read(max_body_bytes + 1)
+                if len(body) > max_body_bytes:
+                    raise ValueError(f"Response body exceeded max_body_bytes={max_body_bytes}")
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                return HTTPResponse(status=resp.status, headers=resp_headers, body=body)
+            finally:
+                conn.close()
+
+        req_headers.setdefault("Connection", "keep-alive")
+        with self._lock:
+            for attempt in range(2):
+                if self._conn is None:
+                    self._conn = http.client.HTTPConnection(
+                        self.target_host, self.target_port, timeout=timeout
+                    )
+                try:
+                    self._conn.request(method, path, headers=req_headers)
+                    resp = self._conn.getresponse()
+                    body = b"" if method == "HEAD" else resp.read(max_body_bytes + 1)
+                    if len(body) > max_body_bytes:
+                        self._conn.close()
+                        self._conn = None
+                        raise ValueError(f"Response body exceeded max_body_bytes={max_body_bytes}")
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    if resp.will_close:
+                        self._conn.close()
+                        self._conn = None
+                    return HTTPResponse(status=resp.status, headers=resp_headers, body=body)
+                except (http.client.HTTPException, OSError):
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("Unreachable HTTP keep-alive retry state")

@@ -170,10 +170,11 @@ def _benchmark_real_disk_and_tcp_http206(
     rand_us = max(1, (t3 - t2) // 1000)
     nvme_rand_mbps = int((disk_bytes * 8) // rand_us)
 
-    # 3. Real loopback TCP HTTP 206 Range reads over the exact same sparse offsets
+    # 3. Real loopback TCP HTTP 206 Range reads over the exact same sparse offsets (persistent HTTP/1.1 keep-alive)
     tcp_bytes = 0
-    with LiveHTTPRangeShardServer(model_path) as server:
-        transport = SocketHTTPRangeTransport(server.host, server.port)
+    with LiveHTTPRangeShardServer(model_path) as server, SocketHTTPRangeTransport(
+        server.host, server.port, keep_alive=True
+    ) as transport:
         etag = server.strong_etag
         t4 = time.perf_counter_ns()
         for off in offsets:
@@ -227,6 +228,10 @@ def compute_wan_vs_nvme_crossover_curve(
       T_nvme_cold(K)    = T_download_us + K * T_step_nvme_us
       K_crossover       = ceil(T_download_us / (T_step_wan_us - T_step_nvme_us))
     """
+    if model_bytes <= 0:
+        raise ValueError(f"model_bytes must be > 0, got {model_bytes}")
+    if nvme_mbps <= 0:
+        raise ValueError(f"nvme_mbps must be > 0, got {nvme_mbps}")
     if wan_profiles is None:
         # (wan_mbps, rtt_ms)
         wan_profiles = [(25, 40), (100, 25), (500, 15), (1000, 10)]
@@ -236,14 +241,18 @@ def compute_wan_vs_nvme_crossover_curve(
     if step_counts is None:
         step_counts = [1, 4, 16, 64, 256]
 
-    eff_nvme = max(1, int(nvme_mbps))
+    eff_nvme = int(nvme_mbps)
     rows: list[dict[str, Any]] = []
     for wan_mbps, rtt_ms in wan_profiles:
-        eff_wan = max(1, int(wan_mbps))
+        if int(wan_mbps) <= 0 or int(rtt_ms) < 0:
+            raise ValueError(f"Invalid WAN profile ({wan_mbps}, {rtt_ms})")
+        eff_wan = int(wan_mbps)
         t_download_us = (model_bytes * 8) // eff_wan
         for alpha_ppm in alpha_ppms:
-            active_bytes = max(1, (model_bytes * alpha_ppm) // 1_000_000)
-            t_step_wan_us = ((active_bytes * 8) // eff_wan) + (rtt_ms * 1000)
+            if not (1 <= int(alpha_ppm) <= 1_000_000):
+                raise ValueError(f"alpha_ppm must be in [1..1_000_000], got {alpha_ppm}")
+            active_bytes = max(1, (model_bytes * int(alpha_ppm)) // 1_000_000)
+            t_step_wan_us = ((active_bytes * 8) // eff_wan) + (int(rtt_ms) * 1000)
             t_step_nvme_us = max(1, (active_bytes * 8) // eff_nvme)
             delta_per_step = t_step_wan_us - t_step_nvme_us
             if delta_per_step > 0:
@@ -253,6 +262,8 @@ def compute_wan_vs_nvme_crossover_curve(
 
             step_table: list[dict[str, Any]] = []
             for k in step_counts:
+                if int(k) < 1:
+                    raise ValueError(f"step count k must be >= 1, got {k}")
                 t_wan = k * t_step_wan_us
                 t_nvme_cold = t_download_us + k * t_step_nvme_us
                 winner = "WAN_TIER0_GTNS" if t_wan < t_nvme_cold else "LOCAL_NVME"
