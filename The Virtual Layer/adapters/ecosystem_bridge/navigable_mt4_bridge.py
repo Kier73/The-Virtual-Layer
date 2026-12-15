@@ -178,41 +178,55 @@ def _exact_step_recurrence_q48(x0_q48: int, a_q48: int, mu_q48: int, steps: int)
 def _certified_zonotope_bound(
     x0: Fraction, a: Fraction, mu: Fraction, degree: int, steps: int
 ) -> tuple[bool, Fraction]:
-    """Compute a certified upper bound on |x_N^{exact} - pi_1(C_d^N z_0)|.
+    """Compute a mathematically sound, exact upper bound on |x_N^{exact} - pi_1(C_d^N z_0)|.
 
-    For contractive dynamics where M_bound = |a| + |mu| * R < 1 with R = |x0|,
-    the state remains strictly inside [-R, R] for all t >= 0, and the omitted
-    degree-(>= d+1) tail in every Carleman row k <= d is strictly bounded by
-    delta_tail = sum_{j: k+j > d} C(k, j) |a|^{k-j} |mu|^j R^{k+j}.
-    Propagated through the contractive linear part (L = |a| + 2|mu|R < 1),
-    the total N-step zonotope radius is bounded by:
-        eps_zono(N) <= delta_tail * (1 - L^N) / (1 - L).
+    Theorem (Upper-Triangular Carleman Zonotope Bound):
+    For $x_{t+1} = a x_t + \\mu x_t^2$ with $R = |x_0|$ and contraction
+    $|a| + |\\mu| R < 1$, we have $|x_t| \\le R$ for all $t \\ge 0$ and $|a| < 1$.
+    The exact lifted state $z_t = (x_t, \\dots, x_t^d)^T$ obeys
+    $z_{t+1} = C_d z_t + r_t$ where $C_d$ is upper-triangular with diagonal
+    $a^k$ ($\\rho(|C_d|) = |a| < 1$) and $|r_{t,k}| \\le v_k$, with
+        $v_k = \\sum_{j: k+j > d} \\binom{k}{j} |a|^{k-j} |\\mu|^j R^{k+j}$.
+    Solving $(I - |C_d|) u = v$ by exact rational back-substitution ($O(d^2)$)
+    yields $u = \\sum_{m=0}^{\\infty} |C_d|^m v \\ge \\sum_{m=0}^{N-1} |C_d|^m v \\ge |e_N|$
+    entrywise for every $N \\ge 1$, so $|x_N^{\\text{exact}} - \\pi_1(C_d^N z_0)| \\le u_1$.
     Returns (is_contractive, eps_zono_bound).
     """
     R = abs(x0)
-    # Invariance check: |a*x + mu*x^2| <= (|a| + |mu|*R) * R <= R iff |a| + |mu|*R <= 1
-    contraction = abs(a) + abs(mu) * R
-    lipschitz = abs(a) + Fraction(2) * abs(mu) * R
-    if contraction >= 1 or lipschitz >= 1:
-        return False, Fraction(10**9)  # Unbounded / non-contractive -> force fallback
+    if R == 0:
+        return True, Fraction(0)
 
-    # Exact per-step truncation tail over all rows 1..degree (worst-case l_inf norm)
-    max_row_tail = Fraction(0)
+    abs_a = abs(a)
+    abs_mu = abs(mu)
+    contraction = abs_a + abs_mu * R
+    if contraction >= 1 or abs_a >= 1:
+        return False, Fraction(10**9)  # Non-contractive -> force exact fallback
+
+    # Exact per-step truncation tail vector v[k-1] for rows k = 1..degree
+    v = [Fraction(0)] * degree
     for k in range(1, degree + 1):
         row_tail = Fraction(0)
         for j in range(0, k + 1):
             if k + j > degree:
-                row_tail += Fraction(math.comb(k, j)) * (abs(a) ** (k - j)) * (abs(mu) ** j) * (R ** (k + j))
-        if row_tail > max_row_tail:
-            max_row_tail = row_tail
+                row_tail += (
+                    Fraction(math.comb(k, j))
+                    * (abs_a ** (k - j))
+                    * (abs_mu ** j)
+                    * (R ** (k + j))
+                )
+        v[k - 1] = row_tail
 
-    # Geometric sum (1 - L^N) / (1 - L) <= 1 / (1 - L) (strict, sound upper bound)
-    geom_factor = (Fraction(1) - (lipschitz ** min(steps, 64))) / (Fraction(1) - lipschitz)
-    # Add full geometric ceiling for steps > 64 to keep exact Fraction small while remaining sound
-    if steps > 64:
-        geom_factor = Fraction(1) / (Fraction(1) - lipschitz)
-    eps_zono = max_row_tail * geom_factor
-    return True, eps_zono
+    # Exact rational back-substitution for u = (I - |C_d|)^{-1} v
+    u = [Fraction(0)] * degree
+    for k in range(degree, 0, -1):
+        rhs = v[k - 1]
+        for j in range(1, min(k, degree - k) + 1):
+            c_km = Fraction(math.comb(k, j)) * (abs_a ** (k - j)) * (abs_mu ** j)
+            rhs += c_km * u[k + j - 1]
+        denom = Fraction(1) - (abs_a ** k)
+        u[k - 1] = rhs / denom
+
+    return True, u[0]
 
 
 def _frac_to_ppm(val: Fraction) -> int:
@@ -254,9 +268,10 @@ def run_carleman_koopman_navigation(
     mu_q48 = mu_q16 << (_Q48_SHIFT - 16)
 
     is_contractive, eps_zono = _certified_zonotope_bound(x0, a, mu, degree, steps)
-    # Include conservative Q48.48 rounding slack (steps * 2^-44) in certified bound
-    if is_contractive:
-        eps_zono += Fraction(steps, 1 << 44)
+    # Include conservative Q48.48 rounding slack in certified bound
+    if is_contractive and x0 != 0:
+        slack_scale = max(Fraction(1), abs(mu) ** degree)
+        eps_zono += Fraction(steps, 1 << 44) * slack_scale
     eps_zono_ppm = _frac_to_ppm(eps_zono) if is_contractive else 1_000_000_000
 
     if is_contractive and eps_zono <= tol:

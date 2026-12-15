@@ -78,19 +78,25 @@ _X86_FP_MNEMONIC_RE = re.compile(
     r"\b("
     r"addss|subss|mulss|divss|sqrtss|addsd|subsd|mulsd|divsd|sqrtsd|"
     r"addps|subps|mulps|divps|addpd|subpd|mulpd|divpd|"
-    r"vaddss|vsubss|vmulss|vdivss|vaddsd|vsubsd|vmulsd|vdivsd|"
-    r"ucomiss|ucomisd|comiss|comisd|cvtsi2ss|cvtsi2sd|cvtss2si|cvtsd2si|"
-    r"fld|fst|fstp|fadd|fsub|fmul|fdiv|fcom|fcomp|fild|fistp"
+    r"vaddss|vsubss|vmulss|vdivss|vaddsd|vsubsd|vmulsd|vdivsd|vfmadd\w*|"
+    r"ucomiss|ucomisd|comiss|comisd|"
+    r"cvtsi2ss|cvtsi2sd|cvtss2si|cvtsd2si|cvttss2si|cvttsd2si|cvtsd2ss|cvtss2sd|"
+    r"fld|fst|fstp|fadd|faddp|fsub|fsubp|fsubr|fsubrp|fmul|fmulp|fdiv|fdivp|fdivr|fdivrp|"
+    r"fcom|fcomp|fcomi|fcomip|fucomi|fucomip|fild|fist|fistp|fisttp|fsqrt|fchs|fabs"
     r")\b"
 )
 
-# WASM binary float opcodes (f32.const=0x43, f64.const=0x44, f32/f64 cmp 0x5B..0x66,
-# f32/f64 arithmetic 0x8B..0xA6, float conversions 0xA8..0xBF)
+# WASM binary float opcodes (WebAssembly 1.0 spec):
+# f32/f64 load/store (0x2A, 0x2B, 0x38, 0x39), f32/f64.const (0x43, 0x44),
+# f32/f64 cmp (0x5B..0x66), f32/f64 arithmetic (0x8B..0xA6),
+# i32.trunc_f32/f64 (0xA8..0xAB), i64.trunc_f32/f64 + float convert/reinterpret (0xAE..0xBF)
+# (Note: 0xAC=i64.extend_i32_s and 0xAD=i64.extend_i32_u are pure integer opcodes.)
 _WASM_FLOAT_OPCODES: frozenset[int] = frozenset(
-    [0x43, 0x44]
+    [0x2A, 0x2B, 0x38, 0x39, 0x43, 0x44]
     + list(range(0x5B, 0x67))
     + list(range(0x8B, 0xA7))
-    + list(range(0xA8, 0xC0))
+    + list(range(0xA8, 0xAC))
+    + list(range(0xAE, 0xC0))
 )
 
 
@@ -100,21 +106,24 @@ class SubstrateParityError(ValueError):
 
 def _win_to_wsl_path(path: Path) -> str:
     resolved = path.resolve()
+    if sys.platform != "win32":
+        return str(resolved)
     drive = resolved.drive.rstrip(":").lower()
     rest = resolved.as_posix().split(":", 1)[1] if ":" in resolved.as_posix() else resolved.as_posix()
     return f"/mnt/{drive}{rest}"
 
 
 def _run_wsl(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    argv = ["wsl", "-e", *cmd] if sys.platform == "win32" else list(cmd)
     proc = subprocess.run(
-        ["wsl", "-e", *cmd],
+        argv,
         capture_output=True,
         text=True,
         check=False,
     )
     if check and proc.returncode != 0:
         raise SubstrateParityError(
-            f"WSL command failed ({proc.returncode}): {' '.join(cmd)}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+            f"Toolchain command failed ({proc.returncode}): {' '.join(cmd)}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
         )
     return proc
 
@@ -185,10 +194,12 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
         raise SubstrateParityError(f"Node WASM inspection failed: {proc.stderr}")
     meta = json.loads(proc.stdout)
 
-    # Parse WASM sections to scan type section (1) for f32(0x7D)/f64(0x7C)
-    # and verify no float value types appear in signatures or locals.
+    # Parse WASM sections to scan type (1), global (6), and code (10) sections for
+    # f32(0x7D)/f64(0x7C) value types AND walk every bytecode instruction for float opcodes.
     pos = 8
     float_type_hits = 0
+    float_opcode_hits = 0
+    instructions_scanned = 0
     code_section_bytes = 0
 
     def _read_uleb(buf: bytes, idx: int) -> tuple[int, int]:
@@ -201,6 +212,66 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
             if not (b & 0x80):
                 return val, idx
             shift += 7
+
+    def _skip_sleb(buf: bytes, idx: int) -> int:
+        while True:
+            b = buf[idx]
+            idx += 1
+            if not (b & 0x80):
+                return idx
+
+    def _scan_expr(buf: bytes, cur: int, end: int) -> tuple[int, int]:
+        """Walk a WASM instruction stream, returning (float_opcode_count, total_instr_count)."""
+        f_hits = 0
+        n_ins = 0
+        while cur < end:
+            op = buf[cur]
+            cur += 1
+            n_ins += 1
+            if op in _WASM_FLOAT_OPCODES:
+                f_hits += 1
+            if op in (0x02, 0x03, 0x04):  # block, loop, if
+                bt = buf[cur]
+                if bt in (0x7C, 0x7D):
+                    f_hits += 1
+                if bt & 0x80:
+                    cur = _skip_sleb(buf, cur)
+                else:
+                    cur += 1
+            elif op in (0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24):
+                _, cur = _read_uleb(buf, cur)
+            elif op == 0x0E:  # br_table
+                cnt, cur = _read_uleb(buf, cur)
+                for _ in range(cnt + 1):
+                    _, cur = _read_uleb(buf, cur)
+            elif op == 0x11:  # call_indirect
+                _, cur = _read_uleb(buf, cur)
+                _, cur = _read_uleb(buf, cur)
+            elif 0x28 <= op <= 0x3E:  # memory load/store (align, offset)
+                _, cur = _read_uleb(buf, cur)
+                _, cur = _read_uleb(buf, cur)
+            elif op in (0x3F, 0x40):  # memory.size, memory.grow
+                cur += 1
+            elif op in (0x41, 0x42):  # i32.const, i64.const
+                cur = _skip_sleb(buf, cur)
+            elif op == 0x43:  # f32.const
+                cur += 4
+            elif op == 0x44:  # f64.const
+                cur += 8
+            elif op == 0xFC:  # numeric/bulk-memory prefix
+                sub, cur = _read_uleb(buf, cur)
+                if sub <= 7:  # i32/i64.trunc_sat_f32/f64_*
+                    f_hits += 1
+                elif sub == 8:  # memory.init
+                    _, cur = _read_uleb(buf, cur)
+                    cur += 1
+                elif sub == 9:  # data.drop
+                    _, cur = _read_uleb(buf, cur)
+                elif sub == 10:  # memory.copy
+                    cur += 2
+                elif sub == 11:  # memory.fill
+                    cur += 1
+        return f_hits, n_ins
 
     while pos < len(raw):
         sec_id = raw[pos]
@@ -221,6 +292,28 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
                     if raw[cur] in (0x7C, 0x7D):
                         float_type_hits += 1
                     cur += 1
+        elif sec_id == 6:  # Global section
+            n_globals, cur = _read_uleb(raw, pos)
+            for _ in range(n_globals):
+                if raw[cur] in (0x7C, 0x7D):
+                    float_type_hits += 1
+                cur += 2  # valtype + mutability
+                # Scan init expression until 0x0B (end)
+                while cur < sec_end:
+                    op = raw[cur]
+                    cur += 1
+                    if op in _WASM_FLOAT_OPCODES:
+                        float_opcode_hits += 1
+                    if op == 0x0B:
+                        break
+                    elif op in (0x41, 0x42):
+                        cur = _skip_sleb(raw, cur)
+                    elif op == 0x43:
+                        cur += 4
+                    elif op == 0x44:
+                        cur += 8
+                    elif op == 0x23:
+                        _, cur = _read_uleb(raw, cur)
         elif sec_id == 10:  # Code section
             code_section_bytes = sec_len
             n_bodies, cur = _read_uleb(raw, pos)
@@ -233,6 +326,9 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
                     if raw[lcur] in (0x7C, 0x7D):
                         float_type_hits += 1
                     lcur += 1
+                f_hits, n_ins = _scan_expr(raw, lcur, body_end)
+                float_opcode_hits += f_hits
+                instructions_scanned += n_ins
                 cur = body_end
         pos = sec_end
 
@@ -243,45 +339,57 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
         "import_count": len(meta["imports"]),
         "export_count": len(meta["exports"]),
         "float_value_type_hits": float_type_hits,
+        "float_opcode_hits": float_opcode_hits,
+        "instructions_scanned": instructions_scanned,
         "code_section_bytes": code_section_bytes,
-        "zero_float_ok": (len(meta["imports"]) == 0 and float_type_hits == 0),
+        "zero_float_ok": (
+            len(meta["imports"]) == 0
+            and float_type_hits == 0
+            and float_opcode_hits == 0
+        ),
+    }
+
+
+def audit_c11_source_zero_float(
+    c_src: Path,
+    *,
+    include_dirs: tuple[Path, ...] = (),
+    disable_hw_fp: bool = True,
+) -> dict[str, Any]:
+    """Compile a C11 source to an ELF binary and audit via `objdump -d` + `readelf -d`."""
+    with tempfile.TemporaryDirectory(prefix="vl_ic2_c11_audit_") as tmp_str:
+        tmp = Path(tmp_str)
+        c_bin = tmp / "audited_elf"
+        cmd = ["gcc", "-std=c11", "-O2", "-Wall"]
+        if disable_hw_fp:
+            cmd.extend(["-mno-sse", "-mno-sse2", "-mno-mmx"])
+        for inc in include_dirs:
+            cmd.extend(["-I", _win_to_wsl_path(inc)])
+        cmd.extend([_win_to_wsl_path(c_src), "-o", _win_to_wsl_path(c_bin)])
+        _run_wsl(cmd)
+
+        disasm = _run_wsl(["objdump", "-d", _win_to_wsl_path(c_bin)]).stdout
+        fp_matches = _X86_FP_MNEMONIC_RE.findall(disasm)
+        dyn = _run_wsl(["readelf", "-d", _win_to_wsl_path(c_bin)]).stdout
+        links_libm = "libm.so" in dyn
+        c_bin_sha256 = hashlib.sha256(c_bin.read_bytes()).hexdigest()
+
+    return {
+        "binary_sha256": c_bin_sha256,
+        "objdump_fp_instruction_count": len(fp_matches),
+        "fp_mnemonics_sample": sorted(set(fp_matches))[:16],
+        "links_libm": links_libm,
+        "zero_float_ok": len(fp_matches) == 0 and not links_libm,
     }
 
 
 def strict_binary_zero_float_audit() -> dict[str, Any]:
     """Automated `--strict-binary` zero-float audit across C11 ELF, WASM, WGSL, and Verilog."""
-    with tempfile.TemporaryDirectory(prefix="vl_ic2_audit_") as tmp_str:
-        tmp = Path(tmp_str)
-        c_src = VDNA_STAGE1_DIR / "vdna_ribosome.c"
-        c_bin = tmp / "vdna_ribosome_elf"
-
-        # Compile C11 ribosome in WSL2 with hardware FP disabled
-        _run_wsl(
-            [
-                "gcc",
-                "-std=c11",
-                "-O2",
-                "-Wall",
-                "-mno-sse",
-                "-mno-sse2",
-                "-mno-mmx",
-                "-I",
-                _win_to_wsl_path(VDNA_STAGE1_DIR),
-                _win_to_wsl_path(c_src),
-                "-o",
-                _win_to_wsl_path(c_bin),
-            ]
-        )
-
-        # Audit disassembly with objdump -d
-        disasm = _run_wsl(["objdump", "-d", _win_to_wsl_path(c_bin)]).stdout
-        fp_matches = _X86_FP_MNEMONIC_RE.findall(disasm)
-
-        # Audit dynamic dependencies with readelf -d (must NOT link libm)
-        dyn = _run_wsl(["readelf", "-d", _win_to_wsl_path(c_bin)]).stdout
-        links_libm = "libm.so" in dyn
-
-        c_bin_sha256 = hashlib.sha256(c_bin.read_bytes()).hexdigest()
+    c11_report = audit_c11_source_zero_float(
+        VDNA_STAGE1_DIR / "vdna_ribosome.c",
+        include_dirs=(VDNA_STAGE1_DIR,),
+        disable_hw_fp=True,
+    )
 
     # Audit WASM binary
     wasm_report = _scan_wasm_zero_float_and_imports(VDNA_STAGE4_DIR / "vdna_vm_v3.wasm")
@@ -297,9 +405,10 @@ def strict_binary_zero_float_audit() -> dict[str, Any]:
     verilog_float_hits = len(re.findall(r"\b(real|realtime|shortreal)\b", v_code))
 
     fp_compute_count = (
-        len(fp_matches)
-        + (1 if links_libm else 0)
+        c11_report["objdump_fp_instruction_count"]
+        + (1 if c11_report["links_libm"] else 0)
         + wasm_report["float_value_type_hits"]
+        + wasm_report["float_opcode_hits"]
         + wgsl_float_hits
         + verilog_float_hits
     )
@@ -308,10 +417,10 @@ def strict_binary_zero_float_audit() -> dict[str, Any]:
         "schema": "vl.ic2.strict-binary-audit.v1",
         "fp_compute_count": fp_compute_count,
         "c11_elf": {
-            "binary_sha256": c_bin_sha256,
-            "objdump_fp_instruction_count": len(fp_matches),
-            "links_libm": links_libm,
-            "zero_float_ok": len(fp_matches) == 0 and not links_libm,
+            "binary_sha256": c11_report["binary_sha256"],
+            "objdump_fp_instruction_count": c11_report["objdump_fp_instruction_count"],
+            "links_libm": c11_report["links_libm"],
+            "zero_float_ok": c11_report["zero_float_ok"],
         },
         "wasm": {
             "wasm_sha256": wasm_report["wasm_sha256"],
@@ -319,6 +428,8 @@ def strict_binary_zero_float_audit() -> dict[str, Any]:
             "import_count": wasm_report["import_count"],
             "export_count": wasm_report["export_count"],
             "float_value_type_hits": wasm_report["float_value_type_hits"],
+            "float_opcode_hits": wasm_report["float_opcode_hits"],
+            "instructions_scanned": wasm_report["instructions_scanned"],
             "zero_float_ok": wasm_report["zero_float_ok"],
         },
         "wgsl": {
@@ -657,12 +768,18 @@ def unpack_and_verify_gtns(container_bytes: bytes) -> tuple[dict[str, Any], str,
     if seal_bytes != expected_seal:
         raise SubstrateParityError("GTNS_TRIPLE_SEAL_MISMATCH: container tampered")
 
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        vdnat_text = vdnat_bytes.decode("utf-8")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SubstrateParityError(f"GTNS_MALFORMED_MANIFEST: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise SubstrateParityError("GTNS_MALFORMED_MANIFEST: manifest must be JSON object")
     actual_vdnat_sha = hashlib.sha256(vdnat_bytes).hexdigest()
     if manifest.get("embedded_vdnat_sha256") != actual_vdnat_sha:
         raise SubstrateParityError("GTNS_EMBEDDED_VDNAT_HASH_MISMATCH")
 
-    return manifest, vdnat_bytes.decode("utf-8"), seal_bytes.hex()
+    return manifest, vdnat_text, seal_bytes.hex()
 
 
 def build_canonical_mt2_vdnat_payload() -> tuple[bytes, str]:
@@ -904,7 +1021,14 @@ def run_embedded_vdnat_in_gtns_parity(*, atp_budget: int = 10000) -> dict[str, A
         raise SubstrateParityError("Decoded .vdnat payload does not match original ORF bytes")
 
     # 4. Execute across Python, C11, Rust, and WASM
-    py_res = _exec_orf_python(decoded_orf, atp_budget)
+    py_framed = vdna_ref.pack_strand(decoded_orf, exec_profile=0, ecc_mode=0)
+    py_rec = vdna_ref.execute_strand(py_framed, atp_budget=atp_budget)
+    actual_atp_used = int(getattr(py_rec, "atp_used", 0))
+    py_res = {
+        "status": str(py_rec.status),
+        "sp": len(py_rec.stack),
+        "stack_top": int(py_rec.stack[-1]) if py_rec.stack else 0,
+    }
     wasm_res = _exec_orf_wasm(decoded_orf, atp_budget)
     with tempfile.TemporaryDirectory(prefix="vl_mt2_exec_") as tmp_str:
         tmp = Path(tmp_str)
@@ -949,7 +1073,7 @@ def run_embedded_vdnat_in_gtns_parity(*, atp_budget: int = 10000) -> dict[str, A
         capsule_id="mt2-embedded-vdnat-strand-v22",
         strand_bytes=decoded_orf,
         profile="A",
-        atp_used=12,
+        atp_used=actual_atp_used,
         lineage_u64=1,
         k3_status="true",
         conflict_h1=False,

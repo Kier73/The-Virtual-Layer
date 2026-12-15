@@ -29,8 +29,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 from typing import Any, Sequence
+import warnings
 
 from adapters.ecosystem_bridge.capstone_pipeline import (
     IStarCausalSandboxGuard,
@@ -73,10 +75,16 @@ def _agent_ast_audit(target_files: Sequence[Path]) -> CodingAgentVerdict:
         src = resolved.read_text(encoding="utf-8")
         file_digests[resolved.name] = hashlib.sha256(src.encode("utf-8")).hexdigest()
         try:
-            tree = ast.parse(src, filename=str(resolved))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", SyntaxWarning)
+                tree = ast.parse(src, filename=str(resolved))
         except SyntaxError as exc:
             violations.append(f"SYNTAX_ERROR:{resolved.name}:{exc.lineno}")
             continue
+
+        for w in caught:
+            if issubclass(w.category, SyntaxWarning):
+                violations.append(f"SYNTAX_WARNING:{resolved.name}:{w.lineno}")
 
         # Check for forbidden dynamic eval/exec calls
         for node in ast.walk(tree):
@@ -317,3 +325,59 @@ class VLCodingAgentSwarm:
         }
         validate_canonical_metadata_v1(report)
         return report
+
+    def propose_and_verify_patch(
+        self,
+        *,
+        target_file: Path,
+        proposed_source: str,
+        test_paths: Sequence[Path] = (),
+        capability_id: str = "vl.coding.patch.v1",
+        nonce: int = 1,
+        epoch: int = 1,
+        observed_stages: Sequence[str] | None = None,
+        run_pytest: bool = False,
+        apply_if_committed: bool = False,
+    ) -> dict[str, Any]:
+        """Sandboxed coding-agent patch proposal, AST/SyntaxWarning/test audit,
+        sheaf $H^1$ consensus, and optional fail-closed commit."""
+        resolved = target_file.resolve()
+        before_bytes = resolved.read_bytes() if resolved.is_file() else b""
+        before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+        after_bytes = proposed_source.encode("utf-8")
+        after_sha256 = hashlib.sha256(after_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="vl_patch_sandbox_") as tmp_str:
+            staged_file = Path(tmp_str) / resolved.name
+            staged_file.write_bytes(after_bytes)
+            review = self.run_coding_review(
+                target_files=[staged_file],
+                test_paths=test_paths,
+                capability_id=capability_id,
+                nonce=nonce,
+                epoch=epoch,
+                observed_stages=observed_stages,
+                run_pytest=run_pytest,
+            )
+
+        applied = False
+        if review["status"] == "COMMITTED" and apply_if_committed:
+            resolved.write_bytes(after_bytes)
+            applied = True
+
+        patch_report = {
+            "schema": "vl.coding-agent-swarm.patch.v1",
+            "status": review["status"],
+            "trap": review["trap"],
+            "target_name": resolved.name,
+            "before_sha256": before_sha256,
+            "after_sha256": after_sha256,
+            "applied": applied,
+            "h1_nonzero": review["h1_nonzero"],
+            "dissenting_agents": review["dissenting_agents"],
+        }
+        if review["status"] == "COMMITTED":
+            patch_report["dual_audit"] = review["dual_audit"]
+            patch_report["capsule"] = review["capsule"]
+        validate_canonical_metadata_v1(patch_report)
+        return patch_report

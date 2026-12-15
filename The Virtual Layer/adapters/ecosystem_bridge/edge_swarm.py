@@ -84,9 +84,11 @@ def verify_wal64_cow_delta(record: bytes) -> dict[str, Any]:
     fields = WAL64_RECORD_STRUCT.unpack(record)
     magic, version, flags, node_id, epoch = fields[0], fields[1], fields[2], fields[3], fields[4]
     delta_q16 = fields[5:13]
-    prev_wal, state_sha, rec_sha = fields[13], fields[14], fields[15]
+    prev_wal, state_sha, rec_sha, reserved = fields[13], fields[14], fields[15], fields[16]
     if magic != b"SAV7" or version != 1:
         raise EdgeSwarmError(f"Invalid WAL64 magic/version: {magic!r} v{version}")
+    if reserved != b"\x00" * 20:
+        raise EdgeSwarmError("WAL64_NONZERO_RESERVED_BYTES")
     expected_sha = hashlib.sha256(record[:116]).digest()
     if rec_sha != expected_sha:
         raise EdgeSwarmError("WAL64_RECORD_DIGEST_MISMATCH")
@@ -247,6 +249,8 @@ def run_edge_swarm_simulation(
             intention_scope="mt3:edge-swarm-update",
         ).to_dict()
         wire_bytes = len(json.dumps(cap, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        if wire_bytes > MAX_CAPSULE_WIRE_BYTES:
+            raise EdgeSwarmError(f"Peer capsule exceeded KB budget: {wire_bytes} > {MAX_CAPSULE_WIRE_BYTES}")
         sigma = 0.60 if peer_id in noisy_rf_peers else 0.05
         packets.append(
             EdgePeerPacket(
