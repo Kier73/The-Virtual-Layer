@@ -1,0 +1,1032 @@
+{
+  "capsule_digest": "cc308e0cd1f61917e86be1e67611a128c9fca50130093c54fa49ae5dabcfb703",
+  "contains_float": false,
+  "dual_audit": {
+    "audit_mjs_digest": "ad8285d1dd991dac02d5d5c0bd50d47b58bd120944ddb40041519f8322f51848",
+    "audit_py_digest": "ad8285d1dd991dac02d5d5c0bd50d47b58bd120944ddb40041519f8322f51848",
+    "dual_auditor_parity": true
+  },
+  "eg2_crossover_curve": [
+    {
+      "active_bytes_per_step": 1488915,
+      "alpha_ppm": 1000,
+      "k_crossover_steps": 924,
+      "regime": "SPARSE",
+      "rtt_ms": 40,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 476453328,
+          "t_wan_us": 516452,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 476454636,
+          "t_wan_us": 2065808,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 476459868,
+          "t_wan_us": 8263232,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 476480796,
+          "t_wan_us": 33052928,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 476564508,
+          "t_wan_us": 132211712,
+          "winner": "WAN_TIER0_GTNS"
+        }
+      ],
+      "t_download_us": 476452892,
+      "t_step_nvme_us": 436,
+      "t_step_wan_us": 516452,
+      "wan_mbps": 25
+    },
+    {
+      "active_bytes_per_step": 14889152,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 100,
+      "regime": "SPARSE",
+      "rtt_ms": 40,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 476457258,
+          "t_wan_us": 4804528,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 476470356,
+          "t_wan_us": 19218112,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 476522748,
+          "t_wan_us": 76872448,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 476732316,
+          "t_wan_us": 307489792,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 477570588,
+          "t_wan_us": 1229959168,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 476452892,
+      "t_step_nvme_us": 4366,
+      "t_step_wan_us": 4804528,
+      "wan_mbps": 25
+    },
+    {
+      "active_bytes_per_step": 74445764,
+      "alpha_ppm": 50000,
+      "k_crossover_steps": 20,
+      "regime": "SPARSE",
+      "rtt_ms": 40,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 476474723,
+          "t_wan_us": 23862644,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 476540216,
+          "t_wan_us": 95450576,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 476802188,
+          "t_wan_us": 381802304,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 477850076,
+          "t_wan_us": 1527209216,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 482041628,
+          "t_wan_us": 6108836864,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 476452892,
+      "t_step_nvme_us": 21831,
+      "t_step_wan_us": 23862644,
+      "wan_mbps": 25
+    },
+    {
+      "active_bytes_per_step": 1488915288,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 40,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 476889524,
+          "t_wan_us": 476492892,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 478199420,
+          "t_wan_us": 1905971568,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 483439004,
+          "t_wan_us": 7623886272,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 504397340,
+          "t_wan_us": 30495545088,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 588230684,
+          "t_wan_us": 121982180352,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 476452892,
+      "t_step_nvme_us": 436632,
+      "t_step_wan_us": 476492892,
+      "wan_mbps": 25
+    },
+    {
+      "active_bytes_per_step": 1488915,
+      "alpha_ppm": 1000,
+      "k_crossover_steps": 830,
+      "regime": "SPARSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 119113659,
+          "t_wan_us": 144113,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 119114967,
+          "t_wan_us": 576452,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 119120199,
+          "t_wan_us": 2305808,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 119141127,
+          "t_wan_us": 9223232,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 119224839,
+          "t_wan_us": 36892928,
+          "winner": "WAN_TIER0_GTNS"
+        }
+      ],
+      "t_download_us": 119113223,
+      "t_step_nvme_us": 436,
+      "t_step_wan_us": 144113,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 14889152,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 99,
+      "regime": "SPARSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 119117589,
+          "t_wan_us": 1216132,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 119130687,
+          "t_wan_us": 4864528,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 119183079,
+          "t_wan_us": 19458112,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 119392647,
+          "t_wan_us": 77832448,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 120230919,
+          "t_wan_us": 311329792,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 119113223,
+      "t_step_nvme_us": 4366,
+      "t_step_wan_us": 1216132,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 74445764,
+      "alpha_ppm": 50000,
+      "k_crossover_steps": 20,
+      "regime": "SPARSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 119135054,
+          "t_wan_us": 5980661,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 119200547,
+          "t_wan_us": 23922644,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 119462519,
+          "t_wan_us": 95690576,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 120510407,
+          "t_wan_us": 382762304,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 124701959,
+          "t_wan_us": 1531049216,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 119113223,
+      "t_step_nvme_us": 21831,
+      "t_step_wan_us": 5980661,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 1488915288,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 119549855,
+          "t_wan_us": 119138223,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 120859751,
+          "t_wan_us": 476552892,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 126099335,
+          "t_wan_us": 1906211568,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 147057671,
+          "t_wan_us": 7624846272,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 230891015,
+          "t_wan_us": 30499385088,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 119113223,
+      "t_step_nvme_us": 436632,
+      "t_step_wan_us": 119138223,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 1488915,
+      "alpha_ppm": 1000,
+      "k_crossover_steps": 621,
+      "regime": "SPARSE",
+      "rtt_ms": 15,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 23823080,
+          "t_wan_us": 38822,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 23824388,
+          "t_wan_us": 155288,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 23829620,
+          "t_wan_us": 621152,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 23850548,
+          "t_wan_us": 2484608,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 23934260,
+          "t_wan_us": 9938432,
+          "winner": "WAN_TIER0_GTNS"
+        }
+      ],
+      "t_download_us": 23822644,
+      "t_step_nvme_us": 436,
+      "t_step_wan_us": 38822,
+      "wan_mbps": 500
+    },
+    {
+      "active_bytes_per_step": 14889152,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 96,
+      "regime": "SPARSE",
+      "rtt_ms": 15,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 23827010,
+          "t_wan_us": 253226,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 23840108,
+          "t_wan_us": 1012904,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 23892500,
+          "t_wan_us": 4051616,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 24102068,
+          "t_wan_us": 16206464,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 24940340,
+          "t_wan_us": 64825856,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 23822644,
+      "t_step_nvme_us": 4366,
+      "t_step_wan_us": 253226,
+      "wan_mbps": 500
+    },
+    {
+      "active_bytes_per_step": 74445764,
+      "alpha_ppm": 50000,
+      "k_crossover_steps": 21,
+      "regime": "SPARSE",
+      "rtt_ms": 15,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 23844475,
+          "t_wan_us": 1206132,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 23909968,
+          "t_wan_us": 4824528,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 24171940,
+          "t_wan_us": 19298112,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 25219828,
+          "t_wan_us": 77192448,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 29411380,
+          "t_wan_us": 308769792,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 23822644,
+      "t_step_nvme_us": 21831,
+      "t_step_wan_us": 1206132,
+      "wan_mbps": 500
+    },
+    {
+      "active_bytes_per_step": 1488915288,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 15,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 24259276,
+          "t_wan_us": 23837644,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 25569172,
+          "t_wan_us": 95350576,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 30808756,
+          "t_wan_us": 381402304,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 51767092,
+          "t_wan_us": 1525609216,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 135600436,
+          "t_wan_us": 6102436864,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 23822644,
+      "t_step_nvme_us": 436632,
+      "t_step_wan_us": 23837644,
+      "wan_mbps": 500
+    },
+    {
+      "active_bytes_per_step": 1488915,
+      "alpha_ppm": 1000,
+      "k_crossover_steps": 555,
+      "regime": "SPARSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 11911758,
+          "t_wan_us": 21911,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 11913066,
+          "t_wan_us": 87644,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 11918298,
+          "t_wan_us": 350576,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 11939226,
+          "t_wan_us": 1402304,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 12022938,
+          "t_wan_us": 5609216,
+          "winner": "WAN_TIER0_GTNS"
+        }
+      ],
+      "t_download_us": 11911322,
+      "t_step_nvme_us": 436,
+      "t_step_wan_us": 21911,
+      "wan_mbps": 1000
+    },
+    {
+      "active_bytes_per_step": 14889152,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 96,
+      "regime": "SPARSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 11915688,
+          "t_wan_us": 129113,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 11928786,
+          "t_wan_us": 516452,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 11981178,
+          "t_wan_us": 2065808,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 12190746,
+          "t_wan_us": 8263232,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 13029018,
+          "t_wan_us": 33052928,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 11911322,
+      "t_step_nvme_us": 4366,
+      "t_step_wan_us": 129113,
+      "wan_mbps": 1000
+    },
+    {
+      "active_bytes_per_step": 74445764,
+      "alpha_ppm": 50000,
+      "k_crossover_steps": 21,
+      "regime": "SPARSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 11933153,
+          "t_wan_us": 605566,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 11998646,
+          "t_wan_us": 2422264,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 12260618,
+          "t_wan_us": 9689056,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 13308506,
+          "t_wan_us": 38756224,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 17500058,
+          "t_wan_us": 155024896,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 11911322,
+      "t_step_nvme_us": 21831,
+      "t_step_wan_us": 605566,
+      "wan_mbps": 1000
+    },
+    {
+      "active_bytes_per_step": 1488915288,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 12347954,
+          "t_wan_us": 11921322,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 4,
+          "t_nvme_cold_us": 13657850,
+          "t_wan_us": 47685288,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 18897434,
+          "t_wan_us": 190741152,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 39855770,
+          "t_wan_us": 762964608,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 123689114,
+          "t_wan_us": 3051858432,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 11911322,
+      "t_step_nvme_us": 436632,
+      "t_step_wan_us": 11921322,
+      "wan_mbps": 1000
+    }
+  ],
+  "entropy_audit": {
+    "header_bytes": 171296,
+    "mean_norm_1d_entropy_milli_bpb": 5446,
+    "mean_norm_1d_zlib_milli_x": 1322,
+    "mean_proj_2d_entropy_milli_bpb": 6205,
+    "mean_proj_2d_zlib_milli_x": 1262,
+    "norm_1d_samples": [
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5849,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.feed_forward1.post_layer_norm.weight",
+        "zlib_ratio_milli_x": 1248
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5519,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.feed_forward1.pre_layer_norm.weight",
+        "zlib_ratio_milli_x": 1309
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5578,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.feed_forward2.post_layer_norm.weight",
+        "zlib_ratio_milli_x": 1299
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5127,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.feed_forward2.pre_layer_norm.weight",
+        "zlib_ratio_milli_x": 1384
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5304,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.lconv1d.conv_norm.weight",
+        "zlib_ratio_milli_x": 1336
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 2048,
+        "shannon_entropy_milli_bpb": 5304,
+        "shape": [
+          1024
+        ],
+        "tensor_bytes": 2048,
+        "tensor_name": "audio_tower.layers.0.lconv1d.pre_layer_norm.weight",
+        "zlib_ratio_milli_x": 1358
+      }
+    ],
+    "proj_2d_samples": [
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6204,
+        "shape": [
+          262144,
+          512
+        ],
+        "tensor_bytes": 268435456,
+        "tensor_name": "language_model.embed_tokens.weight",
+        "zlib_ratio_milli_x": 1267
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6202,
+        "shape": [
+          2048,
+          512
+        ],
+        "tensor_bytes": 2097152,
+        "tensor_name": "language_model.layers.0.mlp.gate_proj.weight",
+        "zlib_ratio_milli_x": 1262
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6226,
+        "shape": [
+          1024,
+          512
+        ],
+        "tensor_bytes": 1048576,
+        "tensor_name": "language_model.layers.0.self_attn.q_proj.weight",
+        "zlib_ratio_milli_x": 1258
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6201,
+        "shape": [
+          2048,
+          512
+        ],
+        "tensor_bytes": 2097152,
+        "tensor_name": "language_model.layers.1.mlp.gate_proj.weight",
+        "zlib_ratio_milli_x": 1263
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6201,
+        "shape": [
+          1024,
+          512
+        ],
+        "tensor_bytes": 1048576,
+        "tensor_name": "language_model.layers.1.self_attn.q_proj.weight",
+        "zlib_ratio_milli_x": 1263
+      },
+      {
+        "dtype": "BF16",
+        "sampled_bytes": 131072,
+        "shannon_entropy_milli_bpb": 6198,
+        "shape": [
+          2048,
+          512
+        ],
+        "tensor_bytes": 2097152,
+        "tensor_name": "language_model.layers.10.mlp.gate_proj.weight",
+        "zlib_ratio_milli_x": 1262
+      }
+    ],
+    "shannon_wall_confirmed": true,
+    "total_tensors": 1376
+  },
+  "frontier_500gb_crossover_curve": [
+    {
+      "active_bytes_per_step": 5368709120,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 101,
+      "regime": "SPARSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 42951247361,
+          "t_wan_us": 429521729,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 42974863376,
+          "t_wan_us": 6872347664,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 43050434624,
+          "t_wan_us": 27489390656,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 43352719616,
+          "t_wan_us": 109957562624,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 42949672960,
+      "t_step_nvme_us": 1574401,
+      "t_step_wan_us": 429521729,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 536870912000,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 25,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 43107113110,
+          "t_wan_us": 42949697960,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 45468715360,
+          "t_wan_us": 687195167360,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 53025842560,
+          "t_wan_us": 2748780669440,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 83254351360,
+          "t_wan_us": 10995122677760,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 42949672960,
+      "t_step_nvme_us": 157440150,
+      "t_step_wan_us": 42949697960,
+      "wan_mbps": 100
+    },
+    {
+      "active_bytes_per_step": 5368709120,
+      "alpha_ppm": 10000,
+      "k_crossover_steps": 104,
+      "regime": "SPARSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 4296541697,
+          "t_wan_us": 42959672,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 4320157712,
+          "t_wan_us": 687354752,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 4395728960,
+          "t_wan_us": 2749419008,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 4698013952,
+          "t_wan_us": 10997676032,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 4294967296,
+      "t_step_nvme_us": 1574401,
+      "t_step_wan_us": 42959672,
+      "wan_mbps": 1000
+    },
+    {
+      "active_bytes_per_step": 536870912000,
+      "alpha_ppm": 1000000,
+      "k_crossover_steps": 2,
+      "regime": "DENSE",
+      "rtt_ms": 10,
+      "steps": [
+        {
+          "steps_k": 1,
+          "t_nvme_cold_us": 4452407446,
+          "t_wan_us": 4294977296,
+          "winner": "WAN_TIER0_GTNS"
+        },
+        {
+          "steps_k": 16,
+          "t_nvme_cold_us": 6814009696,
+          "t_wan_us": 68719636736,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 64,
+          "t_nvme_cold_us": 14371136896,
+          "t_wan_us": 274878546944,
+          "winner": "LOCAL_NVME"
+        },
+        {
+          "steps_k": 256,
+          "t_nvme_cold_us": 44599645696,
+          "t_wan_us": 1099514187776,
+          "winner": "LOCAL_NVME"
+        }
+      ],
+      "t_download_us": 4294967296,
+      "t_step_nvme_us": 157440150,
+      "t_step_wan_us": 4294977296,
+      "wan_mbps": 1000
+    }
+  ],
+  "gtn_artifact_audit": {
+    "compression_vs_bf16_milli_x": 9937,
+    "file_bytes": 149827840,
+    "file_name": "eg2_text_hybrid_v1.gtn",
+    "present": true,
+    "sample_shannon_entropy_milli_bpb": 5776,
+    "sample_zlib_ratio_milli_x": 3810
+  },
+  "io_benchmark": {
+    "disk_sparse_bytes": 2097152,
+    "disk_sparse_us": 615,
+    "file_bytes": 1488915288,
+    "nvme_rand_mbps": 27280,
+    "nvme_seq_mbps": 22392,
+    "seq_read_bytes": 8388608,
+    "seq_read_us": 2997,
+    "slice_bytes": 65536,
+    "sparse_slices": 32,
+    "tcp_http206_bytes": 2097152,
+    "tcp_http206_per_req_us": 10626,
+    "tcp_http206_us": 340043,
+    "tcp_loopback_http206_mbps": 49
+  },
+  "model_file": "model.safetensors",
+  "schema": "vl.rc1.shannon-wall-crossover.receipt.v1",
+  "summary": {
+    "crossover_laws_verified": true,
+    "dense_100pct_100mbps_k_crossover": 2,
+    "receipt_digest": "21bd99efdaed6f673dc66b7790ba1a6e51fad40ce977fd94387bd9f161cdc5a4",
+    "shannon_wall_confirmed": true,
+    "sparse_1pct_100mbps_k_crossover": 99
+  }
+}

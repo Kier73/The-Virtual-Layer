@@ -1,0 +1,91 @@
+{
+  "capsule_digest": "b9baf6517c82a7cc8a3a71c031988c34ba374bebb359334c74aa3ee99b014bbd",
+  "contains_float": false,
+  "dual_audit": {
+    "audit_mjs_digest": "6df17991677f0fb0ad6586f8ea84d43a7c0a3c56f75187f927f3a5a201af6f1a",
+    "audit_py_digest": "6df17991677f0fb0ad6586f8ea84d43a7c0a3c56f75187f927f3a5a201af6f1a",
+    "dual_auditor_parity": true
+  },
+  "part_a_real_corpus_tier2_vs_fp64": {
+    "active_order3_contexts": 11119,
+    "corpus_sha256": "6e51813f9738b7c483801adfba0798a668c8d5472e5f1dd9e792dbd8c542684a",
+    "dense_fp64_val_milli_bpb": 2828,
+    "elapsed_ms": 280,
+    "entropy_reduction_ppm": 647375,
+    "native_tier2_q16_val_milli_bpb": 2821,
+    "q16_vs_fp64_gap_milli_bpb": 7,
+    "tracks_fp64_within_50_milli_bpb": true,
+    "train_bytes": 226646,
+    "train_file_count": 11,
+    "uniform_baseline_milli_bpb": 8000,
+    "val_bytes": 28973,
+    "val_file_count": 2,
+    "val_top1_next_byte_acc_ppm": 509198
+  },
+  "part_b_real_768d_multimodal_polyploid": {
+    "audio_12l_real_weight_layers": 12,
+    "base_mrr_ppm": 1000000,
+    "base_recall_at_1_ppm": 1000000,
+    "doc_token_counts": [
+      37,
+      37,
+      38,
+      32
+    ],
+    "domains_tested": [
+      "physics_optics",
+      "cryptography",
+      "genomics_bio",
+      "distributed_bft"
+    ],
+    "elapsed_ms": 73427,
+    "embedding_dim": 768,
+    "full_gtn_bytes": 358250240,
+    "full_gtn_file": "eg2_full_hybrid_v1.gtn",
+    "mean_base_margin_q16": 2722,
+    "mean_mounted_margin_q16": 3737,
+    "polyploid_768d_admissions": [
+      {
+        "admitted": true,
+        "domain": "physics_optics",
+        "holonomy_elem_2i": 74,
+        "wal_record_bytes": 168
+      },
+      {
+        "admitted": true,
+        "domain": "cryptography",
+        "holonomy_elem_2i": 86,
+        "wal_record_bytes": 168
+      },
+      {
+        "admitted": true,
+        "domain": "genomics_bio",
+        "holonomy_elem_2i": 94,
+        "wal_record_bytes": 168
+      },
+      {
+        "admitted": true,
+        "domain": "distributed_bft",
+        "holonomy_elem_2i": 30,
+        "wal_record_bytes": 168
+      }
+    ],
+    "polyploid_768d_h1_conflict_refused": true,
+    "polyploid_768d_zero_forgetting_verified": true,
+    "query_token_counts": [
+      21,
+      19,
+      23,
+      18
+    ],
+    "text_gtn_bytes": 149827840,
+    "text_gtn_file": "eg2_text_hybrid_v1.gtn",
+    "tokenizer_vocab_size": 262144,
+    "vision_16l_real_weight_layers": 16
+  },
+  "schema": "vl.rc2.native-tier2-scale.receipt.v1",
+  "summary": {
+    "rc2_passed": true,
+    "receipt_digest": "9bf5b70e7d7fbd87363a21131b1457eff8650787b76bad9fabecb5c05944ac3b"
+  }
+}
