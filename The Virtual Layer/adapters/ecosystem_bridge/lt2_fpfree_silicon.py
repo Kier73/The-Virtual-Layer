@@ -28,14 +28,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from vl.canonical import domain_digest, validate_canonical_metadata_v1
+from vl.capsule import KeyStateCapsule
+
 from adapters.ecosystem_bridge.substrate_parity import (
     _X86_FP_MNEMONIC_RE,
     _dual_audit_capsule,
     _run_wsl,
     _win_to_wsl_path,
 )
-from vl.canonical import domain_digest, validate_canonical_metadata_v1
-from vl.capsule import KeyStateCapsule
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 ECOSYSTEM_ROOT = WORKSPACE_ROOT.parent
@@ -159,9 +160,15 @@ def load_istar_cayley_lut(hex_path: Path = ISTAR_CAYLEY_HEX_PATH) -> list[int]:
     return entries
 
 
+def _strip_verilog_comments(src: str) -> str:
+    """Strip both `/* ... */` block comments and `// ...` line comments."""
+    no_block = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+    return re.sub(r"//.*", "", no_block)
+
+
 def audit_rtl_zero_float_and_multiplier_free() -> dict[str, Any]:
     """Static audit of LT-2 RTL modules:
-    - Zero `real` / `shortreal` floating-point declarations across all 3 RTL files.
+    - Zero `real` / `shortreal` / `realtime` floating-point declarations across all 3 RTL files.
     - Zero `*` multiplier operators inside `vl_sylvester_fwht8` and `vl_ternary_mac8`.
     """
     rtl_files = (RTL_CORE_PATH, VDNA_Q16_RTL_PATH, ISTAR_ALU_RTL_PATH)
@@ -174,13 +181,12 @@ def audit_rtl_zero_float_and_multiplier_free() -> dict[str, Any]:
             raise LT2SiliconError(f"Missing RTL source: {path}")
         src = path.read_text(encoding="utf-8")
         file_digests[path.name] = hashlib.sha256(src.encode("utf-8")).hexdigest()
-        # Strip // line comments before scanning
-        code_only = re.sub(r"//.*", "", src)
+        code_only = _strip_verilog_comments(src)
         for m in fp_token_re.finditer(code_only):
             fp_hits.append(f"{path.name}:{m.group(0)}")
 
     core_src = RTL_CORE_PATH.read_text(encoding="utf-8")
-    core_no_comments = re.sub(r"//.*", "", core_src)
+    core_no_comments = _strip_verilog_comments(core_src)
     # Extract `vl_sylvester_fwht8` and `vl_ternary_mac8` bodies and prove 0 `*` operators
     # (excluding `always @(*)` sensitivity wildcard)
     mul_hits: list[str] = []
@@ -270,14 +276,21 @@ def _run_c11_silicon_reference(
         ",".join(str(v) for v in cayley_lut),
         "};",
         "",
+        "static inline int32_t add32(int32_t a, int32_t b) {",
+        "  return (int32_t)((uint32_t)a + (uint32_t)b);",
+        "}",
+        "static inline int32_t sub32(int32_t a, int32_t b) {",
+        "  return (int32_t)((uint32_t)a - (uint32_t)b);",
+        "}",
+        "",
         "static void fwht8(const int32_t x[8], int32_t y[8]) {",
         "  int32_t s1[8], s2[8];",
-        "  s1[0]=x[0]+x[1]; s1[1]=x[0]-x[1]; s1[2]=x[2]+x[3]; s1[3]=x[2]-x[3];",
-        "  s1[4]=x[4]+x[5]; s1[5]=x[4]-x[5]; s1[6]=x[6]+x[7]; s1[7]=x[6]-x[7];",
-        "  s2[0]=s1[0]+s1[2]; s2[1]=s1[1]+s1[3]; s2[2]=s1[0]-s1[2]; s2[3]=s1[1]-s1[3];",
-        "  s2[4]=s1[4]+s1[6]; s2[5]=s1[5]+s1[7]; s2[6]=s1[4]-s1[6]; s2[7]=s1[5]-s1[7];",
-        "  y[0]=s2[0]+s2[4]; y[1]=s2[1]+s2[5]; y[2]=s2[2]+s2[6]; y[3]=s2[3]+s2[7];",
-        "  y[4]=s2[0]-s2[4]; y[5]=s2[1]-s2[5]; y[6]=s2[2]-s2[6]; y[7]=s2[3]-s2[7];",
+        "  s1[0]=add32(x[0],x[1]); s1[1]=sub32(x[0],x[1]); s1[2]=add32(x[2],x[3]); s1[3]=sub32(x[2],x[3]);",
+        "  s1[4]=add32(x[4],x[5]); s1[5]=sub32(x[4],x[5]); s1[6]=add32(x[6],x[7]); s1[7]=sub32(x[6],x[7]);",
+        "  s2[0]=add32(s1[0],s1[2]); s2[1]=add32(s1[1],s1[3]); s2[2]=sub32(s1[0],s1[2]); s2[3]=sub32(s1[1],s1[3]);",
+        "  s2[4]=add32(s1[4],s1[6]); s2[5]=add32(s1[5],s1[7]); s2[6]=sub32(s1[4],s1[6]); s2[7]=sub32(s1[5],s1[7]);",
+        "  y[0]=add32(s2[0],s2[4]); y[1]=add32(s2[1],s2[5]); y[2]=add32(s2[2],s2[6]); y[3]=add32(s2[3],s2[7]);",
+        "  y[4]=sub32(s2[0],s2[4]); y[5]=sub32(s2[1],s2[5]); y[6]=sub32(s2[2],s2[6]); y[7]=sub32(s2[3],s2[7]);",
         "}",
         "",
         "static int32_t tmac8(const int32_t y[8], uint16_t wp) {",
@@ -310,12 +323,16 @@ def _run_c11_silicon_reference(
         "",
         "int main(void) {",
     ]
+    def _c_i32(v: int) -> str:
+        iv = _wrap_i32(int(v))
+        return "(int32_t)(-2147483647 - 1)" if iv == _I32_MIN else str(iv)
+
     for idx, vec in enumerate(vectors):
         wp = pack_ternary_weights(vec["weights"])
-        xs = ",".join(str(int(v)) for v in vec["x"])
+        xs = ",".join(_c_i32(v) for v in vec["x"])
         c_lines.append(f"  {{ int32_t x[8]={{{xs}}}; int32_t y[8]; fwht8(x, y);")
         c_lines.append(f"    int32_t tacc = tmac8(y, {wp}u);")
-        c_lines.append(f"    int32_t qout = q16_mul_tie_even(tacc, {int(vec['scale_q16'])});")
+        c_lines.append(f"    int32_t qout = q16_mul_tie_even(tacc, {_c_i32(vec['scale_q16'])});")
         c_lines.append(f"    uint8_t iy = CAYLEY_LUT[(({int(vec['istar_a'])} & 127) << 7) | ({int(vec['istar_b'])} & 127)];")
         c_lines.append("    int trap = (iy >= 120) ? 1 : 0;")
         c_lines.append(
@@ -400,14 +417,18 @@ def _run_verilog_rtl_simulation(vectors: Sequence[dict[str, Any]]) -> list[dict[
             "    clk = 0; rst_n = 0; en = 0;",
             "    #12; rst_n = 1; en = 1;",
         ]
+        def _v_i32(v: int) -> str:
+            iv = _wrap_i32(int(v))
+            if iv == _I32_MIN:
+                return "32'sh80000000"
+            return f"32'sd{iv}" if iv >= 0 else f"-32'sd{-iv}"
+
         for idx, vec in enumerate(vectors):
             wp = pack_ternary_weights(vec["weights"])
             for i in range(8):
-                val = int(vec["x"][i])
-                tb_lines.append(f"    x{i} = 32'sd{val};" if val >= 0 else f"    x{i} = -32'sd{-val};")
-            sc = int(vec["scale_q16"])
+                tb_lines.append(f"    x{i} = {_v_i32(vec['x'][i])};")
             tb_lines.append(f"    w_packed = 16'd{wp};")
-            tb_lines.append(f"    scale_q16 = 32'sd{sc};" if sc >= 0 else f"    scale_q16 = -32'sd{-sc};")
+            tb_lines.append(f"    scale_q16 = {_v_i32(vec['scale_q16'])};")
             tb_lines.append(f"    istar_a = 7'd{int(vec['istar_a'])}; istar_b = 7'd{int(vec['istar_b'])};")
             tb_lines.append("    @(posedge clk); #1;")
             tb_lines.append(
@@ -498,12 +519,26 @@ def run_lt2_fpfree_silicon_verification(
     rtl_digest = domain_digest("vl.lt2.silicon-outputs.v1", {"outputs": rtl_results})
     all_three_identical = (py_digest == c11_digest == rtl_digest) and (py_results == c11_results == rtl_results)
 
-    # Verify algebraic properties directly on RTL outputs (vectors 0 vs 1 are a*b vs b*a; vector 4 is sticky trap)
-    rtl_non_abelian_verified = (
-        len(rtl_results) >= 2 and rtl_results[0]["istar_y"] != rtl_results[1]["istar_y"]
+    # Verify algebraic properties directly on RTL outputs by inspecting actual vector pairs/inputs:
+    # 1. Non-Abelian 2I: exists swapped pair (a, b) and (b, a) in `vectors` with rtl(a*b) != rtl(b*a).
+    pair_outputs: dict[tuple[int, int], int] = {
+        (int(vec["istar_a"]) & 0x7F, int(vec["istar_b"]) & 0x7F): int(res["istar_y"])
+        for vec, res in zip(vectors, rtl_results, strict=True)
+    }
+    rtl_non_abelian_verified = any(
+        (b, a) in pair_outputs and pair_outputs[(a, b)] != pair_outputs[(b, a)]
+        for (a, b) in pair_outputs
+        if a != b
     )
-    rtl_sticky_trap_verified = (
-        len(rtl_results) >= 5 and rtl_results[4]["istar_trap"] is True and rtl_results[4]["istar_y"] >= 120
+    # 2. Sticky trap absorption: at least one trap input (a >= 120 or b >= 120) was tested,
+    #    and EVERY trap input produced `istar_trap is True` and `istar_y >= 120`.
+    trap_results = [
+        res
+        for vec, res in zip(vectors, rtl_results, strict=True)
+        if (int(vec["istar_a"]) & 0x7F) >= 120 or (int(vec["istar_b"]) & 0x7F) >= 120
+    ]
+    rtl_sticky_trap_verified = bool(trap_results) and all(
+        res["istar_trap"] is True and int(res["istar_y"]) >= 120 for res in trap_results
     )
 
     capsule_state_digest = domain_digest(

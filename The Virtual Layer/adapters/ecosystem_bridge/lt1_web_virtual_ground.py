@@ -27,12 +27,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
 
-from adapters.ecosystem_bridge.capstone_pipeline import diagnose_h1_obstruction
-from adapters.ecosystem_bridge.substrate_parity import _dual_audit_capsule
 from vl.canonical import domain_digest, validate_canonical_metadata_v1
 from vl.capsule import KeyStateCapsule
 from vl.handles import ensure_filevisor_importable
+
+from adapters.ecosystem_bridge.capstone_pipeline import diagnose_h1_obstruction
+from adapters.ecosystem_bridge.substrate_parity import _dual_audit_capsule
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 ECOSYSTEM_ROOT = WORKSPACE_ROOT.parent
@@ -126,10 +128,19 @@ class PinnedWebShardTransport:
         range_hdr = norm_headers.get("range", "")
         if not range_hdr.startswith("bytes="):
             return HTTPResponse(status=400, headers={"etag": cur_etag}, body=b"")
-        spec = range_hdr[len("bytes=") :]
+        spec = range_hdr[len("bytes=") :].strip()
+        if "-" not in spec:
+            return HTTPResponse(status=400, headers={"etag": cur_etag}, body=b"")
         start_s, end_s = spec.split("-", 1)
-        start = int(start_s)
-        end = int(end_s)
+        start_s = start_s.strip()
+        end_s = end_s.strip()
+        if not start_s:
+            return HTTPResponse(status=400, headers={"etag": cur_etag}, body=b"")
+        try:
+            start = int(start_s)
+            end = (total - 1) if end_s == "" else int(end_s)
+        except ValueError:
+            return HTTPResponse(status=400, headers={"etag": cur_etag}, body=b"")
         if start < 0 or end < start or start >= total:
             return HTTPResponse(
                 status=416,
@@ -188,6 +199,8 @@ def run_lt1_web_virtual_ground_pipeline(
     training_records: int = 24,
     probe_coordinates: Sequence[int] = (64, 256, 1024, 4095),
     poison_peer_id: str | None = "peer-byzantine-3",
+    byzantine_peer_ids: Sequence[str] | None = None,
+    honest_peer_count: int = 3,
 ) -> dict[str, Any]:
     """Execute the full LT-1 pipeline:
     FileVisor (HTTP 206 + strong ETag) -> VL-64 Byte Ground -> E-CPU DataGround + StructuralMemory
@@ -222,9 +235,11 @@ def run_lt1_web_virtual_ground_pipeline(
 
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
 
+    parsed_url = urlparse(url)
+    allowed_hosts = {parsed_url.hostname} if parsed_url.hostname else set()
     source = RemoteHTTPSource(
         url,
-        allowed_hosts={"weights.vl-ground.example"},
+        allowed_hosts=allowed_hosts,
         budget=budget,
         transport=transport,
         resolver=_deterministic_public_resolver,
@@ -362,13 +377,21 @@ def run_lt1_web_virtual_ground_pipeline(
             "probe_values": [int(p["predicted"]) for p in probe_results],
         },
     )
+    if honest_peer_count < 1:
+        raise LT1WebGroundError("honest_peer_count must be >= 1")
     peer_claims: dict[str, str] = {
-        "peer-honest-0": honest_claim,
-        "peer-honest-1": honest_claim,
-        "peer-honest-2": honest_claim,
+        f"peer-honest-{i}": honest_claim for i in range(honest_peer_count)
     }
-    if poison_peer_id is not None:
-        peer_claims[poison_peer_id] = domain_digest(
+    byz_list: list[str]
+    if byzantine_peer_ids is not None:
+        byz_list = list(byzantine_peer_ids)
+    elif poison_peer_id is not None:
+        byz_list = [poison_peer_id]
+    else:
+        byz_list = []
+
+    for byz_id in byz_list:
+        peer_claims[byz_id] = domain_digest(
             "vl.lt1.peer-claim.v1",
             {
                 "etag": str(descriptor.revision_id),
@@ -405,9 +428,13 @@ def run_lt1_web_virtual_ground_pipeline(
     claim_classes: dict[str, list[str]] = {}
     for pid, claim_dig in peer_claims.items():
         claim_classes.setdefault(claim_dig, []).append(pid)
-    _, majority_peers = max(claim_classes.items(), key=lambda kv: (len(kv[1]), kv[1]))
+    majority_claim, majority_peers = max(claim_classes.items(), key=lambda kv: (len(kv[1]), kv[1]))
     if len(majority_peers) * 2 <= len(peer_claims):
         raise LT1WebGroundError("No strict honest majority available to resolve peer sheaf H^1 obstruction.")
+    if majority_claim != honest_claim:
+        raise LT1WebGroundError(
+            "Peer majority claim disagrees with locally verified ETag-pinned StructuralMemory certificate (fail-closed)."
+        )
     admitted_peers = sorted(majority_peers)
     quarantined_peers = sorted(p for p in peer_claims if p not in admitted_peers)
     honest_sub_diag = _run_peer_sheaf({p: peer_claims[p] for p in admitted_peers})

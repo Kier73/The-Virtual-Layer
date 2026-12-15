@@ -4,7 +4,11 @@ plus self-hosting `VLCodingAgentSwarm` dogfooding on the new LT modules.
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
+from vl.canonical import validate_canonical_metadata_v1
+
 from adapters.ecosystem_bridge.coding_agent_swarm import (
     WORKSPACE_ROOT,
     VLCodingAgentSwarm,
@@ -29,7 +33,6 @@ from adapters.ecosystem_bridge.lt3_proof_carrying_intelligence import (
     run_lt3_proof_carrying_intelligence_bundle,
     verify_lean4_certificate,
 )
-from vl.canonical import validate_canonical_metadata_v1
 
 # ============================================================================
 # LT-1: The Web as One Addressable, Verifiable Computer
@@ -90,6 +93,55 @@ def test_lt1_edge_cases_and_fail_closed_validation() -> None:
     )
     assert resp_416.status == 416
 
+    # Open-ended RFC 9110 Range: bytes=0- -> 206; malformed Range -> 400
+    resp_open = transport.request(
+        "GET",
+        "https://weights.vl-ground.example/shards/test.bin",
+        {"Range": "bytes=0-"},
+        5.0,
+        1024,
+    )
+    assert resp_open.status == 206
+    assert len(resp_open.body) == len(raw)
+
+    resp_bad = transport.request(
+        "GET",
+        "https://weights.vl-ground.example/shards/test.bin",
+        {"Range": "bytes=abc-def"},
+        5.0,
+        1024,
+    )
+    assert resp_bad.status == 400
+
+
+def test_lt1_custom_url_byzantine_tie_majority_and_high_entropy_refusal() -> None:
+    # 1. Custom HTTPS URL host is dynamically allowlisted
+    receipt = run_lt1_web_virtual_ground_pipeline(
+        url="https://datasets.other.org/shards/custom_lcg.bin",
+        poison_peer_id=None,
+    )
+    assert len(receipt["source_id"]) == 64
+    assert receipt["all_unobserved_probes_exact"] is True
+
+    # 2. 50/50 Byzantine tie fails closed
+    with pytest.raises(LT1WebGroundError, match="strict honest majority"):
+        run_lt1_web_virtual_ground_pipeline(
+            honest_peer_count=2,
+            byzantine_peer_ids=("peer-byz-0", "peer-byz-1"),
+        )
+
+    # 3. Byzantine majority cannot override locally verified StructuralMemory certificate
+    with pytest.raises(LT1WebGroundError, match="disagrees with locally verified"):
+        run_lt1_web_virtual_ground_pipeline(
+            honest_peer_count=1,
+            byzantine_peer_ids=("peer-byz-0", "peer-byz-1"),
+        )
+
+    # 4. High-entropy uncertifiable stream is refused fail-closed by StructuralMemoryRegistry (TAPE verdict)
+    high_entropy = b"".join(hashlib.sha256(i.to_bytes(4, "little")).digest() for i in range(64))
+    with pytest.raises(Exception, match="TAPE"):
+        run_lt1_web_virtual_ground_pipeline(payload=high_entropy)
+
 
 # ============================================================================
 # LT-2: Floating-Point-Free Silicon (FWHT + Ternary + Q16.16 + 16 KiB 2I LUT)
@@ -139,6 +191,42 @@ def test_lt2_fwht8_involution_and_ternary_edge_cases() -> None:
     assert q16_mul_tie_even_py(-3, 32768) == -2
 
 
+def test_lt2_int32_min_three_substrate_parity_and_exact_algebraic_checks() -> None:
+    extreme_vecs = [
+        {
+            "name": "int32_min_extreme_trap_at_idx0",
+            "x": [-2147483648, 2147483647, -2147483648, 0, -1, 1, -2147483648, 2147483647],
+            "weights": [-1, 1, -1, 1, -1, 1, -1, 1],
+            "scale_q16": -2147483648,
+            "istar_a": 122,
+            "istar_b": 5,
+        },
+        {
+            "name": "unrelated_non_swapped_pair_0",
+            "x": [-2147483648, 0, 0, 0, 0, 0, 0, 0],
+            "weights": [-1, 0, 0, 0, 0, 0, 0, 0],
+            "scale_q16": 65536,
+            "istar_a": 0,
+            "istar_b": 1,
+        },
+        {
+            "name": "unrelated_non_swapped_pair_1",
+            "x": [0, -2147483648, 0, 0, 0, 0, 0, 0],
+            "weights": [0, -1, 0, 0, 0, 0, 0, 0],
+            "scale_q16": -65536,
+            "istar_a": 0,
+            "istar_b": 2,
+        },
+    ]
+    report = run_lt2_fpfree_silicon_verification(vectors=extreme_vecs)
+    assert report["all_three_identical"] is True
+    assert report["c11_binary_audit"]["zero_float_binary_verified"] is True
+    # Trap at index 0 is detected regardless of vector position
+    assert report["rtl_sticky_trap_verified"] is True
+    # No swapped (a,b)/(b,a) pair was supplied -> must NOT falsely claim non-Abelian verification
+    assert report["rtl_non_abelian_2i_verified"] is False
+
+
 # ============================================================================
 # LT-3: Proof-Carrying Intelligence (Live Lean 4.36.0 + VL-Math)
 # ============================================================================
@@ -154,12 +242,22 @@ def test_lt3_proof_carrying_intelligence_lean436_bundle() -> None:
     assert report["all_refutations_verified"] is True
     assert report["dual_audit"]["dual_auditor_parity"] is True
 
-    for key in ("fwht8_involution", "binary_affine_quotient", "observation_continuity"):
+    for key in (
+        "fwht8_involution",
+        "binary_affine_quotient",
+        "observation_continuity",
+        "vlmath_core_olean_bridge",
+    ):
         claim = report["claims"][key]
         assert claim["status"] == "PROVED"
         assert claim["lean_verification"]["verified"] is True
         assert claim["lean_verification"]["zero_sorry_verified"] is True
         assert claim["lean_verification"]["axioms_clean"] is True
+
+    assert report["claims"]["vlmath_core_olean_bridge"]["imported_olean_modules"] == [
+        "VLMath.Core.Observer",
+        "VLMath.Core.Action",
+    ]
 
     for key in ("weak_etag_reuse_without_opt_in", "corrupted_quotient_commutation"):
         claim = report["claims"][key]
@@ -205,6 +303,25 @@ theorem bogus_from_axiom : (1 : Nat) = 2 := False.elim fake_world
 def test_lt3_unknown_claim_refuses_fail_closed() -> None:
     with pytest.raises(LT3ProofError, match="Unknown LT-3 claim_kind"):
         certify_or_witness_claim("nonexistent_claim")
+
+
+def test_lt3_nested_comments_and_theorem_identifier_injection_hardening() -> None:
+    # Nested Lean 4 block comment containing 'sorry' is valid Lean and must verify cleanly
+    nested_src = """\
+/- outer comment /- inner comment -/ sorry still commented out -/
+theorem nested_comment_ok : (2 + 2 : Nat) = 4 := rfl
+"""
+    res = verify_lean4_certificate(nested_src, ("nested_comment_ok",))
+    assert res["verified"] is True
+    assert res["zero_sorry_verified"] is True
+    assert res["axioms_clean"] is True
+
+    # Newline / directive injection in required_theorems must fail closed before kernel execution
+    with pytest.raises(LT3ProofError, match="Invalid Lean theorem identifier"):
+        verify_lean4_certificate(
+            "theorem ok_thm : (1 : Nat) = 1 := rfl\n",
+            ('ok_thm\n#eval IO.println "injected"',),
+        )
 
 
 # ============================================================================

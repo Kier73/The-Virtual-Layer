@@ -13,9 +13,10 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from adapters.ecosystem_bridge.substrate_parity import _dual_audit_capsule
 from vl.canonical import domain_digest, validate_canonical_metadata_v1
 from vl.capsule import KeyStateCapsule
+
+from adapters.ecosystem_bridge.substrate_parity import _dual_audit_capsule
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 ECOSYSTEM_ROOT = WORKSPACE_ROOT.parent

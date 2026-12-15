@@ -5,6 +5,8 @@ VL Coding-Agent Swarm (strictly zero-float, real multi-substrate execution).
 from __future__ import annotations
 
 import pytest
+from vl.canonical import validate_canonical_metadata_v1
+
 from adapters.ecosystem_bridge.coding_agent_swarm import (
     CANONICAL_CODING_STAGES,
     WORKSPACE_ROOT,
@@ -31,7 +33,6 @@ from adapters.ecosystem_bridge.substrate_parity import (
     run_six_substrate_parity_bundle,
     unpack_and_verify_gtns,
 )
-from vl.canonical import validate_canonical_metadata_v1
 
 # ============================================================================
 # IC-2: Strict Binary Zero-Float Audit & 6-Substrate Equivalence Bundle

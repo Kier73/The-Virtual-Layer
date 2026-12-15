@@ -24,11 +24,16 @@ Closes the formal verification loop with `VL-Math` and live **Lean 4.36.0**
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import tempfile
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from vl.canonical import domain_digest, validate_canonical_metadata_v1
+from vl.capsule import KeyStateCapsule
 
 from adapters.algosolve_bridge.bqp_obstruction import build_binary_affine_certificate
 from adapters.ecosystem_bridge.substrate_parity import (
@@ -37,13 +42,15 @@ from adapters.ecosystem_bridge.substrate_parity import (
     _win_to_wsl_path,
 )
 from adapters.ecosystem_bridge.vlmath_bridge import vlmath_runtime_info
-from vl.canonical import domain_digest, validate_canonical_metadata_v1
-from vl.capsule import KeyStateCapsule
 
-LEAN436_BIN = "/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+ECOSYSTEM_ROOT = WORKSPACE_ROOT.parent
+VLMATH_OLEAN_LIB = ECOSYSTEM_ROOT / "VL-Math" / ".lake" / "build" / "lib" / "lean"
+
 ALLOWED_LEAN_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 _FORBIDDEN_LEAN_TOKEN_RE = re.compile(r"\b(sorry|admit|axiom|unsafe)\b")
+_LEAN_THEOREM_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.]*$")
 _AXIOMS_LINE_RE = re.compile(
     r"^'([^']+)'\s+(?:depends on axioms:\s*\[([^\]]*)\]|does not depend on any axioms)\s*$"
 )
@@ -53,10 +60,75 @@ class LT3ProofError(ValueError):
     """Fail-closed error in LT-3 Proof-Carrying Intelligence verification."""
 
 
+@lru_cache(maxsize=1)
+def resolve_lean436_bin() -> str:
+    """Dynamically locate a Lean 4.36.0 binary in WSL2 without hardcoding `/root`."""
+    env_override = os.environ.get("LEAN436_BIN", "").strip()
+    if env_override:
+        return env_override
+    probe_script = (
+        'for c in "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" '
+        '"/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" '
+        '"$(command -v lean 2>/dev/null || true)"; do '
+        'if [ -n "$c" ] && [ -x "$c" ] && "$c" --version 2>/dev/null | grep -q "4.36.0"; then '
+        'printf "%s" "$c"; exit 0; fi; done; exit 1'
+    )
+    proc = _run_wsl(["bash", "-lc", probe_script], check=False)
+    resolved = proc.stdout.strip()
+    if proc.returncode == 0 and resolved:
+        return resolved
+    raise LT3ProofError("Lean 4.36.0 binary not found in WSL2 ($HOME/.elan, /root/.elan, or PATH).")
+
+
 def _strip_lean_comments(src: str) -> str:
-    # Strip block comments /- ... -/ and line comments -- ...
-    no_block = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)
-    return re.sub(r"--.*", "", no_block)
+    """Strip Lean 4 nested block comments (`/- ... -/`) and line comments (`-- ...`),
+    preserving string literals so comment markers inside strings are not misinterpreted.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    depth = 0
+    in_string = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if depth > 0:
+            if ch == "/" and nxt == "-":
+                depth += 1
+                i += 2
+            elif ch == "-" and nxt == "/":
+                depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+            elif ch == '"':
+                in_string = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "-":
+            depth = 1
+            i += 2
+        elif ch == "-" and nxt == "-":
+            while i < n and src[i] != "\n":
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def verify_lean4_certificate(
@@ -64,10 +136,12 @@ def verify_lean4_certificate(
     required_theorems: Sequence[str],
     *,
     allow_static_check_bypass: bool = False,
+    lean_path_dirs: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Compile and kernel-verify a Lean 4.36.0 certificate in WSL2.
 
     Enforces:
+      - Valid Lean identifier syntax for every name in `required_theorems` (no directive injection),
       - Zero `sorry` / `admit` / custom `axiom` / `unsafe` in source (fail-closed),
       - Exit code 0 from Lean 4.36.0 kernel,
       - `#print axioms <thm>` for every theorem in `required_theorems` contains zero
@@ -75,6 +149,10 @@ def verify_lean4_certificate(
     """
     if not required_theorems:
         raise LT3ProofError("required_theorems must be non-empty")
+
+    for thm in required_theorems:
+        if not isinstance(thm, str) or not _LEAN_THEOREM_IDENT_RE.match(thm):
+            raise LT3ProofError(f"Invalid Lean theorem identifier in required_theorems: {thm!r}")
 
     code_only = _strip_lean_comments(lean_source)
     forbidden_hits = _FORBIDDEN_LEAN_TOKEN_RE.findall(code_only)
@@ -86,13 +164,19 @@ def verify_lean4_certificate(
     full_source = lean_source.rstrip() + "\n\n" + audit_suffix + "\n"
     cert_sha256 = hashlib.sha256(lean_source.encode("utf-8")).hexdigest()
 
-    ver_proc = _run_wsl([LEAN436_BIN, "--version"], check=True)
+    lean_bin = resolve_lean436_bin()
+    ver_proc = _run_wsl([lean_bin, "--version"], check=True)
     lean_version = ver_proc.stdout.strip().splitlines()[0] if ver_proc.stdout.strip() else "unknown"
 
     with tempfile.TemporaryDirectory(prefix="vl_lt3_lean_") as td:
         lean_file = Path(td) / "certificate.lean"
         lean_file.write_text(full_source, encoding="utf-8")
-        proc = _run_wsl([LEAN436_BIN, _win_to_wsl_path(lean_file)], check=False)
+        wsl_file = _win_to_wsl_path(lean_file)
+        if lean_path_dirs:
+            wsl_paths = ":".join(_win_to_wsl_path(p) for p in lean_path_dirs)
+            proc = _run_wsl(["env", f"LEAN_PATH={wsl_paths}", lean_bin, wsl_file], check=False)
+        else:
+            proc = _run_wsl([lean_bin, wsl_file], check=False)
 
     stdout = proc.stdout.strip()
     stderr = proc.stderr.strip()
@@ -333,6 +417,35 @@ theorem etag_mismatch_refuses_fail_closed (s r1 r2 : Nat) (st1 st2 : RevisionStr
     )
 
 
+def emit_vlmath_core_olean_bridge_certificate() -> tuple[str, tuple[str, ...]]:
+    """Emit a Lean 4.36.0 certificate that directly imports the compiled `VLMath.Core.Observer`
+    and `VLMath.Core.Action` `.olean` artifacts from `VL-Math/.lake/build/lib/lean`.
+    """
+    src = """\
+-- LT-3 Proof-Carrying Certificate: Direct Compiled VL-Math .olean Import
+-- Imports `VLMath.Core.Observer` and `VLMath.Core.Action` directly against `VL-Math/.lake/build/lib/lean`.
+import VLMath.Core.Observer
+import VLMath.Core.Action
+
+theorem vlmath_observer_indistinguishability_refl
+    {S : VLMath.Structure} {R : VLMath.Representation S}
+    (O : VLMath.Observer R) (x : S.Carrier) :
+    O.observe (R.encode x) = O.observe (R.encode x) :=
+  rfl
+
+theorem vlmath_action_policy_safe_at_iff
+    {S : VLMath.Structure} {R : VLMath.Representation S}
+    {O : VLMath.Observer R} {T : VLMath.ActionTask S}
+    (P : VLMath.Observer.Policy O T) (x : S.Carrier) :
+    P.safeAt x ↔ T.valid x (P.choose (O.observedView x)) :=
+  Iff.rfl
+"""
+    return src, (
+        "vlmath_observer_indistinguishability_refl",
+        "vlmath_action_policy_safe_at_iff",
+    )
+
+
 def certify_or_witness_claim(claim_kind: str) -> dict[str, Any]:
     """Proof-carrying synthesizer with honest fail-closed refusal + missing-premise witness.
 
@@ -340,11 +453,24 @@ def certify_or_witness_claim(claim_kind: str) -> dict[str, Any]:
       - `"fwht8_involution"`
       - `"binary_affine_quotient"`
       - `"observation_continuity"`
+      - `"vlmath_core_olean_bridge"` (directly imports compiled `VLMath.Core.*` `.olean`s)
 
     Supported unprovable/under-constrained claims (emit Lean 4.36.0 refutation + missing premise):
       - `"weak_etag_reuse_without_opt_in"`
       - `"corrupted_quotient_commutation"`
     """
+    if claim_kind == "vlmath_core_olean_bridge":
+        if not VLMATH_OLEAN_LIB.is_dir():
+            raise LT3ProofError(f"Compiled VL-Math .olean directory not found: {VLMATH_OLEAN_LIB}")
+        src, thms = emit_vlmath_core_olean_bridge_certificate()
+        ver = verify_lean4_certificate(src, thms, lean_path_dirs=(VLMATH_OLEAN_LIB,))
+        return {
+            "claim_kind": claim_kind,
+            "status": "PROVED" if ver["verified"] else "KERNEL_FAILED",
+            "missing_premise": None,
+            "imported_olean_modules": ["VLMath.Core.Observer", "VLMath.Core.Action"],
+            "lean_verification": ver,
+        }
     if claim_kind == "fwht8_involution":
         src, thms = emit_fwht8_involution_lean_certificate()
         ver = verify_lean4_certificate(src, thms)
@@ -469,6 +595,7 @@ def run_lt3_proof_carrying_intelligence_bundle() -> dict[str, Any]:
     proved_fwht = certify_or_witness_claim("fwht8_involution")
     proved_affine = certify_or_witness_claim("binary_affine_quotient")
     proved_etag = certify_or_witness_claim("observation_continuity")
+    proved_vlmath_olean = certify_or_witness_claim("vlmath_core_olean_bridge")
     refused_weak_etag = certify_or_witness_claim("weak_etag_reuse_without_opt_in")
     refused_corrupt_quot = certify_or_witness_claim("corrupted_quotient_commutation")
 
@@ -477,7 +604,7 @@ def run_lt3_proof_carrying_intelligence_bundle() -> dict[str, Any]:
         and c["lean_verification"]["verified"] is True
         and c["lean_verification"]["zero_sorry_verified"] is True
         and c["lean_verification"]["axioms_clean"] is True
-        for c in (proved_fwht, proved_affine, proved_etag)
+        for c in (proved_fwht, proved_affine, proved_etag, proved_vlmath_olean)
     )
     all_refutations_verified = all(
         c["status"] == "REFUSED_WITH_WITNESS"
@@ -496,6 +623,7 @@ def run_lt3_proof_carrying_intelligence_bundle() -> dict[str, Any]:
             "fwht_sha256": proved_fwht["lean_verification"]["certificate_sha256"],
             "affine_sha256": proved_affine["lean_verification"]["certificate_sha256"],
             "etag_sha256": proved_etag["lean_verification"]["certificate_sha256"],
+            "vlmath_olean_sha256": proved_vlmath_olean["lean_verification"]["certificate_sha256"],
             "weak_etag_refutation_sha256": refused_weak_etag["lean_refutation_verification"]["certificate_sha256"],
             "corrupt_quot_refutation_sha256": refused_corrupt_quot["lean_refutation_verification"]["certificate_sha256"],
             "all_proved_verified": all_proved_verified,
@@ -530,6 +658,7 @@ def run_lt3_proof_carrying_intelligence_bundle() -> dict[str, Any]:
             "fwht8_involution": proved_fwht,
             "binary_affine_quotient": proved_affine,
             "observation_continuity": proved_etag,
+            "vlmath_core_olean_bridge": proved_vlmath_olean,
             "weak_etag_reuse_without_opt_in": refused_weak_etag,
             "corrupted_quotient_commutation": refused_corrupt_quot,
         },
