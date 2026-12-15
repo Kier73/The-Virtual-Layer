@@ -7,10 +7,10 @@ All certificate/receipt fields are strictly zero-float canonical JSON
 
 from __future__ import annotations
 
-from fractions import Fraction
 import math
-from pathlib import Path
 import sys
+from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 from adapters.ecosystem_bridge.substrate_parity import _dual_audit_capsule
@@ -35,7 +35,6 @@ def run_navigable_affine_external_check(*, cycles: int = 10_000) -> dict[str, An
     from navigable_compute.architect import Intention, realize
     from navigable_compute.machine import Instruction, Program
     from navigable_compute.observability import ObservationAt
-    from navigable_compute.synthesis import Constraint
 
     prog = Program(
         size=4,
@@ -155,7 +154,7 @@ def _build_carleman_matrix_q48(a_q48: int, mu_q48: int, degree: int) -> list[lis
     """Build exact Q48.48 degree-d Carleman matrix C_d for x_{t+1} = a x_t + mu x_t^2."""
     C = [[0] * degree for _ in range(degree)]
     for k in range(1, degree + 1):
-        for j in range(0, k + 1):
+        for j in range(k + 1):
             pow_idx = k + j
             if pow_idx <= degree:
                 # Exact rational coeff converted once to Q48.48
@@ -206,7 +205,7 @@ def _certified_zonotope_bound(
     v = [Fraction(0)] * degree
     for k in range(1, degree + 1):
         row_tail = Fraction(0)
-        for j in range(0, k + 1):
+        for j in range(k + 1):
             if k + j > degree:
                 row_tail += (
                     Fraction(math.comb(k, j))

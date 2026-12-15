@@ -26,16 +26,15 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 
 from vl.canonical import domain_digest, validate_canonical_metadata_v1
@@ -244,10 +243,7 @@ def _scan_wasm_zero_float_and_imports(wasm_path: Path) -> dict[str, Any]:
                 cnt, cur = _read_uleb(buf, cur)
                 for _ in range(cnt + 1):
                     _, cur = _read_uleb(buf, cur)
-            elif op == 0x11:  # call_indirect
-                _, cur = _read_uleb(buf, cur)
-                _, cur = _read_uleb(buf, cur)
-            elif 0x28 <= op <= 0x3E:  # memory load/store (align, offset)
+            elif op == 0x11 or 0x28 <= op <= 0x3E:  # call_indirect
                 _, cur = _read_uleb(buf, cur)
                 _, cur = _read_uleb(buf, cur)
             elif op in (0x3F, 0x40):  # memory.size, memory.grow
