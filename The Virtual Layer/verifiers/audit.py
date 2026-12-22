@@ -1699,8 +1699,13 @@ def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
     exp_dg = domain_digest("vl.procedural-model-genome.v1", body)
     if decl_dg != exp_dg:
         raise AuditError("ProceduralModelGenome genome_digest mismatch.")
+    d_num = decl_dense * 10000
+    q_ratio, rem_ratio = divmod(d_num, decl_proc)
+    twice_rem = rem_ratio * 2
+    if twice_rem > decl_proc or (twice_rem == decl_proc and (q_ratio & 1) == 1):
+        q_ratio += 1
     return {
-        "compression_ratio": round(float(decl_dense) / float(decl_proc), 4),
+        "compression_ratio": q_ratio / 10000,
         "genome_digest": exp_dg,
         "model_id": model_id,
         "status": "PASS",
@@ -3590,11 +3595,27 @@ def audit_cross_wave_evidence_receipt(bundle: Mapping[str, Any]) -> dict[str, An
     repos = bundle.get("repos_composed")
     if not isinstance(repos, list) or len(repos) < 6 or not all(type(r) is str and bool(r.strip()) for r in repos):
         raise AuditError("CrossWaveEvidence repos_composed must list >= 6 live repositories.")
+    sb = bundle.get("source_binding")
+    ifs = bundle.get("ifs_structural_evidence")
     fv = bundle.get("filevisor_constraints")
+    ecpu = bundle.get("ecpu_qualification")
     tmg = bundle.get("temp_model_graph")
     vlp = bundle.get("vl_capsule_parity")
-    if not (isinstance(fv, Mapping) and isinstance(tmg, Mapping) and isinstance(vlp, Mapping)):
+    if not (
+        isinstance(sb, Mapping)
+        and isinstance(ifs, Mapping)
+        and isinstance(fv, Mapping)
+        and isinstance(ecpu, Mapping)
+        and isinstance(tmg, Mapping)
+        and isinstance(vlp, Mapping)
+    ):
         raise AuditError("CrossWaveEvidence sub-blocks must be JSON objects.")
+    _require_sha256_hex(sb.get("revision_sha256"), "source_binding.revision_sha256")
+    if type(fv.get("consistent")) is not bool:
+        raise AuditError("CrossWaveEvidence filevisor_constraints.consistent must be boolean.")
+    ecpu_adm = ecpu.get("admission_status")
+    if type(ecpu_adm) is not str or not ecpu_adm.strip():
+        raise AuditError("CrossWaveEvidence ecpu_qualification.admission_status must be non-empty string.")
     if vlp.get("lifted") is not admitted:
         raise AuditError("CrossWaveEvidence vl_capsule_parity.lifted must match admitted.")
     gv = tmg.get("gate_verdict")
@@ -3603,8 +3624,12 @@ def audit_cross_wave_evidence_receipt(bundle: Mapping[str, Any]) -> dict[str, An
     if admitted:
         if fv.get("consistent") is not True:
             raise AuditError("CrossWaveEvidence admitted receipt must have consistent filevisor_constraints.")
+        if ecpu_adm != "WINDOW_VERIFIED_ONLY":
+            raise AuditError("CrossWaveEvidence admitted receipt must have ecpu admission_status=WINDOW_VERIFIED_ONLY.")
         if vlp.get("ie_vlkc_bit_exact_match") is not True:
             raise AuditError("CrossWaveEvidence admitted receipt must prove ie_vlkc_bit_exact_match=true.")
+    elif verdict == "REFUSED_OBSTRUCTION" and fv.get("consistent") is not False:
+        raise AuditError("CrossWaveEvidence REFUSED_OBSTRUCTION must have filevisor_constraints.consistent=false.")
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
     exp_rdg = domain_digest("vl.cross-wave-evidence.v1", body)
@@ -3656,8 +3681,8 @@ def audit_compounding_loop_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if bundle.get("contains_float") is not False:
         raise AuditError("CompoundingLoopReceipt must declare contains_float=false.")
     for bf in ("lean_contracts_verified", "library_digest_preserved_on_refusals"):
-        if type(bundle.get(bf)) is not bool:
-            raise AuditError(f"CompoundingLoopReceipt {bf} must be boolean.")
+        if bundle.get(bf) is not True:
+            raise AuditError(f"CompoundingLoopReceipt {bf} must be true.")
     adm = _req_stage11_int(bundle["admissible_domains"], "admissible_domains", lo=1)
     cold_s = _req_stage11_int(bundle["cold_start_solved"], "cold_start_solved", lo=0, hi=adm)
     comp_s = _req_stage11_int(bundle["compounding_solved"], "compounding_solved", lo=0, hi=adm)
@@ -3672,17 +3697,26 @@ def audit_compounding_loop_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         raise AuditError("CompoundingLoopReceipt compounding_gain_ppm mismatch.")
     adv_inj = _req_stage11_int(bundle["adversarial_injected"], "adversarial_injected", lo=0)
     adv_ref = _req_stage11_int(bundle["adversarial_refused"], "adversarial_refused", lo=0, hi=adv_inj)
-    _ = adv_ref
+    if adv_ref != adv_inj:
+        raise AuditError("CompoundingLoopReceipt must refuse all adversarial injections.")
     _req_stage11_int(bundle["cold_start_total_evals"], "cold_start_total_evals", lo=0)
     _req_stage11_int(bundle["compounding_total_evals"], "compounding_total_evals", lo=0)
     _req_stage11_int(bundle["final_gtnd_bytes"], "final_gtnd_bytes", lo=0)
-    _req_stage11_int(bundle["forgetting_checks_total"], "forgetting_checks_total", lo=0)
-    f_reg = _req_stage11_int(bundle["forgetting_regressions"], "forgetting_regressions", lo=0)
-    _req_stage11_int(bundle["nonlinear_koopman_lifted_count"], "nonlinear_koopman_lifted_count", lo=0)
+    f_checks = _req_stage11_int(bundle["forgetting_checks_total"], "forgetting_checks_total", lo=0)
+    f_reg = _req_stage11_int(bundle["forgetting_regressions"], "forgetting_regressions", lo=0, hi=f_checks)
+    if f_reg != 0:
+        raise AuditError("CompoundingLoopReceipt must have forgetting_regressions=0.")
+    _req_stage11_int(bundle["nonlinear_koopman_lifted_count"], "nonlinear_koopman_lifted_count", lo=0, hi=adm)
     tot_c = _req_stage11_int(bundle["total_cycles"], "total_cycles", lo=1)
+    if adm + adv_inj != tot_c:
+        raise AuditError("CompoundingLoopReceipt admissible_domains + adversarial_injected must equal total_cycles.")
     cycles = bundle.get("cycles")
     if not isinstance(cycles, list) or len(cycles) != tot_c:
         raise AuditError("CompoundingLoopReceipt cycles length mismatch.")
+    for c_idx, c_item in enumerate(cycles):
+        if not isinstance(c_item, Mapping):
+            raise AuditError(f"CompoundingLoopReceipt cycles[{c_idx}] must be a JSON object.")
+        _req_stage11_int(c_item.get("cycle_index"), f"cycles[{c_idx}].cycle_index", lo=1)
     repos = bundle.get("repos_composed")
     if not isinstance(repos, list) or len(repos) < 6 or not all(type(r) is str and bool(r.strip()) for r in repos):
         raise AuditError("CompoundingLoopReceipt repos_composed must list >= 6 repos.")
@@ -4748,12 +4782,15 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     cw_ok = {**cw_body, "receipt_digest": domain_digest("vl.cross-wave-evidence.v1", cw_body)}
     assert audit_cross_wave_evidence_receipt(cw_ok)["status"] == "PASS"
     stage20_checks += 1
-    for bad_cw in (
-        {**cw_ok, "admitted": False},
-        {**cw_body, "contains_float": True, "receipt_digest": cw_ok["receipt_digest"]},
-        {**cw_body, "status": "REFUSED_OBSTRUCTION", "receipt_digest": cw_ok["receipt_digest"]},
-        {**cw_body, "vl_capsule_parity": {"ie_vlkc_bit_exact_match": False, "lifted": True}, "receipt_digest": cw_ok["receipt_digest"]},
+    for bad_cw_body in (
+        {**cw_body, "admitted": False},
+        {**cw_body, "contains_float": True},
+        {**cw_body, "status": "REFUSED_OBSTRUCTION"},
+        {**cw_body, "ecpu_qualification": {"admission_status": "BLOCKED_INCONSISTENT"}},
+        {**cw_body, "vl_capsule_parity": {"ie_vlkc_bit_exact_match": False, "lifted": True}},
+        {**cw_body, "source_binding": None},
     ):
+        bad_cw = {**bad_cw_body, "receipt_digest": domain_digest("vl.cross-wave-evidence.v1", bad_cw_body)}
         try:
             audit_cross_wave_evidence_receipt(bad_cw)
         except AuditError:
@@ -4762,18 +4799,18 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
             raise AuditError("Forged vl.cross-wave-evidence.v1 unexpectedly accepted!")
 
     cl_body: dict[str, Any] = {
-        "admissible_domains": 5,
-        "adversarial_injected": 3,
-        "adversarial_refused": 3,
-        "cold_start_solve_rate_ppm": 400_000,
-        "cold_start_solved": 2,
+        "admissible_domains": 1,
+        "adversarial_injected": 1,
+        "adversarial_refused": 1,
+        "cold_start_solve_rate_ppm": 0,
+        "cold_start_solved": 0,
         "cold_start_total_evals": 30,
-        "compounding_gain_ppm": 600_000,
+        "compounding_gain_ppm": 1_000_000,
         "compounding_solve_rate_ppm": 1_000_000,
-        "compounding_solved": 5,
+        "compounding_solved": 1,
         "compounding_total_evals": 25,
         "contains_float": False,
-        "cycles": [{"cycle_index": 1}],
+        "cycles": [{"cycle_index": 1}, {"cycle_index": 2}],
         "final_gtnd_bytes": 2048,
         "final_gtnd_sha256": zero64,
         "final_library_digest": zero64,
@@ -4782,20 +4819,23 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "lean_contracts_verified": True,
         "lean_modules_sha256": {"CrossWaveCompanion": zero64},
         "library_digest_preserved_on_refusals": True,
-        "nonlinear_koopman_lifted_count": 3,
+        "nonlinear_koopman_lifted_count": 1,
         "repos_composed": ["Structural-Vision", "FileVisor", "In-Formation-Space", "temp", "V.I.P", "The-Virtual-Layer"],
         "schema": "vl.compounding-loop.v1",
-        "total_cycles": 1,
+        "total_cycles": 2,
     }
     cl_ok = {**cl_body, "receipt_digest": domain_digest("vl.compounding-loop.v1", cl_body)}
     assert audit_compounding_loop_receipt(cl_ok)["status"] == "PASS"
     stage20_checks += 1
-    for bad_cl in (
-        {**cl_ok, "total_cycles": 2},
-        {**cl_body, "compounding_gain_ppm": 500_000, "receipt_digest": cl_ok["receipt_digest"]},
-        {**cl_body, "contains_float": True, "receipt_digest": cl_ok["receipt_digest"]},
-        {**cl_body, "adversarial_refused": 4, "receipt_digest": cl_ok["receipt_digest"]},
+    for bad_cl_body in (
+        {**cl_body, "total_cycles": 3},
+        {**cl_body, "compounding_gain_ppm": 500_000},
+        {**cl_body, "forgetting_regressions": 1},
+        {**cl_body, "adversarial_refused": 0},
+        {**cl_body, "lean_contracts_verified": False},
+        {**cl_body, "cycles": [123, {"cycle_index": 2}]},
     ):
+        bad_cl = {**bad_cl_body, "receipt_digest": domain_digest("vl.compounding-loop.v1", bad_cl_body)}
         try:
             audit_compounding_loop_receipt(bad_cl)
         except AuditError:

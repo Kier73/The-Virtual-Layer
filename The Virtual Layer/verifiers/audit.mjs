@@ -1970,12 +1970,15 @@ export function runSelftest(vectorsPath = null) {
     throw new AuditError("Valid vl.cross-wave-evidence.v1 failed selftest");
   }
   stage20Checks++;
-  for (const badCw of [
-    { ...cwOk, admitted: false },
-    { ...cwBody, contains_float: true, receipt_digest: cwOk.receipt_digest },
-    { ...cwBody, status: "REFUSED_OBSTRUCTION", receipt_digest: cwOk.receipt_digest },
-    { ...cwBody, vl_capsule_parity: { ie_vlkc_bit_exact_match: false, lifted: true }, receipt_digest: cwOk.receipt_digest },
+  for (const badCwBody of [
+    { ...cwBody, admitted: false },
+    { ...cwBody, contains_float: true },
+    { ...cwBody, status: "REFUSED_OBSTRUCTION" },
+    { ...cwBody, ecpu_qualification: { admission_status: "BLOCKED_INCONSISTENT" } },
+    { ...cwBody, vl_capsule_parity: { ie_vlkc_bit_exact_match: false, lifted: true } },
+    { ...cwBody, source_binding: null },
   ]) {
+    const badCw = { ...badCwBody, receipt_digest: domainDigest("vl.cross-wave-evidence.v1", badCwBody) };
     let rejected = false;
     try {
       auditCrossWaveEvidenceReceipt(badCw);
@@ -1987,18 +1990,18 @@ export function runSelftest(vectorsPath = null) {
   }
 
   const clBody = {
-    admissible_domains: 5,
-    adversarial_injected: 3,
-    adversarial_refused: 3,
-    cold_start_solve_rate_ppm: 400000,
-    cold_start_solved: 2,
+    admissible_domains: 1,
+    adversarial_injected: 1,
+    adversarial_refused: 1,
+    cold_start_solve_rate_ppm: 0,
+    cold_start_solved: 0,
     cold_start_total_evals: 30,
-    compounding_gain_ppm: 600000,
+    compounding_gain_ppm: 1000000,
     compounding_solve_rate_ppm: 1000000,
-    compounding_solved: 5,
+    compounding_solved: 1,
     compounding_total_evals: 25,
     contains_float: false,
-    cycles: [{ cycle_index: 1 }],
+    cycles: [{ cycle_index: 1 }, { cycle_index: 2 }],
     final_gtnd_bytes: 2048,
     final_gtnd_sha256: zero64s19,
     final_library_digest: zero64s19,
@@ -2007,22 +2010,25 @@ export function runSelftest(vectorsPath = null) {
     lean_contracts_verified: true,
     lean_modules_sha256: { CrossWaveCompanion: zero64s19 },
     library_digest_preserved_on_refusals: true,
-    nonlinear_koopman_lifted_count: 3,
+    nonlinear_koopman_lifted_count: 1,
     repos_composed: ["Structural-Vision", "FileVisor", "In-Formation-Space", "temp", "V.I.P", "The-Virtual-Layer"],
     schema: "vl.compounding-loop.v1",
-    total_cycles: 1,
+    total_cycles: 2,
   };
   const clOk = { ...clBody, receipt_digest: domainDigest("vl.compounding-loop.v1", clBody) };
   if (auditCompoundingLoopReceipt(clOk).status !== "PASS") {
     throw new AuditError("Valid vl.compounding-loop.v1 failed selftest");
   }
   stage20Checks++;
-  for (const badCl of [
-    { ...clOk, total_cycles: 2 },
-    { ...clBody, compounding_gain_ppm: 500000, receipt_digest: clOk.receipt_digest },
-    { ...clBody, contains_float: true, receipt_digest: clOk.receipt_digest },
-    { ...clBody, adversarial_refused: 4, receipt_digest: clOk.receipt_digest },
+  for (const badClBody of [
+    { ...clBody, total_cycles: 3 },
+    { ...clBody, compounding_gain_ppm: 500000 },
+    { ...clBody, forgetting_regressions: 1 },
+    { ...clBody, adversarial_refused: 0 },
+    { ...clBody, lean_contracts_verified: false },
+    { ...clBody, cycles: [123, { cycle_index: 2 }] },
   ]) {
+    const badCl = { ...badClBody, receipt_digest: domainDigest("vl.compounding-loop.v1", badClBody) };
     let rejected = false;
     try {
       auditCompoundingLoopReceipt(badCl);
@@ -5111,29 +5117,43 @@ export function auditCrossWaveEvidenceReceipt(bundle) {
   ) {
     throw new AuditError("CrossWaveEvidence repos_composed must list >= 6 repos");
   }
+  const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const sb = bundle.source_binding;
+  const ifs = bundle.ifs_structural_evidence;
   const fv = bundle.filevisor_constraints;
+  const ecpu = bundle.ecpu_qualification;
   const tmg = bundle.temp_model_graph;
   const vlp = bundle.vl_capsule_parity;
-  if (
-    !fv || typeof fv !== "object" || Array.isArray(fv) ||
-    !tmg || typeof tmg !== "object" || Array.isArray(tmg) ||
-    !vlp || typeof vlp !== "object" || Array.isArray(vlp)
-  ) {
+  if (!isObj(sb) || !isObj(ifs) || !isObj(fv) || !isObj(ecpu) || !isObj(tmg) || !isObj(vlp)) {
     throw new AuditError("CrossWaveEvidence sub-blocks must be JSON objects");
+  }
+  if (typeof sb.revision_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sb.revision_sha256)) {
+    throw new AuditError("CrossWaveEvidence invalid source_binding.revision_sha256");
+  }
+  if (typeof fv.consistent !== "boolean") {
+    throw new AuditError("CrossWaveEvidence filevisor_constraints.consistent must be boolean");
+  }
+  if (typeof ecpu.admission_status !== "string" || !ecpu.admission_status.trim()) {
+    throw new AuditError("CrossWaveEvidence ecpu_qualification.admission_status must be non-empty string");
   }
   if (vlp.lifted !== bundle.admitted) {
     throw new AuditError("CrossWaveEvidence vl_capsule_parity.lifted must match admitted");
   }
-  if (!tmg.gate_verdict || typeof tmg.gate_verdict !== "object" || tmg.gate_verdict.admitted !== bundle.admitted) {
+  if (!isObj(tmg.gate_verdict) || tmg.gate_verdict.admitted !== bundle.admitted) {
     throw new AuditError("CrossWaveEvidence temp_model_graph.gate_verdict.admitted must match admitted");
   }
   if (bundle.admitted) {
     if (fv.consistent !== true) {
       throw new AuditError("CrossWaveEvidence admitted receipt must have consistent filevisor_constraints");
     }
+    if (ecpu.admission_status !== "WINDOW_VERIFIED_ONLY") {
+      throw new AuditError("CrossWaveEvidence admitted receipt must have ecpu admission_status=WINDOW_VERIFIED_ONLY");
+    }
     if (vlp.ie_vlkc_bit_exact_match !== true) {
       throw new AuditError("CrossWaveEvidence admitted receipt must prove ie_vlkc_bit_exact_match=true");
     }
+  } else if (bundle.status === "REFUSED_OBSTRUCTION" && fv.consistent !== false) {
+    throw new AuditError("CrossWaveEvidence REFUSED_OBSTRUCTION must have filevisor_constraints.consistent=false");
   }
   if (typeof bundle.receipt_digest !== "string" || !/^[0-9a-f]{64}$/.test(bundle.receipt_digest)) {
     throw new AuditError("CrossWaveEvidence invalid receipt_digest");
@@ -5193,8 +5213,8 @@ export function auditCompoundingLoopReceipt(bundle) {
   if (bundle.contains_float !== false) {
     throw new AuditError("CompoundingLoopReceipt must declare contains_float=false");
   }
-  if (typeof bundle.lean_contracts_verified !== "boolean" || typeof bundle.library_digest_preserved_on_refusals !== "boolean") {
-    throw new AuditError("CompoundingLoopReceipt boolean flags invalid");
+  if (bundle.lean_contracts_verified !== true || bundle.library_digest_preserved_on_refusals !== true) {
+    throw new AuditError("CompoundingLoopReceipt lean_contracts_verified and library_digest_preserved_on_refusals must be true");
   }
   const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
     if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
@@ -5208,26 +5228,42 @@ export function auditCompoundingLoopReceipt(bundle) {
   const coldPpm = reqInt(bundle.cold_start_solve_rate_ppm, "cold_start_solve_rate_ppm", 0, 1000000);
   const compPpm = reqInt(bundle.compounding_solve_rate_ppm, "compounding_solve_rate_ppm", 0, 1000000);
   const gainPpm = reqInt(bundle.compounding_gain_ppm, "compounding_gain_ppm", -1000000, 1000000);
-  if (coldPpm !== Math.floor((coldS * 1000000) / adm)) {
+  if (BigInt(coldPpm) !== (BigInt(coldS) * 1000000n) / BigInt(adm)) {
     throw new AuditError("CompoundingLoopReceipt cold_start_solve_rate_ppm mismatch");
   }
-  if (compPpm !== Math.floor((compS * 1000000) / adm)) {
+  if (BigInt(compPpm) !== (BigInt(compS) * 1000000n) / BigInt(adm)) {
     throw new AuditError("CompoundingLoopReceipt compounding_solve_rate_ppm mismatch");
   }
   if (gainPpm !== compPpm - coldPpm) {
     throw new AuditError("CompoundingLoopReceipt compounding_gain_ppm mismatch");
   }
   const advInj = reqInt(bundle.adversarial_injected, "adversarial_injected", 0);
-  reqInt(bundle.adversarial_refused, "adversarial_refused", 0, advInj);
+  const advRef = reqInt(bundle.adversarial_refused, "adversarial_refused", 0, advInj);
+  if (advRef !== advInj) {
+    throw new AuditError("CompoundingLoopReceipt must refuse all adversarial injections");
+  }
   reqInt(bundle.cold_start_total_evals, "cold_start_total_evals", 0);
   reqInt(bundle.compounding_total_evals, "compounding_total_evals", 0);
   reqInt(bundle.final_gtnd_bytes, "final_gtnd_bytes", 0);
-  reqInt(bundle.forgetting_checks_total, "forgetting_checks_total", 0);
-  const fReg = reqInt(bundle.forgetting_regressions, "forgetting_regressions", 0);
-  reqInt(bundle.nonlinear_koopman_lifted_count, "nonlinear_koopman_lifted_count", 0);
+  const fChecks = reqInt(bundle.forgetting_checks_total, "forgetting_checks_total", 0);
+  const fReg = reqInt(bundle.forgetting_regressions, "forgetting_regressions", 0, fChecks);
+  if (fReg !== 0) {
+    throw new AuditError("CompoundingLoopReceipt must have forgetting_regressions=0");
+  }
+  reqInt(bundle.nonlinear_koopman_lifted_count, "nonlinear_koopman_lifted_count", 0, adm);
   const totC = reqInt(bundle.total_cycles, "total_cycles", 1);
+  if (adm + advInj !== totC) {
+    throw new AuditError("CompoundingLoopReceipt admissible_domains + adversarial_injected must equal total_cycles");
+  }
   if (!Array.isArray(bundle.cycles) || bundle.cycles.length !== totC) {
     throw new AuditError("CompoundingLoopReceipt cycles length mismatch");
+  }
+  for (let ci = 0; ci < bundle.cycles.length; ci++) {
+    const cItem = bundle.cycles[ci];
+    if (!cItem || typeof cItem !== "object" || Array.isArray(cItem)) {
+      throw new AuditError(`CompoundingLoopReceipt cycles[${ci}] must be a JSON object`);
+    }
+    reqInt(cItem.cycle_index, `cycles[${ci}].cycle_index`, 1);
   }
   if (
     !Array.isArray(bundle.repos_composed) ||

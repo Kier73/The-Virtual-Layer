@@ -161,9 +161,14 @@ def test_phase0_workspace_manifest_separates_vld_and_vld64():
     siblings = manifest["siblings"]
     assert siblings["vl-64"]["package_namespace"] == "vld64"
     assert siblings["vld"]["package_namespace"] == "vld"
-    # Ensure VL-64 no longer puts "src" (containing its own `vld/`) onto shared sys.path
-    assert "src" not in siblings["vl-64"]["python_paths"]
     assert "src" in siblings["vld"]["python_paths"]
+    # Verify collision-free separation on disk: either VL-64 omits "src" OR VL-64/src has only vld64/ (no vld/)
+    vl64_src = ECOSYSTEM_ROOT / "VL-64-main" / "src"
+    vld_src = ECOSYSTEM_ROOT / "Virtual-Layer-Dynamics-main" / "src"
+    if "src" in siblings["vl-64"]["python_paths"]:
+        assert not (vl64_src / "vld").exists(), "VL-64/src/vld still exists and would collide with VLD/src/vld"
+        assert (vl64_src / "vld64" / "__init__.py").is_file()
+    assert (vld_src / "vld" / "__init__.py").is_file()
 
 
 def test_phase0_standalone_auditors_accept_gtns_and_vdnat_and_reject_tampered():

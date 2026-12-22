@@ -1,7 +1,7 @@
 r"""Stage 20 — Unified Multi-Cycle Recursive Compounding Capability Loop & Benchmark
 (`adapters/ecosystem_bridge/compounding_loop.py`).
 
-Closes the full autonomous G6/G7 capability loop across 10 live VL-E repositories (ZERO mocks,
+Closes the full autonomous G6/G7 capability loop across 11 live VL-E repositories (ZERO mocks,
 strict SAVCE T-06 zero-float purity, dual-audited `vl.compounding-loop.v1`):
 
   Observe (Structural-Vision + FileVisor)
@@ -168,6 +168,10 @@ def _compose_binary_skill_on_inputs(
     pt_indices = list(passthrough_wires)
 
     for l_idx, sl in enumerate(sub_net.layers):
+        if sl.activation not in ("linear", "relu", "step", "hard_tanh"):
+            raise CompoundingLoopError(
+                f"Passthrough composition requires {{0, S}}-preserving activation, got {sl.activation!r}."
+            )
         n_pt = len(pt_indices)
         rows = []
         biases = []
@@ -224,10 +228,16 @@ def _compose_parallel_pair_into_combiner(
     """Compose two verified 2-input Q16Networks in parallel on `(x0,x1)` and `(x2,x3)` into `combiner_net`."""
     from tempsynth.q16 import Q16Layer, Q16Network
 
-    assert len(left_net.layers) == len(right_net.layers)
+    if len(left_net.layers) != len(right_net.layers):
+        raise CompoundingLoopError(
+            f"Parallel pair composition requires equal layer depth ({len(left_net.layers)} != {len(right_net.layers)})."
+        )
     layers = []
     for l_idx, (ll, rl) in enumerate(zip(left_net.layers, right_net.layers)):
-        assert ll.activation == rl.activation
+        if ll.activation != rl.activation:
+            raise CompoundingLoopError(
+                f"Parallel pair layer {l_idx} activation mismatch ({ll.activation!r} != {rl.activation!r})."
+            )
         lw = ll.weights if hasattr(ll, "weights") else _sparse_to_dense(ll)
         rw = rl.weights if hasattr(rl, "weights") else _sparse_to_dense(rl)
         l_in, r_in = ll.input_size, rl.input_size
@@ -283,6 +293,7 @@ class CompiledSkillCartridge:
     cross_wave_receipt: dict[str, Any]
     vip_genome_cert: dict[str, Any]
     gtnd_delta_record: dict[str, Any]
+    expected_adapted_embedding_q16: tuple[int, ...]
     truth_table_cases: tuple[tuple[tuple[int, ...], int], ...]
     cartridge_digest: str
 
@@ -458,7 +469,7 @@ def default_compounding_curriculum() -> tuple[DomainCycleSpec, ...]:
             sv_obs_rows=((1, 0, 0),),
             sv_required_rows=((1, 0, 0),),
             horizon_index=10_000,
-            max_koopman_dim=3,  # Tight Koopman wall below actual 8-D pullback closure -> MUST fail closed!
+            max_koopman_dim=3,  # Tight Koopman wall below actual 10-D pullback closure -> MUST fail closed!
         ),
         DomainCycleSpec(
             cycle_index=8,
@@ -543,8 +554,32 @@ def _run_q16_cegis_synthesis(
     nets_by_fp: dict[str, Any] = {init_prop.graph.fingerprint: init_net}
     total_evals = 1
 
+    # Pre-build deterministic compositional skill queue paginated across rounds (prevents starvation when |library| >= 3)
+    comp_queue: list[tuple[str, Any, str]] = []
+    if skill_library:
+        two_input_skills = [
+            (name, cart.q16_network)
+            for name, cart in skill_library.items()
+            if cart.q16_network.input_size == 2 and cart.q16_network.output_size == 1
+        ]
+        if in_bits == 3 and len(two_input_skills) >= 2:
+            for n1, s1 in two_input_skills:
+                for n2, s2 in two_input_skills:
+                    comp_net = _compose_binary_skill_on_inputs(
+                        s1, 3, 0, 1, (2,), s2, name=f"comp-{n1}-into-{n2}"
+                    )
+                    comp_queue.append((f"lib-{n1}-{n2}", comp_net, f"compose verified Q16 skills {n1} -> {n2}"))
+        elif in_bits == 4 and two_input_skills:
+            for n1, s1 in two_input_skills:
+                for n2, s2 in two_input_skills:
+                    tree_net = _compose_parallel_pair_into_combiner(
+                        s1, s1, s2, name=f"tree-{n1}-into-{n2}"
+                    )
+                    comp_queue.append((f"lib-tree-{n1}-{n2}", tree_net, f"tree compose {n1} || {n1} -> {n2}"))
+    comp_cursor = 0
+
     def propose(parent: CandidateProposal, counterexamples: tuple[Any, ...], rnd: int) -> list[CandidateProposal]:
-        nonlocal total_evals
+        nonlocal total_evals, comp_cursor
         cands: list[CandidateProposal] = []
         seen_fps: set[str] = {parent.graph.fingerprint}
 
@@ -566,33 +601,14 @@ def _run_q16_cegis_synthesis(
                 )
             )
 
-        # Phase A: If admitted skills exist in library, propose exact compositional Q16 circuits FIRST!
-        if skill_library and rnd == 1:
-            two_input_skills = [
-                (name, cart.q16_network)
-                for name, cart in skill_library.items()
-                if cart.q16_network.input_size == 2 and cart.q16_network.output_size == 1
-            ]
-            if in_bits == 3 and len(two_input_skills) >= 2:
-                # Try ordered sequential compositions (skill_a(x0, x1) -> skill_b(h, x2))
-                for n1, s1 in two_input_skills:
-                    for n2, s2 in two_input_skills:
-                        if len(cands) >= max_candidates_per_round:
-                            break
-                        comp_net = _compose_binary_skill_on_inputs(
-                            s1, 3, 0, 1, (2,), s2, name=f"comp-{n1}-into-{n2}"
-                        )
-                        _add(f"lib-{n1}-{n2}-r{rnd}", comp_net, f"compose verified Q16 skills {n1} -> {n2}")
-            elif in_bits == 4 and two_input_skills:
-                # Try parallel depth-2 binary tree compositions skill_a(x0,x1) || skill_a(x2,x3) -> skill_b
-                for n1, s1 in two_input_skills:
-                    for n2, s2 in two_input_skills:
-                        if len(cands) >= max_candidates_per_round:
-                            break
-                        tree_net = _compose_parallel_pair_into_combiner(
-                            s1, s1, s2, name=f"tree-{n1}-into-{n2}"
-                        )
-                        _add(f"lib-tree-{n1}-{n2}-r{rnd}", tree_net, f"tree compose {n1} || {n1} -> {n2}")
+        # Phase A: Pull paginated verified compositional Q16 circuits while reserving atomic slots on round 1
+        if comp_cursor < len(comp_queue):
+            atomic_reserve = 4 if (rnd == 1 and max_candidates_per_round >= 6) else 0
+            comp_quota = max(1, max_candidates_per_round - atomic_reserve)
+            while comp_cursor < len(comp_queue) and len(cands) < comp_quota:
+                cid_base, comp_net, rationale = comp_queue[comp_cursor]
+                comp_cursor += 1
+                _add(f"{cid_base}-r{rnd}", comp_net, rationale)
 
         # Phase B: Atomic single-layer threshold gates (round 1) and 2-input 2-layer templates (round 2)
         if rnd == 1:
@@ -730,7 +746,7 @@ def run_compounding_capability_benchmark(
     include_wasm: bool = True,
     workspace_root: Path = WORKSPACE_ROOT,
 ) -> dict[str, Any]:
-    """Execute the full multi-cycle Cold-Start vs. Compounding benchmark across 10 live VL-E repos.
+    """Execute the full multi-cycle Cold-Start vs. Compounding benchmark across 11 live VL-E repos.
 
     Returns a strictly zero-float, domain-digested `vl.compounding-loop.v1` receipt verified by
     BOTH `verifiers/audit.py` and `verifiers/audit.mjs`.
@@ -742,11 +758,13 @@ def run_compounding_capability_benchmark(
     from tempsynth.q16 import Q16_SCALE
     from vip_gpm.adapters.vl_stage17_bridge import emit_procedural_seed_genome_cert
     from vip_gpm.schemas import GeometricSeed
+    from vld_genomic_algebra.gtn_container import clamp_i32 as vld_clamp_i32
     from vld_genomic_algebra.gtn_delta_adapter import (
         apply_grafted_adapter_q16,
         pack_polyploid_gtnd_adapter,
         verify_and_graft_gtnd,
     )
+    from vld_genomic_algebra.vld_vision_ribosome import q16_mul as vld_q16_mul
 
     specs = tuple(curriculum) if curriculum is not None else default_compounding_curriculum()
     if not specs:
@@ -997,6 +1015,7 @@ def run_compounding_capability_benchmark(
             "vdna_strand_sha256": vdna_art.strand_sha256,
             "vip_genome_digest": vip_genome["genome_digest"],
         }
+        expected_adapted = tuple(apply_grafted_adapter_q16(base_embedding_q16, grafted, spec.domain))
         cart = CompiledSkillCartridge(
             domain=spec.domain,
             cycle_index=spec.cycle_index,
@@ -1006,6 +1025,7 @@ def run_compounding_capability_benchmark(
             cross_wave_receipt=cw_receipt,
             vip_genome_cert=vip_genome,
             gtnd_delta_record=delta_rec,
+            expected_adapted_embedding_q16=expected_adapted,
             truth_table_cases=comp_res["truth_table_cases"],
             cartridge_digest=domain_digest("vl.stage20.skill-cartridge.v1", cart_body),
         )
@@ -1019,15 +1039,25 @@ def run_compounding_capability_benchmark(
         if apply_grafted_adapter_q16(base_embedding_q16, grafted, None) != base_embedding_q16:
             forgetting_regressions += 1
 
+        # Compute full simultaneous multi-domain polyploid superposition (VLDGenomicAlgebra Thm 3(d2))
+        superposed_q16 = [
+            vld_clamp_i32(
+                base_embedding_q16[k] + sum(vld_q16_mul(d["delta_vec"][k], 32768) for d in grafted["domains"])
+            )
+            for k in range(GTND_POLYPLOID_DIM)
+        ]
+
         for prior in skill_library.values():
-            # 5b. Orthogonal .gtnd slice isolation check (prior domain's slice unchanged by newer domains)
+            # 5b. Exact 0-LSB .gtnd replay against admission-time embedding + simultaneous superposition invariance
             forgetting_checks_total += 1
             adapted = apply_grafted_adapter_q16(base_embedding_q16, grafted, prior.domain)
             s0 = prior.slot_index * GTND_SLICE_WIDTH
             s1 = s0 + GTND_SLICE_WIDTH
+            exact_admission_match = (adapted == list(prior.expected_adapted_embedding_q16))
             outside_unchanged = (adapted[:s0] == base_embedding_q16[:s0]) and (adapted[s1:] == base_embedding_q16[s1:])
             inside_active = adapted[s0:s1] != base_embedding_q16[s0:s1]
-            if not (outside_unchanged and inside_active):
+            superposition_exact = (superposed_q16[s0:s1] == list(prior.expected_adapted_embedding_q16[s0:s1]))
+            if not (exact_admission_match and outside_unchanged and inside_active and superposition_exact):
                 forgetting_regressions += 1
 
             # 5c. Exact 0-LSB vDNA ribosome replay on ALL truth-table vertices of every prior skill
@@ -1135,6 +1165,20 @@ def verify_compounding_loop_receipt(receipt: Mapping[str, Any]) -> tuple[bool, l
         body = {k: v for k, v in receipt.items() if k != "receipt_digest"}
         if domain_digest(COMPOUNDING_LOOP_SCHEMA, body) != decl:
             errs.append("receipt_digest mismatch.")
+    if receipt.get("lean_contracts_verified") is not True:
+        errs.append("lean_contracts_verified must be True.")
+    if receipt.get("library_digest_preserved_on_refusals") is not True:
+        errs.append("library_digest_preserved_on_refusals must be True.")
+    adm = receipt.get("admissible_domains")
+    adv_inj = receipt.get("adversarial_injected")
+    tot_c = receipt.get("total_cycles")
+    cycles = receipt.get("cycles")
+    if (
+        type(adm) is not int or type(adv_inj) is not int or type(tot_c) is not int
+        or adm + adv_inj != tot_c
+        or not isinstance(cycles, list) or len(cycles) != tot_c
+    ):
+        errs.append("Cycle count / admissible_domains + adversarial_injected accounting mismatch.")
     if receipt.get("forgetting_regressions") != 0:
         errs.append(f"Non-zero forgetting regressions: {receipt.get('forgetting_regressions')!r}.")
     if receipt.get("adversarial_refused") != receipt.get("adversarial_injected"):

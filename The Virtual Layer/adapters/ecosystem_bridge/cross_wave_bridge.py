@@ -474,7 +474,7 @@ def lift_nonlinear_bit_trace_to_vlkc(
 
     if not isinstance(nl_model, NonlinearBitTraceModel):
         raise CrossWaveBridgeError("Expected NonlinearBitTraceModel.")
-    eff_max_dim = min(int(max_koopman_dim), MAX_VLKC_GF2_BITS)
+    eff_max_dim = _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1, hi=MAX_VLKC_GF2_BITS)
     op_anf = nl_model.to_shift_operator_anf()
     try:
         lift = BooleanKoopmanLift.construct(
@@ -666,6 +666,9 @@ def compose_dec21_to_vl_receipt(
         raise CrossWaveBridgeError(f"include_wasm must be a strict bool, got {type(include_wasm).__name__}.")
     if type(allow_nonlinear_anf) is not bool:
         raise CrossWaveBridgeError("allow_nonlinear_anf must be a strict bool.")
+    _req_strict_int(nonlinear_max_order, "nonlinear_max_order", lo=2, hi=10)
+    _req_strict_int(nonlinear_max_degree, "nonlinear_max_degree", lo=2, hi=3)
+    _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1, hi=MAX_VLKC_GF2_BITS)
     if type(source_space_id) is not str or not source_space_id.strip():
         raise CrossWaveBridgeError("source_space_id must be a non-empty string.")
 
@@ -1047,13 +1050,79 @@ def compose_dec21_to_vl_receipt(
 
 
 def verify_cross_wave_receipt(receipt: Mapping[str, Any]) -> bool:
-    """Independently verify schema, zero-float token purity, and domain-separated SHA-256."""
+    """Independently verify schema, zero-float token purity, semantic invariants, and domain-separated SHA-256."""
     if not isinstance(receipt, Mapping):
         raise CrossWaveBridgeError("Receipt must be a JSON object.")
+    expected_keys = {
+        "admitted",
+        "contains_float",
+        "ecpu_qualification",
+        "filevisor_constraints",
+        "ifs_structural_evidence",
+        "receipt_digest",
+        "repos_composed",
+        "schema",
+        "source_binding",
+        "status",
+        "temp_model_graph",
+        "vl_capsule_parity",
+    }
+    if set(receipt.keys()) != expected_keys:
+        raise CrossWaveBridgeError("Receipt key set mismatch.")
     if receipt.get("schema") != RECEIPT_SCHEMA:
         raise CrossWaveBridgeError(f"Unexpected schema {receipt.get('schema')!r}.")
     if receipt.get("contains_float") is not False:
         raise CrossWaveBridgeError("Receipt must declare contains_float=false.")
+    admitted = receipt.get("admitted")
+    if type(admitted) is not bool:
+        raise CrossWaveBridgeError("Receipt admitted must be boolean.")
+    status = receipt.get("status")
+    valid_statuses = {
+        "ADMITTED_AND_PARITY_VERIFIED",
+        "REFUSED_OBSTRUCTION",
+        "REFUSED_UNIDENTIFIED",
+        "REFUSED_ECPU_GATE",
+        "REFUSED_EXCEEDS_VLKC_WIDTH",
+        "REFUSED_KOOPMAN_DIMENSION_WALL",
+    }
+    if status not in valid_statuses:
+        raise CrossWaveBridgeError(f"Invalid receipt status {status!r}.")
+    if admitted != (status == "ADMITTED_AND_PARITY_VERIFIED"):
+        raise CrossWaveBridgeError("Receipt admitted/status contradiction.")
+    sb = receipt.get("source_binding")
+    ifs = receipt.get("ifs_structural_evidence")
+    fv = receipt.get("filevisor_constraints")
+    ecpu = receipt.get("ecpu_qualification")
+    tmg = receipt.get("temp_model_graph")
+    vlp = receipt.get("vl_capsule_parity")
+    if not (
+        isinstance(sb, Mapping)
+        and isinstance(ifs, Mapping)
+        and isinstance(fv, Mapping)
+        and isinstance(ecpu, Mapping)
+        and isinstance(tmg, Mapping)
+        and isinstance(vlp, Mapping)
+    ):
+        raise CrossWaveBridgeError("Receipt sub-blocks must be JSON objects.")
+    rev_sha = sb.get("revision_sha256")
+    if not isinstance(rev_sha, str) or _HEX64_RE.fullmatch(rev_sha) is None:
+        raise CrossWaveBridgeError("Invalid source_binding.revision_sha256.")
+    if type(fv.get("consistent")) is not bool:
+        raise CrossWaveBridgeError("filevisor_constraints.consistent must be boolean.")
+    if vlp.get("lifted") is not admitted:
+        raise CrossWaveBridgeError("vl_capsule_parity.lifted must match admitted.")
+    gv = tmg.get("gate_verdict")
+    if not isinstance(gv, Mapping) or gv.get("admitted") is not admitted:
+        raise CrossWaveBridgeError("temp_model_graph.gate_verdict.admitted must match admitted.")
+    if admitted:
+        if fv.get("consistent") is not True:
+            raise CrossWaveBridgeError("Admitted receipt must have consistent filevisor_constraints.")
+        if ecpu.get("admission_status") != "WINDOW_VERIFIED_ONLY":
+            raise CrossWaveBridgeError("Admitted receipt must have ecpu admission_status=WINDOW_VERIFIED_ONLY.")
+        if vlp.get("ie_vlkc_bit_exact_match") is not True:
+            raise CrossWaveBridgeError("Admitted receipt must prove ie_vlkc_bit_exact_match=true.")
+    elif status == "REFUSED_OBSTRUCTION" and fv.get("consistent") is not False:
+        raise CrossWaveBridgeError("REFUSED_OBSTRUCTION receipt must have filevisor_constraints.consistent=false.")
     decl = receipt.get("receipt_digest")
     if not isinstance(decl, str) or _HEX64_RE.fullmatch(decl) is None:
         raise CrossWaveBridgeError("Invalid receipt_digest (must be 64 lowercase hex chars).")
