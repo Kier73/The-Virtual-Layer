@@ -143,6 +143,22 @@ REQUIRED_LEAN_SYMBOLS: dict[str, tuple[str, ...]] = {
         "step_eq_accepted_iff",
         "joinGuards_conflict_veto",
     ),
+    "VLMath/Core/CrossWaveCompanion.lean": (
+        "dot",
+        "rowCombine",
+        "dot_rowCombine",
+        "right_kernel_innovation_outside_row_span",
+        "obstruction_witness_refutes_existence",
+        "iterateN",
+        "intertwining_iterateN",
+        "koopman_lift_iterated_commutation",
+        "companionStep",
+        "gf2RecurrenceSeq",
+        "windowState",
+        "companionStep_windowState",
+        "iterateN_companionStep_windowState",
+        "companion_shift_exact_recurrence",
+    ),
 }
 
 

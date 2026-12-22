@@ -76,7 +76,7 @@ def _ensure_algosolve_on_path() -> None:
 
 
 def load_algosolve() -> Any | None:
-    """Lazily import real `algosolve` v9.3 (returns None only if truly unavailable)."""
+    """Lazily import real `algosolve` v9.3, guarding against empty cwd namespace shadowing."""
     global _ALGOSOLVE_MOD, _ALGOSOLVE_LOAD_ATTEMPTED
     if _ALGOSOLVE_LOAD_ATTEMPTED:
         return _ALGOSOLVE_MOD
@@ -84,14 +84,21 @@ def load_algosolve() -> Any | None:
     try:
         import algosolve as mod  # type: ignore[import-not-found]
 
-        _ALGOSOLVE_MOD = mod
-        return _ALGOSOLVE_MOD
+        if getattr(mod, "__file__", None) is not None and hasattr(mod, "solve_cnf"):
+            _ALGOSOLVE_MOD = mod
+            return _ALGOSOLVE_MOD
+        # Guard against PEP 420 empty namespace package shadowed by workspace-root `algosolve/` dir
+        sys.modules.pop("algosolve", None)
     except Exception:
-        _ensure_algosolve_on_path()
+        sys.modules.pop("algosolve", None)
+    _ensure_algosolve_on_path()
     try:
         import algosolve as mod  # type: ignore[import-not-found]
 
-        _ALGOSOLVE_MOD = mod
+        if getattr(mod, "__file__", None) is not None:
+            _ALGOSOLVE_MOD = mod
+        else:
+            _ALGOSOLVE_MOD = None
     except Exception:
         _ALGOSOLVE_MOD = None
     return _ALGOSOLVE_MOD

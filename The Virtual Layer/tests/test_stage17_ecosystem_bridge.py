@@ -113,7 +113,14 @@ def test_live_sibling_discovery_and_zero_mocks() -> None:
     assert "live_4khz_low_snr_refusal.wav" in rcpu_info["empirical_acoustic_wavs"]
 
     assert sv_info["available"] is True
-    assert sv_info["head_commit"] is not None and sv_info["head_commit"].startswith("bbf236e")
+    assert sv_info["head_commit"] is not None and len(sv_info["head_commit"]) >= 7
+    import subprocess as _sp
+    anc = _sp.run(
+        ["git", "-C", str(sv_root), "merge-base", "--is-ancestor", "bbf236e", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    assert anc.returncode == 0, f"Structural-Vision HEAD {sv_info['head_commit']} is not a descendant of bbf236e"
     assert sv_info["has_affine_obstruction"] is True
     assert sv_info["has_linear_acquisition_engine"] is True
     assert sv_info["has_polynomial_hypothesis_frontier"] is True

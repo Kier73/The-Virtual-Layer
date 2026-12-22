@@ -77,6 +77,28 @@ from adapters.ecosystem_bridge.capstone_pipeline import (
     diagnose_h1_obstruction,
     run_capstone_pipeline,
 )
+from adapters.ecosystem_bridge.cross_wave_bridge import (
+    CrossWaveBridgeError,
+    KoopmanDimensionWallError,
+    MAX_VLKC_GF2_BITS,
+    MAX_VLKC_GF2_WORDS,
+    NonlinearBitTraceModel,
+    RECEIPT_SCHEMA as CROSS_WAVE_RECEIPT_SCHEMA,
+    compose_dec21_to_vl_receipt,
+    infer_nonlinear_bit_trace,
+    lift_bit_trace_model_to_vlkc,
+    lift_nonlinear_bit_trace_to_vlkc,
+    verify_cross_wave_receipt,
+)
+from adapters.ecosystem_bridge.compounding_loop import (
+    COMPOUNDING_LOOP_SCHEMA,
+    CompiledSkillCartridge,
+    CompoundingLoopError,
+    DomainCycleSpec,
+    default_compounding_curriculum,
+    run_compounding_capability_benchmark,
+    verify_compounding_loop_receipt,
+)
 
 __all__ = [
     # R-CPU bridge
@@ -134,4 +156,24 @@ __all__ = [
     "ScriptedHTTPRangeTransport",
     "build_synthetic_safetensors_blob",
     "run_capstone_pipeline",
+    # Stage 20 Cross-Wave Bridge & Nonlinear ANF-Koopman Lift
+    "CROSS_WAVE_RECEIPT_SCHEMA",
+    "CrossWaveBridgeError",
+    "KoopmanDimensionWallError",
+    "MAX_VLKC_GF2_BITS",
+    "MAX_VLKC_GF2_WORDS",
+    "NonlinearBitTraceModel",
+    "compose_dec21_to_vl_receipt",
+    "infer_nonlinear_bit_trace",
+    "lift_bit_trace_model_to_vlkc",
+    "lift_nonlinear_bit_trace_to_vlkc",
+    "verify_cross_wave_receipt",
+    # Stage 20 Multi-Cycle Compounding Capability Loop
+    "COMPOUNDING_LOOP_SCHEMA",
+    "CompiledSkillCartridge",
+    "CompoundingLoopError",
+    "DomainCycleSpec",
+    "default_compounding_curriculum",
+    "run_compounding_capability_benchmark",
+    "verify_compounding_loop_receipt",
 ]
