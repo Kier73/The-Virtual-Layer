@@ -14,19 +14,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-import tempfile
+from pathlib import Path
 
 import pytest
-
 from adapters.ecosystem_bridge import (
     COMPOUNDING_LOOP_SCHEMA,
     CROSS_WAVE_RECEIPT_SCHEMA,
-    KoopmanDimensionWallError,
     compose_dec21_to_vl_receipt,
-    default_compounding_curriculum,
     infer_nonlinear_bit_trace,
     lift_nonlinear_bit_trace_to_vlkc,
     run_compounding_capability_benchmark,
@@ -34,7 +30,10 @@ from adapters.ecosystem_bridge import (
     verify_cross_wave_receipt,
 )
 from adapters.ecosystem_bridge.compounding_loop import _generate_nfsr_trace
-from adapters.ecosystem_bridge.vlmath_bridge import discover_vlmath_repo, inspect_lean_module
+from adapters.ecosystem_bridge.vlmath_bridge import (
+    discover_vlmath_repo,
+    inspect_lean_module,
+)
 
 VL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = VL_ROOT.parent
@@ -324,7 +323,10 @@ def test_stage20_procedural_genome_compression_ratio_exact_parity_on_halfway_rat
 
 def test_stage20_forged_recomputed_digest_refusals_and_nonlinear_boundaries(tmp_path: Path) -> None:
     """Both dual auditors AND Python verifiers refuse semantically forged receipts even with valid recomputed digests."""
-    from adapters.ecosystem_bridge.cross_wave_bridge import CrossWaveBridgeError, NonlinearBitTraceModel
+    from adapters.ecosystem_bridge.cross_wave_bridge import (
+        CrossWaveBridgeError,
+        NonlinearBitTraceModel,
+    )
     from vl.canonical import domain_digest
     from vl.capsule import verify_cross_interpreter_parity
 
@@ -422,7 +424,7 @@ def test_stage20_cegis_proposer_pagination_with_three_plus_binary_skills() -> No
     )
     if str(WORKSPACE_ROOT / "temp-main") not in sys.path:
         sys.path.insert(0, str(WORKSPACE_ROOT / "temp-main"))
-    from tempsynth.q16 import Q16Layer, Q16Network, Q16_SCALE
+    from tempsynth.q16 import Q16_SCALE, Q16Layer, Q16Network
 
     def _dummy_cart(domain: str, net: Q16Network, slot: int) -> CompiledSkillCartridge:
         return CompiledSkillCartridge(

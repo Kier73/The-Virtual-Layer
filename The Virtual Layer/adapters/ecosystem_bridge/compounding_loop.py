@@ -29,20 +29,17 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from fractions import Fraction
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
 import subprocess
 import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from adapters.ecosystem_bridge.cross_wave_bridge import (
-    CrossWaveBridgeError,
-    KoopmanDimensionWallError,
     MAX_VLKC_GF2_BITS,
     assert_zero_float_json,
     compose_dec21_to_vl_receipt,
@@ -57,7 +54,6 @@ from adapters.ecosystem_bridge.vlmath_bridge import (
     inspect_lean_module,
 )
 from vl.canonical import domain_digest, validate_canonical_metadata_v1
-from vl.capsule import KeyStateCapsule
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 COMPOUNDING_LOOP_SCHEMA = "vl.compounding-loop.v1"
@@ -158,7 +154,7 @@ def _compose_binary_skill_on_inputs(
     computes `h = sub_net(x[wire_a], x[wire_b])` in parallel with exact identity passthrough wires,
     then feeds `(h, x[passthrough...])` into `combiner_net` (0 approximation error, exact Q16.16!).
     """
-    from tempsynth.q16 import Q16Layer, Q16Network, Q16_SCALE
+    from tempsynth.q16 import Q16_SCALE, Q16Layer, Q16Network
 
     # Build routing + sub_net layers while preserving passthrough bits unchanged (all Boolean inputs are {0, S},
     # and step(x - S/2) == x identically on {0, S}!).
@@ -319,7 +315,6 @@ class DomainCycleSpec:
 
 def _generate_lfsr_trace(seed: tuple[int, ...], taps: tuple[int, ...], length: int) -> tuple[int, ...]:
     bits = list(seed)
-    k = len(seed)
     while len(bits) < length:
         nxt = 0
         for j, c in enumerate(taps):
@@ -506,13 +501,13 @@ def _run_q16_cegis_synthesis(
         in `skill_library`): composes verified 2-input skills sequentially or in parallel trees!
     """
     from tempsynth import (
+        Q16_SCALE,
         CandidateProposal,
         CounterexampleGuidedEvolution,
         EvaluatorRegistry,
         ExperimentCase,
         Q16Layer,
         Q16Network,
-        Q16_SCALE,
         SynthesisLab,
         SynthesisPolicy,
         register_core_evaluators,
@@ -702,8 +697,7 @@ def _run_q16_cegis_synthesis(
     best_acc_ppm = 0
     for rnd in run.rounds:
         for rep in rnd.run.reports:
-            if rep.accuracy_ppm > best_acc_ppm:
-                best_acc_ppm = rep.accuracy_ppm
+            best_acc_ppm = max(best_acc_ppm, rep.accuracy_ppm)
             if run.accepted_candidate_id is not None and rep.candidate_id == run.accepted_candidate_id:
                 winner_net = nets_by_fp[rep.graph_fingerprint]
 
@@ -754,7 +748,10 @@ def run_compounding_capability_benchmark(
     _ensure_all_sibling_paths(workspace_root)
     vdna_ref = _load_vdna_ref(workspace_root)
 
-    from tempsynth.lowering import lower_q16_to_procedural_genome_cert, lower_q16_to_vdna
+    from tempsynth.lowering import (
+        lower_q16_to_procedural_genome_cert,
+        lower_q16_to_vdna,
+    )
     from tempsynth.q16 import Q16_SCALE
     from vip_gpm.adapters.vl_stage17_bridge import emit_procedural_seed_genome_cert
     from vip_gpm.schemas import GeometricSeed
