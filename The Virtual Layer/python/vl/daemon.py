@@ -59,7 +59,7 @@ from vl.vi_protocol import CognitiveSubstrate, build_signed_vi_claim
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 MAX_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 MAX_VLLANG_SOURCE_BYTES: int = 64 * 1024
-MAX_EXACT_QUBITS_CEILING: int = 12
+MAX_EXACT_QUBITS_CEILING: int | None = None  # Unwalled: attempt in motion without hardcoded 12q cap
 _ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _MESH_ADDRESS_SPACE_SIZE: int = 16_777_216
@@ -359,7 +359,7 @@ def workbench_solve_in_session(
     *,
     kind: str = "auto",
     rank_budget: int = 8,
-    max_exact_qubits: int = 8,
+    max_exact_qubits: int | None = None,
     patch_widths: Sequence[int] = (2, 3, 4),
     seed: int = 42,
     probe_centers: Sequence[Sequence[int]] | None = None,
@@ -400,8 +400,10 @@ def workbench_solve_in_session(
     if k not in ("auto", "sat", "bqp", "csp", "affine"):
         raise VLRouterError(f"Unsupported workbench solve kind {kind!r}; expected auto|sat|bqp|csp|affine.")
     caller_rank_budget = _req_strict_int(rank_budget, "rank_budget", lo=1)
-    caller_max_exact = _req_strict_int(
-        max_exact_qubits, "max_exact_qubits", lo=1, hi=MAX_EXACT_QUBITS_CEILING
+    caller_max_exact: int | None = (
+        None
+        if max_exact_qubits is None
+        else _req_strict_int(max_exact_qubits, "max_exact_qubits", lo=1, hi=MAX_EXACT_QUBITS_CEILING)
     )
     caller_seed = _req_strict_int(seed, "seed")
     if isinstance(patch_widths, (str, bytes)) or not isinstance(patch_widths, Sequence):
@@ -528,8 +530,12 @@ def workbench_solve_in_session(
             in_rb = _req_strict_int(clean_input["rank_budget"], "rank_budget", lo=1)
             eff_rank_budget = min(caller_rank_budget, in_rb)
         if "max_exact_qubits" in clean_input:
-            in_meq = _req_strict_int(clean_input["max_exact_qubits"], "max_exact_qubits", lo=1)
-            eff_max_exact = min(caller_max_exact, in_meq, MAX_EXACT_QUBITS_CEILING)
+            raw_in_meq = clean_input["max_exact_qubits"]
+            if raw_in_meq is None:
+                eff_max_exact = caller_max_exact
+            else:
+                in_meq = _req_strict_int(raw_in_meq, "max_exact_qubits", lo=1)
+                eff_max_exact = in_meq if caller_max_exact is None else min(caller_max_exact, in_meq)
         if "patch_widths" in clean_input:
             raw_in_pw = clean_input["patch_widths"]
             if isinstance(raw_in_pw, (str, bytes)) or not isinstance(raw_in_pw, Sequence):
@@ -1640,7 +1646,7 @@ class VLDaemonRuntime:
             raise VLRouterError("workbench_solve 'kind' must be a string (auto|sat|bqp|csp|affine).")
         kind = raw_kind
         rank_budget = payload.get("rank_budget", 8)
-        max_exact_qubits = payload.get("max_exact_qubits", 8)
+        max_exact_qubits = payload.get("max_exact_qubits", None)
         patch_widths = payload.get("patch_widths", (2, 3, 4))
         seed = payload.get("seed", 42)
         probe_centers = payload.get("probe_centers")

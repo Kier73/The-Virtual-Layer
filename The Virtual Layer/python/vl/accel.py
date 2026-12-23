@@ -423,8 +423,8 @@ class NativeCoreBridge:
         self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, n_words: int, steps: int
     ) -> tuple[array, array]:
         """Compute `(A^{(steps)}, b^{(steps)})` over `F_2^{64 * n_words}` via Four-Russians squaring."""
-        if not (1 <= n_words <= 16) or steps < 0:
-            raise ValueError("Require 1 <= n_words <= 16 and steps >= 0.")
+        if type(n_words) is not int or n_words < 1 or steps < 0:
+            raise ValueError("Require n_words >= 1 and steps >= 0.")
         w = 64 * n_words
         mat_len = w * n_words
         a_buf = a_cols if isinstance(a_cols, array) and a_cols.typecode == "Q" else array("Q", a_cols)
@@ -504,8 +504,8 @@ class NativeCoreBridge:
         self, a_cols: Sequence[int] | array, b_words: Sequence[int] | array, x0_words: Sequence[int] | array, n_words: int, steps: int
     ) -> array:
         """Advance `x0` by `steps` transitions under `(A, b)` over `F_2^{64 * n_words}`."""
-        if not (1 <= n_words <= 16) or steps < 0:
-            raise ValueError("Require 1 <= n_words <= 16 and steps >= 0.")
+        if type(n_words) is not int or n_words < 1 or steps < 0:
+            raise ValueError("Require n_words >= 1 and steps >= 0.")
         w = 64 * n_words
         mat_len = w * n_words
         a_buf = a_cols if isinstance(a_cols, array) and a_cols.typecode == "Q" else array("Q", a_cols)
@@ -583,7 +583,7 @@ class NativeCoreBridge:
 
     def gf2_byte_program_exec(self, packed_ops: Sequence[int] | array, initial: bytes, cycles: int) -> bytes:
         """Execute packed `ByteOp` u32 words natively in `vl-core` (`O(cycles * len(ops))`) when CDLL is loaded."""
-        if cycles < 0 or not (1 <= len(initial) <= 128):
+        if cycles < 0 or not (1 <= len(initial) <= 256):
             raise ValueError("Invalid byte-program state or cycles.")
         ops_arr = packed_ops if isinstance(packed_ops, array) and packed_ops.typecode == "I" else array("I", packed_ops)
         if self._lib is not None and cycles < (1 << 64):
@@ -908,9 +908,9 @@ class NativeCoreBridge:
         elif kind == 3:  # affine_z32 / rv32_block_z32
             if len(raw) < 68 or delta_steps < 0:
                 raise ValueError("VLKC affine_z32 requires delta_steps >= 0.")
-            dim = raw[64]
-            if not (1 <= dim <= 5) or raw[65:68] != b"\x00\x00\x00":
-                raise ValueError("VLKC affine_z32 requires 1 <= dim <= 5 and zero padding.")
+            (dim,) = struct.unpack_from("<I", raw, 64)
+            if dim < 1:
+                raise ValueError("VLKC affine_z32 requires dim >= 1.")
             exp_len = 68 + 4 * dim + 4 * dim * dim
             if len(raw) != exp_len:
                 raise ValueError("VLKC affine_z32 byte length mismatch.")
@@ -943,9 +943,9 @@ class NativeCoreBridge:
         elif kind == 4:  # gf2_affine / rv32_block_gf2
             if len(raw) < 68 or delta_steps < 0:
                 raise ValueError("VLKC gf2_affine requires delta_steps >= 0.")
-            n_words = raw[64]
-            if not (1 <= n_words <= 8) or raw[65:68] != b"\x00\x00\x00":
-                raise ValueError("VLKC gf2_affine requires 1 <= n_words <= 8 and zero padding.")
+            (n_words,) = struct.unpack_from("<I", raw, 64)
+            if n_words < 1:
+                raise ValueError("VLKC gf2_affine requires n_words >= 1.")
             mat_u64s = 64 * n_words * n_words
             exp_len = 68 + 16 * n_words + 8 * mat_u64s
             if len(raw) != exp_len:
@@ -972,9 +972,9 @@ class NativeCoreBridge:
         elif kind == 5:  # carleman_fp
             if len(raw) < 72 or delta_steps < 0:
                 raise ValueError("VLKC carleman_fp requires delta_steps >= 0.")
-            dim, reserved, modulus_p = struct.unpack_from("<HHI", raw, 64)
-            if not (1 <= dim <= 64) or reserved != 0 or not self._is_prime_u32(modulus_p):
-                raise ValueError("VLKC carleman_fp requires 1 <= dim <= 64, reserved=0, prime modulus_p <= 2^31-1.")
+            dim, modulus_p = struct.unpack_from("<II", raw, 64)
+            if dim < 1 or not self._is_prime_u32(modulus_p):
+                raise ValueError("VLKC carleman_fp requires dim >= 1 and prime modulus_p <= 2^31-1.")
             exp_len = 72 + 4 * dim + 4 * dim * dim
             if len(raw) != exp_len:
                 raise ValueError("VLKC carleman_fp byte length mismatch.")

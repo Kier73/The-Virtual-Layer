@@ -96,13 +96,14 @@ def compile_and_verify_factored_koopman(
     observer_anf: Sequence[int],
     initial_state: int,
     horizon_steps: int,
-    max_capsule_dim: int = 512,
+    max_capsule_dim: int | None = None,
     include_wasm: bool = True,
     verify_direct_oracle: bool = True,
     workspace_root: Path = WORKSPACE_ROOT,
 ) -> dict[str, Any]:
     """Compile a coupled nonlinear Boolean system into a Factored Multi-Capsule Koopman receipt
-    (`vl.factored-koopman.v1`), proving whether a single flat capsule exceeds `max_capsule_dim`,
+    (`vl.factored-koopman.v1`), proving whether a single flat capsule exceeds `max_capsule_dim`
+    (when a finite cap is provided) or lifting at arbitrary unbounded width when `max_capsule_dim is None`,
     verifying 3-way Python/Rust/WASM parity at `horizon_steps`, and running dual auditors.
     """
     _ensure_paths(workspace_root)
@@ -115,17 +116,18 @@ def compile_and_verify_factored_koopman(
 
     lean_sha = _lean_factored_koopman_sha256(workspace_root)
 
-    # Probe whether single flat VLKC capsule hits the dimension wall
+    # Probe whether single flat VLKC capsule hits the requested dimension budget (only if finite cap requested)
     flat_wall_exceeded = False
-    try:
-        BooleanKoopmanLift.construct(
-            width=width,
-            operators_anf=(operator_anf,),
-            observers_anf=(observer_anf,),
-            max_basis_dim=max_capsule_dim,
-        )
-    except NonlinearLiftRefused:
-        flat_wall_exceeded = True
+    if max_capsule_dim is not None:
+        try:
+            BooleanKoopmanLift.construct(
+                width=width,
+                operators_anf=(operator_anf,),
+                observers_anf=(observer_anf,),
+                max_basis_dim=max_capsule_dim,
+            )
+        except NonlinearLiftRefused:
+            flat_wall_exceeded = True
 
     try:
         factored = FactoredBooleanKoopmanLift.construct(
@@ -147,7 +149,7 @@ def compile_and_verify_factored_koopman(
             "horizon_steps": int(horizon_steps),
             "interpreters_verified": [],
             "lean_module_sha256": lean_sha,
-            "max_capsule_dim": int(max_capsule_dim),
+            "max_capsule_dim": int(max_capsule_dim) if max_capsule_dim is not None else 1,
             "parity_verified": False,
             "predicted_bit": -1,
             "schema": FACTORED_KOOPMAN_SCHEMA,
@@ -169,6 +171,11 @@ def compile_and_verify_factored_koopman(
                 f"Factored Koopman prediction {jump['predicted_bit']} != direct oracle {oracle_bit}"
             )
 
+    eff_max_dim = (
+        int(max_capsule_dim)
+        if max_capsule_dim is not None
+        else max(1, *(int(d) for d in factored.factor_dims))
+    )
     body = {
         "admitted": True,
         "combinator_anf": list(jump["combinator_anf"]),
@@ -180,7 +187,7 @@ def compile_and_verify_factored_koopman(
         "horizon_steps": int(horizon_steps),
         "interpreters_verified": sorted(set(jump["interpreters_verified"])),
         "lean_module_sha256": lean_sha,
-        "max_capsule_dim": int(max_capsule_dim),
+        "max_capsule_dim": eff_max_dim,
         "parity_verified": True,
         "predicted_bit": int(jump["predicted_bit"]),
         "schema": FACTORED_KOOPMAN_SCHEMA,
@@ -202,7 +209,7 @@ def discover_and_verify_carleman_fp(
     horizon_steps: int,
     max_degree: int = 3,
     holdout: int = 6,
-    max_carleman_dim: int = 64,
+    max_carleman_dim: int | None = None,
     include_wasm: bool = True,
     verify_direct_oracle: bool = True,
     workspace_root: Path = WORKSPACE_ROOT,

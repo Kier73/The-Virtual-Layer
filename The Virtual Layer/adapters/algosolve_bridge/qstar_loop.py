@@ -575,7 +575,9 @@ class QStarNavigator:
         source_pin_digest: str | None = None,
         route_id: str | None = None,
         rank_budget: int = 8,
-        max_exact_qubits: int = 8,
+        max_exact_qubits: int | None = None,
+        max_live_amplitudes: int | None = None,
+        max_runtime_ms: float | None = None,
         patch_widths: Sequence[int] = (2, 3, 4),
         seed: int = 42,
     ) -> QStarRouteResult:
@@ -589,6 +591,8 @@ class QStarNavigator:
             name=name,
             rank_budget=rank_budget,
             max_exact_qubits=max_exact_qubits,
+            max_live_amplitudes=max_live_amplitudes,
+            max_runtime_ms=max_runtime_ms,
             patch_widths=patch_widths,
             seed=seed,
         )
@@ -752,7 +756,9 @@ class QStarNavigator:
         source_pin_digest: str | None = None,
         route_id: str | None = None,
         rank_budget: int = 8,
-        max_exact_qubits: int = 8,
+        max_exact_qubits: int | None = None,
+        max_live_amplitudes: int | None = None,
+        max_runtime_ms: float | None = None,
     ) -> QStarRouteResult:
         """Auto-detect and navigate a `.cnf` file/string, BQP circuit JSON/dict, CSP dict, or affine Ground."""
         k = str(kind).strip().lower()
@@ -775,6 +781,12 @@ class QStarNavigator:
             raise AlgosolveBridgeError(f"Unsupported payload type for navigate_auto: {type(data).__name__}")
 
         if k == "bqp" or (k == "auto" and "gates" in data and "n_qubits" in data):
+            raw_meq = data.get("max_exact_qubits", max_exact_qubits)
+            eff_meq = None if raw_meq is None else int(raw_meq)
+            raw_mla = data.get("max_live_amplitudes", max_live_amplitudes)
+            eff_mla = None if raw_mla is None else int(raw_mla)
+            raw_mrt = data.get("max_runtime_ms", max_runtime_ms)
+            eff_mrt = None if raw_mrt is None else float(raw_mrt)
             return self.navigate_bqp(
                 int(data["n_qubits"]),
                 data["gates"],
@@ -782,7 +794,9 @@ class QStarNavigator:
                 source_pin_digest=source_pin_digest,
                 route_id=route_id,
                 rank_budget=int(data.get("rank_budget", rank_budget)),
-                max_exact_qubits=int(data.get("max_exact_qubits", max_exact_qubits)),
+                max_exact_qubits=eff_meq,
+                max_live_amplitudes=eff_mla,
+                max_runtime_ms=eff_mrt,
             )
         if k == "affine" or (k == "auto" and "action_matrices" in data and "observer_rows" in data):
             return self.navigate_affine_ground(

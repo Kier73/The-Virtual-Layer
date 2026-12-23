@@ -744,13 +744,21 @@ def test_verifier_regressions_session_isolation_bounds_and_vllang_lock(tmp_path:
         )
         assert c_bool_sat == 400
 
-        c_ceil_bqp, _ = _http_raw(
+        # Zero / negative max_exact_qubits rejected with HTTP 400, while unwalled max_exact_qubits=20 succeeds!
+        c_zero_bqp, _ = _http_raw(
+            f"{base_url}/v1/workbench/bqp",
+            method="POST",
+            body={"gates": [], "max_exact_qubits": 0, "n_qubits": 2, "session_id": "s1"},
+            token=token,
+        )
+        assert c_zero_bqp == 400
+        c_unwalled_bqp, _ = _http_raw(
             f"{base_url}/v1/workbench/bqp",
             method="POST",
             body={"gates": [], "max_exact_qubits": 20, "n_qubits": 2, "session_id": "s1"},
             token=token,
         )
-        assert c_ceil_bqp == 400
+        assert c_unwalled_bqp == 200
 
         # Untrusted JSON circuit claiming max_exact_qubits=20 MUST NOT override caller cap max_exact_qubits=2!
         non_clifford_4q = [
@@ -778,10 +786,12 @@ def test_verifier_regressions_session_isolation_bounds_and_vllang_lock(tmp_path:
         assert res_clamped["receipt"]["verdict"] == "OBSTRUCTED"
         assert res_clamped["qstar"]["witness"]["error_code"] == "EENTANGLEMENT_BUDGET_EXCEEDED"
 
-        # Same ceiling + bool + clamping enforcement on VLRouter (`bqp_profile` & `qstar_navigate`)
+        # Same unwalled >=1 + bool + untrusted-clamping enforcement on VLRouter (`bqp_profile` & `qstar_navigate`)
         router = VLRouter()
         with pytest.raises(VLRouterError):
-            router.route({"kind": "bqp_profile", "payload": {"gates": [], "max_exact_qubits": 20, "n_qubits": 2}})
+            router.route({"kind": "bqp_profile", "payload": {"gates": [], "max_exact_qubits": 0, "n_qubits": 2}})
+        r_unwalled = router.route({"kind": "bqp_profile", "payload": {"gates": [], "max_exact_qubits": 20, "n_qubits": 2}})
+        assert r_unwalled.result["receipt"]["verdict"] == "EXACT"
         with pytest.raises(VLRouterError):
             router.route({"kind": "qstar_navigate", "payload": {"qstar_payload": {"gates": [], "n_qubits": True}}})
         r_qstar_clamped = router.route(

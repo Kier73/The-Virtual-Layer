@@ -271,8 +271,8 @@ def _validate_substrate_state_law(
         if set(state.keys()) != req_state or set(law.keys()) != {"dim", "matrix"}:
             raise CapsuleError(f"Malformed {substrate} state or law keys.")
         dim = _req_non_bool_int(law["dim"], "law.dim")
-        if not (1 <= dim <= 5):
-            raise CapsuleError("affine_z32 requires 1 <= dim <= 5.")
+        if dim < 1:
+            raise CapsuleError("affine_z32 requires dim >= 1.")
         vals = state["values"]
         mat = law["matrix"]
         if not isinstance(vals, list) or len(vals) != dim:
@@ -314,8 +314,8 @@ def _validate_substrate_state_law(
         if set(state.keys()) != req_state or set(law.keys()) != {"a_cols_hex", "b_words_dec", "n_words"}:
             raise CapsuleError(f"Malformed {substrate} state or law keys.")
         n_words = _req_non_bool_int(law["n_words"], "law.n_words")
-        if not (1 <= n_words <= 8):
-            raise CapsuleError("gf2_affine requires 1 <= n_words <= 8.")
+        if n_words < 1:
+            raise CapsuleError("gf2_affine requires n_words >= 1.")
         words = state["words_dec"]
         b_words = law["b_words_dec"]
         if not isinstance(words, list) or len(words) != n_words:
@@ -343,8 +343,8 @@ def _validate_substrate_state_law(
             reg_ids = state["reg_ids"]
             if not (1 <= cnt_reg <= 31) or not (0 <= loop_pc <= _MASK32) or trips < 0:
                 raise CapsuleError("Invalid rv32_block_gf2 metadata.")
-            if not isinstance(reg_ids, list) or not (1 <= len(reg_ids) <= 4):
-                raise CapsuleError("rv32_block_gf2 reg_ids must have 1..4 entries.")
+            if not isinstance(reg_ids, list) or not (1 <= len(reg_ids) <= 31):
+                raise CapsuleError("rv32_block_gf2 reg_ids must have 1..31 entries.")
             if len(reg_ids) * 32 > 64 * n_words:
                 raise CapsuleError("rv32_block_gf2 reg_ids bit-width exceeds 64 * n_words.")
             seen_rids_gf2: set[int] = set()
@@ -358,8 +358,8 @@ def _validate_substrate_state_law(
             raise CapsuleError("Malformed carleman_fp state or law keys.")
         dim = _req_non_bool_int(law["dim"], "law.dim")
         modulus_p = _req_non_bool_int(law["modulus_p"], "law.modulus_p")
-        if not (1 <= dim <= VLKC_CARLEMAN_FP_MAX_DIM):
-            raise CapsuleError(f"carleman_fp requires 1 <= dim <= {VLKC_CARLEMAN_FP_MAX_DIM}.")
+        if dim < 1:
+            raise CapsuleError("carleman_fp requires dim >= 1.")
         if not BRIDGE._is_prime_u32(modulus_p):
             raise CapsuleError("carleman_fp requires prime modulus_p in [2, 2^31-1].")
         vals = state["values"]
@@ -398,8 +398,8 @@ def _validate_substrate_state_law(
             raise CapsuleError("stream_observer law.stream_id must be a non-empty string.")
         dim = _req_safe_int(law["dimension"], "law.dimension")
         wsz = _req_safe_int(law["window_size"], "law.window_size")
-        if not (1 <= dim <= 1024) or wsz < 1:
-            raise CapsuleError("stream_observer requires 1 <= dimension <= 1024 and window_size >= 1.")
+        if dim < 1 or wsz < 1:
+            raise CapsuleError("stream_observer requires dimension >= 1 and window_size >= 1.")
         ins_c = _req_safe_int(law["inspect_count"], "law.inspect_count")
         law_h = _req_safe_int(law["law_hits"], "law.law_hits")
         nov_c = _req_safe_int(law["novel_count"], "law.novel_count")
@@ -1139,7 +1139,7 @@ def encode_vlkc_binary(capsule: KeyStateCapsule) -> bytes:
         vals = [int(v) & _MASK32 for v in capsule.state["values"]]
         flat_mat = [int(v) & _MASK32 for row in capsule.law["matrix"] for v in row]
         body = (
-            struct.pack("<BBBB", dim, 0, 0, 0)
+            struct.pack("<I", dim)
             + struct.pack(f"<{dim}I", *vals)
             + struct.pack(f"<{dim * dim}I", *flat_mat)
         )
@@ -1150,7 +1150,7 @@ def encode_vlkc_binary(capsule: KeyStateCapsule) -> bytes:
         b_w = [int(w, 10) for w in capsule.law["b_words_dec"]]
         a_bytes = bytes.fromhex(str(capsule.law["a_cols_hex"]))
         body = (
-            struct.pack("<BBBB", n_words, 0, 0, 0)
+            struct.pack("<I", n_words)
             + struct.pack(f"<{n_words}Q", *x_w)
             + struct.pack(f"<{n_words}Q", *b_w)
             + a_bytes
@@ -1162,7 +1162,7 @@ def encode_vlkc_binary(capsule: KeyStateCapsule) -> bytes:
         vals = [int(v) for v in capsule.state["values"]]
         flat_mat = [int(v) for row in capsule.law["matrix"] for v in row]
         body = (
-            struct.pack("<HHI", dim, 0, modulus_p)
+            struct.pack("<II", dim, modulus_p)
             + struct.pack(f"<{dim}I", *vals)
             + struct.pack(f"<{dim * dim}I", *flat_mat)
         )
@@ -1227,9 +1227,9 @@ def decode_vlkc_binary(raw: bytes | bytearray) -> dict[str, Any]:
     elif kind == VLKC_KIND_AFFINE_Z32:
         if len(buf) < 68:
             raise CapsuleError("Truncated VLKC affine_z32 payload.")
-        dim = buf[64]
-        if not (1 <= dim <= 5) or buf[65:68] != b"\x00\x00\x00":
-            raise CapsuleError("Invalid VLKC affine_z32 dimension/padding.")
+        (dim,) = struct.unpack_from("<I", buf, 64)
+        if dim < 1:
+            raise CapsuleError("Invalid VLKC affine_z32 dimension.")
         exp_len = 68 + 4 * dim + 4 * dim * dim
         if len(buf) != exp_len:
             raise CapsuleError("VLKC affine_z32 length mismatch.")
@@ -1247,9 +1247,9 @@ def decode_vlkc_binary(raw: bytes | bytearray) -> dict[str, Any]:
     elif kind == VLKC_KIND_GF2_AFFINE:
         if len(buf) < 68:
             raise CapsuleError("Truncated VLKC gf2_affine payload.")
-        n_words = buf[64]
-        if not (1 <= n_words <= 8) or buf[65:68] != b"\x00\x00\x00":
-            raise CapsuleError("Invalid VLKC gf2_affine n_words/padding.")
+        (n_words,) = struct.unpack_from("<I", buf, 64)
+        if n_words < 1:
+            raise CapsuleError("Invalid VLKC gf2_affine n_words.")
         mat_u64s = 64 * n_words * n_words
         exp_len = 68 + 16 * n_words + 8 * mat_u64s
         if len(buf) != exp_len:
@@ -1269,8 +1269,8 @@ def decode_vlkc_binary(raw: bytes | bytearray) -> dict[str, Any]:
     elif kind == VLKC_KIND_CARLEMAN_FP:
         if len(buf) < 72:
             raise CapsuleError("Truncated VLKC carleman_fp payload.")
-        dim, reserved, modulus_p = struct.unpack_from("<HHI", buf, 64)
-        if not (1 <= dim <= VLKC_CARLEMAN_FP_MAX_DIM) or reserved != 0 or not BRIDGE._is_prime_u32(modulus_p):
+        dim, modulus_p = struct.unpack_from("<II", buf, 64)
+        if dim < 1 or not BRIDGE._is_prime_u32(modulus_p):
             raise CapsuleError("Invalid VLKC carleman_fp header/modulus_p.")
         exp_len = 72 + 4 * dim + 4 * dim * dim
         if len(buf) != exp_len:
@@ -1307,8 +1307,8 @@ def step_vlkc_binary_wasm(
     if not (-(1 << 63) <= delta < (1 << 63)):
         raise CapsuleError("delta_steps overflows signed 64-bit integer for WASM.")
     raw = bytes(capsule_bytes)
-    if not (VLKC_HEADER_LEN <= len(raw) <= 65536):
-        raise CapsuleError("VLKC binary payload exceeds WASM 64 KiB scratch buffer.")
+    if len(raw) < VLKC_HEADER_LEN:
+        raise CapsuleError("VLKC binary payload shorter than 64-byte header.")
     wp = (
         wasm_path
         if wasm_path is not None
@@ -1325,16 +1325,29 @@ def step_vlkc_binary_wasm(
         "if(imps.length!==0) throw new Error('WASM imports must be 0, got '+imps.length);"
         "const inst=new WebAssembly.Instance(mod,{});"
         "const exp=inst.exports;"
-        "const mem=new Uint8Array(exp.memory.buffer);"
         "const rawIn=Buffer.from(fs.readFileSync(0,'utf8').trim(),'hex');"
-        "const inPtr=exp.vl_wasm_scratch_in_ptr();"
-        "const capOutPtr=exp.vl_wasm_capsule_out_ptr();"
         "const dgOutPtr=exp.vl_wasm_scratch_out_ptr();"
-        "mem.set(rawIn,inPtr);"
-        f"const rc=exp.vl_wasm_capsule_step(rawIn.length,{delta}n);"
+        "let capOutPtr, rc;"
+        "if(rawIn.length<=65536){"
+        "  const inPtr=exp.vl_wasm_scratch_in_ptr();"
+        "  capOutPtr=exp.vl_wasm_capsule_out_ptr();"
+        "  new Uint8Array(exp.memory.buffer).set(rawIn,inPtr);"
+        f"  rc=exp.vl_wasm_capsule_step(rawIn.length,{delta}n);"
+        "}else{"
+        "  if(typeof exp.vl_wasm_arena_alloc!=='function'||typeof exp.vl_wasm_capsule_step_at!=='function'){"
+        "    throw new Error('WASM module lacks dynamic arena exports for >64KiB VLKC');"
+        "  }"
+        "  const inPtr=exp.vl_wasm_arena_alloc(rawIn.length);"
+        "  capOutPtr=exp.vl_wasm_arena_alloc(rawIn.length);"
+        "  if(!inPtr||!capOutPtr) throw new Error('WASM arena allocation failed');"
+        "  new Uint8Array(exp.memory.buffer).set(rawIn,inPtr);"
+        f"  rc=exp.vl_wasm_capsule_step_at(inPtr,rawIn.length,capOutPtr,{delta}n);"
+        "}"
         "if(rc<=0) throw new Error('vl_wasm_capsule_step refused with rc='+rc);"
-        "const outHex=Buffer.from(mem.subarray(capOutPtr,capOutPtr+rc)).toString('hex');"
-        "const dgHex=Buffer.from(mem.subarray(dgOutPtr,dgOutPtr+32)).toString('hex');"
+        "const memAfter=new Uint8Array(exp.memory.buffer);"
+        "const outHex=Buffer.from(memAfter.subarray(capOutPtr,capOutPtr+rc)).toString('hex');"
+        "const dgHex=Buffer.from(memAfter.subarray(dgOutPtr,dgOutPtr+32)).toString('hex');"
+        "if(typeof exp.vl_wasm_arena_reset==='function') exp.vl_wasm_arena_reset();"
         "console.log(JSON.stringify({imports:0,wasm_bytes:wasmBytes.length,out_hex:outHex,wire_sha256:dgHex}));"
     )
     proc = subprocess.run(
@@ -1342,7 +1355,7 @@ def step_vlkc_binary_wasm(
         input=raw.hex(),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=60,
     )
     if proc.returncode != 0:
         raise CapsuleError(f"WASM vl_wasm_capsule_step failed: {proc.stderr.strip() or proc.stdout.strip()}")

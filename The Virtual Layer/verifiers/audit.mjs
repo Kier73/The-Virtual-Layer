@@ -553,7 +553,7 @@ export function auditKoopmanBundle(bundle) {
   const expDg = domainDigest("vl.koopman-bundle.v1", body);
   if (bundle.bundle_digest !== expDg) throw new AuditError("Koopman bundle_digest mismatch");
   const width = Number(bundle.width);
-  if (!Number.isInteger(width) || width < 2 || width > 128) throw new AuditError("Invalid Koopman width");
+  if (!Number.isInteger(width) || width < 2) throw new AuditError("Invalid Koopman width");
   const basis = bundle.basis_anf.map((p) => parseCanonicalAnfJs(p, width));
   const operators = bundle.operators_anf.map((op) => op.map((r) => parseCanonicalAnfJs(r, width)));
   const matrices = bundle.koopman_matrices;
@@ -728,12 +728,13 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
   }
   const capOutPtr = exp.vl_wasm_capsule_out_ptr();
   const runVlkc = (buf, delta) => {
-    mem.set(buf, inPtr);
+    new Uint8Array(exp.memory.buffer).set(buf, inPtr);
     const rc = exp.vl_wasm_capsule_step(buf.length, BigInt(delta));
+    const viewAfter = new Uint8Array(exp.memory.buffer);
     return {
       rc,
-      out: rc > 0 ? Buffer.from(mem.subarray(capOutPtr, capOutPtr + rc)) : null,
-      dg: rc > 0 ? Buffer.from(mem.subarray(outPtr, outPtr + 32)).toString("hex") : null,
+      out: rc > 0 ? Buffer.from(viewAfter.subarray(capOutPtr, capOutPtr + rc)) : null,
+      dg: rc > 0 ? Buffer.from(viewAfter.subarray(outPtr, outPtr + 32)).toString("hex") : null,
     };
   };
 
@@ -2137,7 +2138,7 @@ export function runSelftest(vectorsPath = null) {
     { ...cfpBody, predicted_state: [257, 0] },
     { ...cfpBody, interpreters_verified: ["python", "rust"], three_way_parity_verified: true },
     { ...cfpBody, variety_verified: false },
-    { ...cfpBody, carleman_dim: 65 },
+    { ...cfpBody, carleman_dim: 0 },
   ]) {
     const badCfp = { ...badCfpBody, receipt_digest: domainDigest("vl.carleman-fp-capsule.v1", badCfpBody) };
     let rejected = false;
@@ -3840,7 +3841,7 @@ export function auditKeyStateCapsule(bundle) {
     if (!hasExactKeysJs(st, reqS) || !hasExactKeysJs(law, ["dim", "matrix"])) {
       throw new AuditError(`Malformed ${sub} capsule state/law`);
     }
-    const dim = reqInt(law.dim, "law.dim", 1, 5);
+    const dim = reqInt(law.dim, "law.dim", 1);
     if (!Array.isArray(st.values) || st.values.length !== dim) throw new AuditError("affine_z32 values length mismatch");
     for (const v of st.values) reqInt(v, "state.values[]", 0, 0xffffffff);
     if (!Array.isArray(law.matrix) || law.matrix.length !== dim) throw new AuditError("affine_z32 matrix rows mismatch");
@@ -3867,7 +3868,7 @@ export function auditKeyStateCapsule(bundle) {
     if (!hasExactKeysJs(st, reqS) || !hasExactKeysJs(law, ["a_cols_hex", "b_words_dec", "n_words"])) {
       throw new AuditError(`Malformed ${sub} capsule state/law`);
     }
-    const nw = reqInt(law.n_words, "law.n_words", 1, 8);
+    const nw = reqInt(law.n_words, "law.n_words", 1);
     if (!Array.isArray(st.words_dec) || st.words_dec.length !== nw || !Array.isArray(law.b_words_dec) || law.b_words_dec.length !== nw) {
       throw new AuditError("gf2_affine words length mismatch");
     }
@@ -3881,7 +3882,7 @@ export function auditKeyStateCapsule(bundle) {
       reqInt(st.cnt_reg, "state.cnt_reg", 1, 31);
       reqInt(st.loop_pc, "state.loop_pc", 0, 0xffffffff);
       reqInt(st.trips_remaining, "state.trips_remaining", 0);
-      if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 4) {
+      if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 31) {
         throw new AuditError("rv32_block_gf2 reg_ids invalid");
       }
       if (st.reg_ids.length * 32 > 64 * nw) {
@@ -3898,7 +3899,7 @@ export function auditKeyStateCapsule(bundle) {
     if (!hasExactKeysJs(st, ["values"]) || !hasExactKeysJs(law, ["dim", "matrix", "modulus_p"])) {
       throw new AuditError("Malformed carleman_fp capsule state/law");
     }
-    const dim = reqInt(law.dim, "law.dim", 1, 64);
+    const dim = reqInt(law.dim, "law.dim", 1);
     const modP = reqInt(law.modulus_p, "law.modulus_p", 2, 0x7fffffff);
     if (!isPrimeJs(modP)) throw new AuditError("carleman_fp law.modulus_p must be prime");
     if (!Array.isArray(st.values) || st.values.length !== dim) {
@@ -3934,7 +3935,7 @@ export function auditKeyStateCapsule(bundle) {
     if (typeof law.stream_id !== "string" || !law.stream_id.trim()) {
       throw new AuditError("Invalid stream_observer stream_id");
     }
-    reqInt(law.dimension, "law.dimension", 1, 1024);
+    reqInt(law.dimension, "law.dimension", 1);
     reqInt(law.window_size, "law.window_size", 1);
     const insC = reqInt(law.inspect_count, "law.inspect_count", 0);
     const lawH = reqInt(law.law_hits, "law.law_hits", 0);
@@ -5974,10 +5975,10 @@ export function auditFactoredKoopmanReceipt(bundle) {
     }
     return val;
   };
-  reqInt(bundle.state_width, "state_width", 2, 128);
-  const maxDim = reqInt(bundle.max_capsule_dim, "max_capsule_dim", 1, 512);
+  reqInt(bundle.state_width, "state_width", 2);
+  const maxDim = reqInt(bundle.max_capsule_dim, "max_capsule_dim", 1);
   reqInt(bundle.horizon_steps, "horizon_steps", 0);
-  const fCount = reqInt(bundle.factor_count, "factor_count", 0, 32);
+  const fCount = reqInt(bundle.factor_count, "factor_count", 0);
   const totDim = reqInt(bundle.total_factored_dim, "total_factored_dim", 0);
   if (!Array.isArray(bundle.factor_dims) || bundle.factor_dims.length !== fCount) {
     throw new AuditError("FactoredKoopmanReceipt factor_dims length mismatch");
@@ -6111,8 +6112,8 @@ export function auditCarlemanFpCapsuleReceipt(bundle) {
   if (!isPrimeJs(modP)) {
     throw new AuditError("CarlemanFpCapsuleReceipt modulus_p must be odd prime");
   }
-  const cdim = reqInt(bundle.carleman_dim, "carleman_dim", 0, 64);
-  const deg = reqInt(bundle.degree, "degree", 0, 16);
+  const cdim = reqInt(bundle.carleman_dim, "carleman_dim", 0);
+  const deg = reqInt(bundle.degree, "degree", 0);
   reqInt(bundle.horizon_steps, "horizon_steps", 0);
   if (!["observed_unique_fit", "declared_polynomial", "refused"].includes(bundle.discovery_method)) {
     throw new AuditError(`CarlemanFpCapsuleReceipt invalid discovery_method ${bundle.discovery_method}`);

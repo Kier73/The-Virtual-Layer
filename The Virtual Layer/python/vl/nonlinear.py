@@ -62,12 +62,11 @@ def anf_mul(
     left: tuple[int, ...],
     right: tuple[int, ...],
     *,
-    max_terms: int = 2048,
+    max_terms: int | None = None,
     max_pair_ops: int | None = None,
 ) -> tuple[int, ...]:
     total_pairs = len(left) * len(right)
-    pair_budget = max(max_terms * 64, 262_144) if max_pair_ops is None else max_pair_ops
-    if total_pairs > pair_budget:
+    if max_pair_ops is not None and total_pairs > max_pair_ops:
         raise NonlinearLiftRefused("Boolean ANF product exceeded pair-operation budget before expansion.")
     prod: set[int] = set()
     remaining = total_pairs
@@ -83,10 +82,9 @@ def anf_mul(
                 prod.remove(m)
             else:
                 prod.add(m)
-                # Exact lower bound: |P_final| >= |prod| - remaining, since each remaining pair removes <= 1 term!
-                if len(prod) - remaining > max_terms:
+                if max_terms is not None and len(prod) - remaining > max_terms:
                     raise NonlinearLiftRefused("Boolean ANF product exceeded monomial term budget.")
-    if len(prod) > max_terms:
+    if max_terms is not None and len(prod) > max_terms:
         raise NonlinearLiftRefused("Boolean ANF product exceeded monomial term budget.")
     return tuple(sorted(prod))
 
@@ -95,7 +93,7 @@ def anf_pullback(
     poly: tuple[int, ...],
     operator_anf_rows: Sequence[tuple[int, ...]],
     *,
-    max_terms: int = 2048,
+    max_terms: int | None = None,
 ) -> tuple[int, ...]:
     """Compute exact ANF of `poly(T(x))` where bit `i` of `T(x)` has ANF `operator_anf_rows[i]`."""
     width = len(operator_anf_rows)
@@ -114,7 +112,7 @@ def anf_pullback(
             if not term:
                 break
         res.symmetric_difference_update(term)
-        if len(res) > max_terms:
+        if max_terms is not None and len(res) > max_terms:
             raise NonlinearLiftRefused("Boolean ANF pullback exceeded monomial term budget.")
     return tuple(sorted(res))
 
@@ -136,10 +134,13 @@ class BooleanKoopmanLift:
         operators_anf: Sequence[Sequence[Sequence[int]]],
         observers_anf: Sequence[Sequence[int]],
         *,
-        max_basis_dim: int = 256,
+        max_basis_dim: int | None = None,
+        max_terms: int | None = None,
     ) -> "BooleanKoopmanLift":
-        if not (2 <= width <= 128) or not operators_anf or not observers_anf:
-            raise NonlinearLiftRefused("Require width in 2..128 and non-empty operators/observers.")
+        if type(width) is not int or width < 2 or not operators_anf or not observers_anf:
+            raise NonlinearLiftRefused("Require width >= 2 and non-empty operators/observers.")
+        if max_basis_dim is not None and (type(max_basis_dim) is not int or max_basis_dim < 1):
+            raise NonlinearLiftRefused("max_basis_dim must be a positive integer or None.")
         for op in operators_anf:
             if len(op) != width:
                 raise NonlinearLiftRefused("Operator row count must equal state width.")
@@ -169,7 +170,7 @@ class BooleanKoopmanLift:
             rem, comb_mask = _reduce_in_span(poly_tup)
             if not rem:
                 return
-            if len(basis_list) >= max_basis_dim:
+            if max_basis_dim is not None and len(basis_list) >= max_basis_dim:
                 raise NonlinearLiftRefused(f"Koopman pullback closure exceeded max_basis_dim={max_basis_dim}.")
             idx = len(basis_list)
             basis_list.append(poly_tup)
@@ -183,7 +184,7 @@ class BooleanKoopmanLift:
         while cursor < len(basis_list):
             q = basis_list[cursor]
             for op in ops_norm:
-                pb = anf_pullback(q, op)
+                pb = anf_pullback(q, op, max_terms=max_terms)
                 _try_insert(pb)
             cursor += 1
 
@@ -197,7 +198,7 @@ class BooleanKoopmanLift:
         for op in ops_norm:
             rows_op: list[tuple[int, ...]] = []
             for i in range(m_dim):
-                pb = anf_pullback(basis_list[i], op)
+                pb = anf_pullback(basis_list[i], op, max_terms=max_terms)
                 rem, comb_mask = _reduce_in_span(pb)
                 if rem:
                     raise NonlinearLiftRefused("Pullback failed exact F_2 span decomposition.")
@@ -360,10 +361,10 @@ class FiniteFieldPolynomialLift:
         *,
         max_degree: int = 3,
     ) -> "FiniteFieldPolynomialLift":
-        if not (3 <= modulus_p <= 257) or not _is_prime(modulus_p):
-            raise NonlinearLiftRefused("Polynomial Carleman lift requires prime modulus p in 3..257.")
-        if not (1 <= max_degree <= 3) or max_degree >= modulus_p:
-            raise NonlinearLiftRefused("Require 1 <= max_degree <= 3 and max_degree < p.")
+        if modulus_p < 3 or not _is_prime(modulus_p):
+            raise NonlinearLiftRefused("Polynomial Carleman lift requires odd prime modulus p >= 3.")
+        if max_degree < 1 or max_degree >= modulus_p:
+            raise NonlinearLiftRefused("Require 1 <= max_degree < p.")
 
         # Capture full p^2 transition snapshot
         snapshot: list[tuple[int, int]] = []
@@ -1129,8 +1130,8 @@ class KoopmanFactorSpec:
         from vl.capsule import KeyStateCapsule
 
         m_dim = self.koopman_dim
-        if not (1 <= m_dim <= 512):
-            raise NonlinearLiftRefused(f"Factor Koopman dim {m_dim} exceeds 512-bit VLKC bound.")
+        if m_dim < 1:
+            raise NonlinearLiftRefused(f"Factor Koopman dim {m_dim} must be >= 1.")
         n_words = (m_dim + 63) // 64
         width = 64 * n_words
         mask64 = (1 << 64) - 1
@@ -1206,19 +1207,21 @@ class FactoredBooleanKoopmanLift:
         operator_anf: Sequence[Sequence[int]],
         observer_anf: Sequence[int],
         *,
-        max_capsule_dim: int = 512,
-        max_factors: int = 16,
+        max_capsule_dim: int | None = None,
+        max_factors: int | None = None,
         skip_flat_attempt: bool = False,
     ) -> "FactoredBooleanKoopmanLift":
-        if not (2 <= width <= 128) or len(operator_anf) != width:
-            raise NonlinearLiftRefused("FactoredBooleanKoopmanLift requires width in 2..128 matching operator rows.")
-        if not (1 <= max_capsule_dim <= 512) or not (1 <= max_factors <= 32):
-            raise NonlinearLiftRefused("Require 1 <= max_capsule_dim <= 512 and 1 <= max_factors <= 32.")
+        if type(width) is not int or width < 2 or len(operator_anf) != width:
+            raise NonlinearLiftRefused("FactoredBooleanKoopmanLift requires width >= 2 matching operator rows.")
+        if max_capsule_dim is not None and (type(max_capsule_dim) is not int or max_capsule_dim < 1):
+            raise NonlinearLiftRefused("max_capsule_dim must be a positive integer or None.")
+        if max_factors is not None and (type(max_factors) is not int or max_factors < 1):
+            raise NonlinearLiftRefused("max_factors must be a positive integer or None.")
 
         op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
         obs_norm = _normalize_anf_poly(observer_anf, width)
 
-        # Fast path 0: single flat capsule fits directly within max_capsule_dim
+        # Fast path 0: single flat capsule fits directly within max_capsule_dim (or unbounded when None)
         if not skip_flat_attempt:
             try:
                 flat_lift = BooleanKoopmanLift.construct(
@@ -1242,7 +1245,7 @@ class FactoredBooleanKoopmanLift:
                     factors=(fac,),
                     combinator_anf=(1,),
                     decomposition_kind="single_capsule",
-                    max_capsule_dim=max_capsule_dim,
+                    max_capsule_dim=max_capsule_dim if max_capsule_dim is not None else fac.koopman_dim,
                 )
             except NonlinearLiftRefused:
                 pass
@@ -1358,7 +1361,12 @@ class FactoredBooleanKoopmanLift:
                     if not closure_ok:
                         break
 
-            if closure_ok and 1 <= len(factors) <= max_factors and out_bit_cursor <= 52:
+            if (
+                closure_ok
+                and len(factors) >= 1
+                and (max_factors is None or len(factors) <= max_factors)
+                and out_bit_cursor <= 52
+            ):
                 comb_set: set[int] = set()
                 if has_const_one:
                     comb_set.add(0)
@@ -1377,6 +1385,11 @@ class FactoredBooleanKoopmanLift:
                     for j in range(i + 1, len(ordered_closures))
                 )
                 kind = "skew_product_fiber" if has_overlap else "invariant_closure_product"
+                eff_max_dim = (
+                    max_capsule_dim
+                    if max_capsule_dim is not None
+                    else max(f.koopman_dim for f in factors)
+                )
                 return cls(
                     width=width,
                     operator_anf=op_norm,
@@ -1384,12 +1397,12 @@ class FactoredBooleanKoopmanLift:
                     factors=tuple(factors),
                     combinator_anf=tuple(sorted(comb_set)),
                     decomposition_kind=kind,
-                    max_capsule_dim=max_capsule_dim,
+                    max_capsule_dim=eff_max_dim,
                 )
 
         # Strategy 2: Additive XOR split across individual non-constant monomials of obs_norm
         non_const = [m for m in obs_norm if m != 0]
-        if 2 <= len(non_const) <= max_factors:
+        if len(non_const) >= 2 and (max_factors is None or len(non_const) <= max_factors):
             add_factors: list[KoopmanFactorSpec] = []
             add_ok = True
             for m in non_const:
@@ -1421,10 +1434,15 @@ class FactoredBooleanKoopmanLift:
                         readout_masks=rmasks,
                     )
                 )
-            if add_ok and len(add_factors) <= max_factors:
+            if add_ok and (max_factors is None or len(add_factors) <= max_factors):
                 comb_terms = [1 << i for i in range(len(add_factors))]
                 if 0 in obs_norm:
                     comb_terms.insert(0, 0)
+                eff_max_dim = (
+                    max_capsule_dim
+                    if max_capsule_dim is not None
+                    else max(f.koopman_dim for f in add_factors)
+                )
                 return cls(
                     width=width,
                     operator_anf=op_norm,
@@ -1432,7 +1450,7 @@ class FactoredBooleanKoopmanLift:
                     factors=tuple(add_factors),
                     combinator_anf=tuple(sorted(comb_terms)),
                     decomposition_kind="additive_split",
-                    max_capsule_dim=max_capsule_dim,
+                    max_capsule_dim=eff_max_dim,
                 )
 
         raise NonlinearLiftRefused(
@@ -1552,7 +1570,7 @@ def _fp_poly_scale(a: FpPoly, scalar: int, p: int) -> FpPoly:
     return {exp: (c * s) % p for exp, c in a.items() if (c * s) % p != 0}
 
 
-def _fp_poly_mul(a: FpPoly, b: FpPoly, p: int, *, max_terms: int = 2048) -> FpPoly:
+def _fp_poly_mul(a: FpPoly, b: FpPoly, p: int, *, max_terms: int | None = None) -> FpPoly:
     if not a or not b:
         return {}
     out: FpPoly = {}
@@ -1564,12 +1582,12 @@ def _fp_poly_mul(a: FpPoly, b: FpPoly, p: int, *, max_terms: int = 2048) -> FpPo
                 out[ec] = nv
             else:
                 out.pop(ec, None)
-            if len(out) > max_terms:
+            if max_terms is not None and len(out) > max_terms:
                 raise NonlinearLiftRefused("F_p polynomial product exceeded term budget.")
     return out
 
 
-def _fp_poly_pow(base: FpPoly, exp_n: int, k: int, p: int, *, max_terms: int = 2048) -> FpPoly:
+def _fp_poly_pow(base: FpPoly, exp_n: int, k: int, p: int, *, max_terms: int | None = None) -> FpPoly:
     zero_exp = (0,) * k
     acc: FpPoly = {zero_exp: 1}
     cur = dict(base)
@@ -1597,7 +1615,7 @@ def _fp_poly_eval(poly: FpPoly, state: Sequence[int], p: int) -> int:
 
 
 def _fp_poly_pullback(
-    poly: FpPoly, transition_polys: Sequence[FpPoly], p: int, *, max_terms: int = 2048
+    poly: FpPoly, transition_polys: Sequence[FpPoly], p: int, *, max_terms: int | None = None
 ) -> FpPoly:
     k = len(transition_polys)
     zero_exp = (0,) * k
@@ -1611,7 +1629,7 @@ def _fp_poly_pullback(
                 if not term:
                     break
         out = _fp_poly_add(out, term, p)
-        if len(out) > max_terms:
+        if max_terms is not None and len(out) > max_terms:
             raise NonlinearLiftRefused("F_p polynomial pullback exceeded term budget.")
     return out
 
@@ -1717,15 +1735,17 @@ class FpCarlemanRecurrenceLift:
         modulus_p: int,
         transition_polys: Sequence[Mapping[tuple[int, ...], int]],
         *,
-        max_carleman_dim: int = 64,
+        max_carleman_dim: int | None = None,
         discovery_method: str = "declared_polynomial",
         holdout_verified: int = 0,
     ) -> "FpCarlemanRecurrenceLift":
         if not BRIDGE._is_prime_u32(modulus_p) or modulus_p < 3:
             raise NonlinearLiftRefused(f"Requires odd prime modulus p in [3, 2^31-1], got {modulus_p!r}.")
         k = len(transition_polys)
-        if not (1 <= k <= 16) or not (1 <= max_carleman_dim <= 64):
-            raise NonlinearLiftRefused("Require 1 <= state_dim <= 16 and 1 <= max_carleman_dim <= 64.")
+        if k < 1:
+            raise NonlinearLiftRefused("Require state_dim >= 1.")
+        if max_carleman_dim is not None and (type(max_carleman_dim) is not int or max_carleman_dim < 1):
+            raise NonlinearLiftRefused("max_carleman_dim must be a positive integer or None.")
 
         norm_trans: list[FpPoly] = []
         max_deg = 0
@@ -1780,7 +1800,7 @@ class FpCarlemanRecurrenceLift:
             rem, coords = _reduce(poly)
             if not rem:
                 return
-            if len(basis_list) >= max_carleman_dim:
+            if max_carleman_dim is not None and len(basis_list) >= max_carleman_dim:
                 raise NonlinearLiftRefused(
                     f"REFUSED_CARLEMAN_DIMENSION_WALL: F_p Carleman closure exceeded max_carleman_dim={max_carleman_dim}."
                 )
@@ -1837,22 +1857,22 @@ class FpCarlemanRecurrenceLift:
         *,
         max_degree: int = 3,
         holdout: int = 6,
-        max_carleman_dim: int = 64,
+        max_carleman_dim: int | None = None,
     ) -> "FpCarlemanRecurrenceLift":
         """Discover unique degree-d polynomial dynamics over F_p from observed `(s_t, s_{t+1})` pairs,
         verify 100% holdout exactness, and lift to exact modular Carleman matrix M_p (VLKC Kind 5).
         """
         if not BRIDGE._is_prime_u32(modulus_p) or modulus_p < 3:
             raise NonlinearLiftRefused("Requires odd prime modulus p in [3, 2^31-1].")
-        if not (2 <= max_degree <= 3):
-            raise NonlinearLiftRefused("Require max_degree in {2, 3}.")
+        if type(max_degree) is not int or max_degree < 2:
+            raise NonlinearLiftRefused("Require max_degree >= 2.")
         if type(holdout) is not int or holdout < 1:
             raise NonlinearLiftRefused("holdout must be a positive integer >= 1.")
         if len(transitions) <= holdout + 2:
             raise NonlinearLiftRefused("Insufficient transition observations for unique discovery + holdout.")
         k = len(transitions[0][0])
-        if not (1 <= k <= 6):
-            raise NonlinearLiftRefused("Require 1 <= state_dim <= 6 for F_p polynomial discovery.")
+        if k < 1:
+            raise NonlinearLiftRefused("Require state_dim >= 1 for F_p polynomial discovery.")
 
         norm_pairs = [
             (tuple(int(v) % modulus_p for v in s), tuple(int(v) % modulus_p for v in ns))

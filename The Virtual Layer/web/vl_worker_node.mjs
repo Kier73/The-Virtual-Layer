@@ -144,6 +144,7 @@ export function vlkcSubstrateFromHeader(buf) {
   if (kind === 2) return "cubic_shear_u32";
   if (kind === 3) return (flags & 1) !== 0 ? "rv32_block_z32" : "affine_z32";
   if (kind === 4) return (flags & 1) !== 0 ? "rv32_block_gf2" : "gf2_affine";
+  if (kind === 5) return "carleman_fp";
   throw new MeshWorkerError(`Unsupported VLKC kind: ${kind}`);
 }
 
@@ -223,18 +224,42 @@ export class VlWasmWorkerRuntime {
   /** Step raw binary `VLKC` v1 bytes `deltaSteps` natively inside zero-import `vl_wasm.wasm`. */
   stepVlkcBinary(vlkcBytes, deltaSteps) {
     const buf = vlkcBytes instanceof Uint8Array ? vlkcBytes : new Uint8Array(vlkcBytes);
-    if (buf.length < MIN_VLKC_BYTES || buf.length > MAX_VLKC_BYTES) {
-      throw new MeshWorkerError(`VLKC length ${buf.length} outside [${MIN_VLKC_BYTES}, ${MAX_VLKC_BYTES}]`);
+    if (buf.length < MIN_VLKC_BYTES) {
+      throw new MeshWorkerError(`VLKC length ${buf.length} below minimum ${MIN_VLKC_BYTES}`);
     }
     vlkcSubstrateFromHeader(buf);
-    const mem = this._mem();
-    mem.set(buf, this._inPtr);
-    const rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
+    let outPtr = this._capOutPtr;
+    let rc;
+    if (buf.length <= MAX_VLKC_BYTES) {
+      this._mem().set(buf, this._inPtr);
+      rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
+    } else {
+      if (
+        typeof this._exp.vl_wasm_arena_alloc !== "function" ||
+        typeof this._exp.vl_wasm_capsule_step_at !== "function"
+      ) {
+        throw new MeshWorkerError("WASM module lacks dynamic arena exports for >64KiB VLKC");
+      }
+      const inPtr = this._exp.vl_wasm_arena_alloc(buf.length);
+      outPtr = this._exp.vl_wasm_arena_alloc(buf.length);
+      if (!inPtr || !outPtr) {
+        throw new MeshWorkerError("WASM dynamic arena allocation failed");
+      }
+      this._mem().set(buf, inPtr);
+      rc = this._exp.vl_wasm_capsule_step_at(inPtr, buf.length, outPtr, BigInt(deltaSteps));
+    }
     if (rc <= 0) {
+      if (typeof this._exp.vl_wasm_arena_reset === "function") {
+        this._exp.vl_wasm_arena_reset();
+      }
       throw new MeshWorkerError(`vl_wasm_capsule_step refused binary VLKC (rc=${rc})`);
     }
-    const outBytes = new Uint8Array(mem.subarray(this._capOutPtr, this._capOutPtr + rc));
-    const stepWireSha256 = bytesToHex(mem.subarray(this._outPtr, this._outPtr + 32));
+    const memAfter = this._mem();
+    const outBytes = new Uint8Array(memAfter.subarray(outPtr, outPtr + rc));
+    const stepWireSha256 = bytesToHex(memAfter.subarray(this._outPtr, this._outPtr + 32));
+    if (buf.length > MAX_VLKC_BYTES && typeof this._exp.vl_wasm_arena_reset === "function") {
+      this._exp.vl_wasm_arena_reset();
+    }
     return {
       bytes: outBytes,
       wireSha256: stepWireSha256,

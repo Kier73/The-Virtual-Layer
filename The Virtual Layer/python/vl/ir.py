@@ -65,7 +65,7 @@ MAX_CA_FALLBACK_CELL_STEPS: int = 2_000_000
 MAX_GF2_FALLBACK_OPS: int = 5_000_000
 MAX_VM_REG_BITS: int = 11
 DEFAULT_MAX_CACHE_ENTRIES: int = 64
-MAX_EXACT_QUBITS_CEILING: int = 12
+MAX_EXACT_QUBITS_CEILING: int | None = None  # Unwalled: attempt in motion without hardcoded 12q cap
 MAX_INTERNET_VI_URLS: int = 16
 MAX_INTERNET_VI_QUERIES: int = 16
 MAX_INTERNET_VI_LOCAL_BYTES: int = 262_144
@@ -1451,11 +1451,16 @@ class VLRouter:
         if isinstance(raw_gates, (str, bytes)) or not isinstance(raw_gates, Sequence):
             raise VLRouterError("bqp_profile requires sequence 'gates'.")
         raw_rb = _require_strict_int(p.get("rank_budget", 8), "bqp_profile 'rank_budget'", lo=1)
-        raw_meq = _require_strict_int(
-            p.get("max_exact_qubits", 8),
-            "bqp_profile 'max_exact_qubits'",
-            lo=1,
-            hi=MAX_EXACT_QUBITS_CEILING,
+        raw_meq_val = p.get("max_exact_qubits", None)
+        raw_meq: int | None = (
+            None
+            if raw_meq_val is None
+            else _require_strict_int(
+                raw_meq_val,
+                "bqp_profile 'max_exact_qubits'",
+                lo=1,
+                hi=MAX_EXACT_QUBITS_CEILING,
+            )
         )
         raw_seed = _require_strict_int(p.get("seed", 42), "bqp_profile 'seed'")
         raw_pw = p.get("patch_widths", (2, 3, 4))
@@ -1541,11 +1546,16 @@ class VLRouter:
         domain_hint = str(p.get("domain_kind", p.get("kind_hint", "auto"))).strip().lower()
         source_pin = _validate_optional_hex64(p.get("source_pin_digest"), "qstar_navigate 'source_pin_digest'")
         rank_budget = _require_strict_int(p.get("rank_budget", 8), "qstar_navigate 'rank_budget'", lo=1)
-        max_exact_qubits = _require_strict_int(
-            p.get("max_exact_qubits", 8),
-            "qstar_navigate 'max_exact_qubits'",
-            lo=1,
-            hi=MAX_EXACT_QUBITS_CEILING,
+        raw_q_meq = p.get("max_exact_qubits", None)
+        max_exact_qubits: int | None = (
+            None
+            if raw_q_meq is None
+            else _require_strict_int(
+                raw_q_meq,
+                "qstar_navigate 'max_exact_qubits'",
+                lo=1,
+                hi=MAX_EXACT_QUBITS_CEILING,
+            )
         )
         route_id = None if p.get("route_id") is None else str(p["route_id"])
 
@@ -1563,10 +1573,14 @@ class VLRouter:
                 in_rb = _require_strict_int(clean_inner["rank_budget"], "qstar_navigate inner 'rank_budget'", lo=1)
                 eff_rb = min(rank_budget, in_rb)
             if "max_exact_qubits" in clean_inner:
-                in_meq = _require_strict_int(
-                    clean_inner["max_exact_qubits"], "qstar_navigate inner 'max_exact_qubits'", lo=1
-                )
-                eff_meq = min(max_exact_qubits, in_meq, MAX_EXACT_QUBITS_CEILING)
+                raw_in_meq = clean_inner["max_exact_qubits"]
+                if raw_in_meq is None:
+                    eff_meq = max_exact_qubits
+                else:
+                    in_meq = _require_strict_int(
+                        raw_in_meq, "qstar_navigate inner 'max_exact_qubits'", lo=1
+                    )
+                    eff_meq = in_meq if max_exact_qubits is None else min(max_exact_qubits, in_meq)
             if "rank_budget" in clean_inner or "gates" in clean_inner:
                 clean_inner["rank_budget"] = eff_rb
             if "max_exact_qubits" in clean_inner or "gates" in clean_inner:

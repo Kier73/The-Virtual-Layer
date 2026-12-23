@@ -481,20 +481,29 @@ pub unsafe extern "C" fn vl_reversible_shear_jump_u32(
 }
 
 // ============================================================================
-// 5. Four-Russians SIMD-Friendly GF(2) Bit-Matrix Affine Engine (`w <= 1024`)
-//    State `x` has `w = 64 * n_words` bits (`1 <= n_words <= 16`).
+// 5. Four-Russians SIMD-Friendly GF(2) Bit-Matrix Affine Engine (arbitrary width)
+//    State `x` has `w = 64 * n_words` bits (`n_words >= 1`, unbounded).
 //    Column-major `a_cols` has `w * n_words` u64s: column `j` is `a_cols[j*W..(j+1)*W]`.
 // ============================================================================
 
-const MAX_GF2_WORDS: usize = 16;
+/// Fast stack scratch threshold; larger `n_words` seamlessly use dynamic heap buffers.
+const STACK_GF2_WORDS: usize = 16;
+
+#[inline]
+fn gf2_mat_u64s(n_words: usize) -> Option<usize> {
+    if n_words == 0 {
+        return None;
+    }
+    64usize.checked_mul(n_words)?.checked_mul(n_words)
+}
 
 /// Transpose a `w x w` (`w = 64 * n_words`) GF(2) bit-matrix between row-major and column-major.
 pub fn gf2_transpose_u64(src: &[u64], n_words: usize, dst: &mut [u64]) -> i32 {
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
+    };
     let w = 64 * n_words;
-    if src.len() < w * n_words || dst.len() < w * n_words {
+    if src.len() < mat_len || dst.len() < mat_len {
         return -1;
     }
     for slot in &mut dst[..w * n_words] {
@@ -745,7 +754,7 @@ pub fn gf2_compose_four_russians(
     }
     out_b[..n_words].copy_from_slice(&b2[..n_words]);
 
-    let mut lut = [[0u64; MAX_GF2_WORDS]; 256];
+    let mut lut = vec![0u64; 256 * n_words];
     let n_bytes = 8 * n_words;
 
     for g in 0..n_bytes {
@@ -753,13 +762,17 @@ pub fn gf2_compose_four_russians(
         let byte_shift = (g & 7) << 3;
         let base_bit = g << 3;
 
+        for slot in &mut lut[..n_words] {
+            *slot = 0;
+        }
         for bit in 0..8usize {
             let step = 1usize << bit;
             let col = &a2_cols[(base_bit + bit) * n_words..(base_bit + bit + 1) * n_words];
-            let (lo, hi) = lut.split_at_mut(step);
+            let (lo, hi) = lut.split_at_mut(step * n_words);
             for prev in 0..step {
+                let lo_off = prev * n_words;
                 for u in 0..n_words {
-                    hi[prev][u] = lo[prev][u] ^ col[u];
+                    hi[lo_off + u] = lo[lo_off + u] ^ col[u];
                 }
             }
         }
@@ -767,7 +780,7 @@ pub fn gf2_compose_four_russians(
         for k in 0..w {
             let byte_val = ((a1_cols[k * n_words + word_idx] >> byte_shift) & 0xFF) as usize;
             if byte_val != 0 {
-                let src_row = &lut[byte_val];
+                let src_row = &lut[byte_val * n_words..(byte_val + 1) * n_words];
                 let dst_col = &mut out_cols[k * n_words..(k + 1) * n_words];
                 for u in 0..n_words {
                     dst_col[u] ^= src_row[u];
@@ -777,7 +790,7 @@ pub fn gf2_compose_four_russians(
 
         let b_byte = ((b1[word_idx] >> byte_shift) & 0xFF) as usize;
         if b_byte != 0 {
-            let src_row = &lut[b_byte];
+            let src_row = &lut[b_byte * n_words..(b_byte + 1) * n_words];
             for u in 0..n_words {
                 out_b[u] ^= src_row[u];
             }
@@ -794,11 +807,10 @@ pub fn gf2_operator_pow_col_major(
     out_cols: &mut [u64],
     out_b: &mut [u64],
 ) -> i32 {
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
+    };
     let w = 64 * n_words;
-    let mat_len = w * n_words;
     if a_cols.len() < mat_len
         || out_cols.len() < mat_len
         || b.len() < n_words
@@ -835,7 +847,17 @@ pub fn gf2_operator_pow_col_major(
     } else {
         &mut heap_tmp[..mat_len]
     };
-    let mut tmp_b = [0u64; MAX_GF2_WORDS];
+    let mut stack_b = [0u64; STACK_GF2_WORDS];
+    let mut heap_b = if n_words > STACK_GF2_WORDS {
+        vec![0u64; n_words]
+    } else {
+        Vec::new()
+    };
+    let tmp_b: &mut [u64] = if n_words <= STACK_GF2_WORDS {
+        &mut stack_b[..n_words]
+    } else {
+        &mut heap_b[..n_words]
+    };
 
     let top_bit = 63 - steps.leading_zeros();
     for bit in (0..top_bit).rev() {
@@ -846,21 +868,21 @@ pub fn gf2_operator_pow_col_major(
             &out_b[..n_words],
             n_words,
             tmp_a,
-            &mut tmp_b[..n_words],
+            tmp_b,
         );
         if ((steps >> bit) & 1) == 1 {
             gf2_compose_four_russians(
                 &a_cols[..mat_len],
                 &b[..n_words],
                 tmp_a,
-                &tmp_b[..n_words],
+                tmp_b,
                 n_words,
                 &mut out_cols[..mat_len],
                 &mut out_b[..n_words],
             );
         } else {
             out_cols[..mat_len].copy_from_slice(tmp_a);
-            out_b[..n_words].copy_from_slice(&tmp_b[..n_words]);
+            out_b[..n_words].copy_from_slice(tmp_b);
         }
     }
     0
@@ -870,7 +892,7 @@ pub fn gf2_operator_pow_col_major(
 ///
 /// # Safety
 ///
-/// For `1 <= n_words <= 16`, `a_cols_ptr` and `out_cols_ptr` must be valid for
+/// For any `n_words >= 1`, `a_cols_ptr` and `out_cols_ptr` must be valid for
 /// `64 * n_words * n_words` aligned `u64` elements, `b_ptr` and `out_b_ptr` must be valid for
 /// `n_words` aligned `u64` elements, and output pointers must not alias input slices or each other.
 #[no_mangle]
@@ -885,10 +907,9 @@ pub unsafe extern "C" fn vl_gf2_operator_pow_u64(
     if a_cols_ptr.is_null() || b_ptr.is_null() || out_cols_ptr.is_null() || out_b_ptr.is_null() {
         return -1;
     }
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let mat_len = 64 * n_words * n_words;
+    };
     let (
         Some((a_addr, a_bytes)),
         Some((b_addr, b_bytes)),
@@ -930,22 +951,20 @@ pub fn gf2_affine_steps_col_major(
     steps: u64,
     out: &mut [u64],
 ) -> i32 {
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let w = 64 * n_words;
-    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words
-    {
+    };
+    if a_cols.len() < mat_len || b.len() < n_words || x0.len() < n_words || out.len() < n_words {
         return -1;
     }
-    let mut cur = [0u64; MAX_GF2_WORDS];
-    let mut nxt = [0u64; MAX_GF2_WORDS];
-    cur[..n_words].copy_from_slice(&x0[..n_words]);
+    let mut cur = vec![0u64; n_words];
+    let mut nxt = vec![0u64; n_words];
+    cur.copy_from_slice(&x0[..n_words]);
     for _ in 0..steps {
-        gf2_apply_col_major(a_cols, b, &cur[..n_words], n_words, &mut nxt[..n_words]);
-        cur[..n_words].copy_from_slice(&nxt[..n_words]);
+        gf2_apply_col_major(a_cols, b, &cur, n_words, &mut nxt);
+        cur.copy_from_slice(&nxt);
     }
-    out[..n_words].copy_from_slice(&cur[..n_words]);
+    out[..n_words].copy_from_slice(&cur);
     0
 }
 
@@ -958,12 +977,10 @@ pub fn gf2_affine_pow_col_major(
     steps: u64,
     out: &mut [u64],
 ) -> i32 {
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let w = 64 * n_words;
-    if a_cols.len() < w * n_words || b.len() < n_words || x0.len() < n_words || out.len() < n_words
-    {
+    };
+    if a_cols.len() < mat_len || b.len() < n_words || x0.len() < n_words || out.len() < n_words {
         return -1;
     }
     if steps == 0 {
@@ -975,7 +992,6 @@ pub fn gf2_affine_pow_col_major(
         return 0;
     }
 
-    let mat_len = w * n_words;
     let mut stack_cur = [0u64; 512 * 8];
     let mut stack_nxt = [0u64; 512 * 8];
     let mut heap_cur = if mat_len > 512 * 8 {
@@ -999,42 +1015,28 @@ pub fn gf2_affine_pow_col_major(
         &mut heap_nxt[..mat_len]
     };
     cur_a.copy_from_slice(&a_cols[..mat_len]);
-    let mut cur_b = [0u64; MAX_GF2_WORDS];
-    cur_b[..n_words].copy_from_slice(&b[..n_words]);
-    let mut nxt_b = [0u64; MAX_GF2_WORDS];
+    let mut cur_b = vec![0u64; n_words];
+    cur_b.copy_from_slice(&b[..n_words]);
+    let mut nxt_b = vec![0u64; n_words];
 
-    let mut state = [0u64; MAX_GF2_WORDS];
-    state[..n_words].copy_from_slice(&x0[..n_words]);
-    let mut next_state = [0u64; MAX_GF2_WORDS];
+    let mut state = vec![0u64; n_words];
+    state.copy_from_slice(&x0[..n_words]);
+    let mut next_state = vec![0u64; n_words];
 
     let mut n = steps;
     while n > 0 {
         if (n & 1) == 1 {
-            gf2_apply_col_major(
-                cur_a,
-                &cur_b[..n_words],
-                &state[..n_words],
-                n_words,
-                &mut next_state[..n_words],
-            );
-            state[..n_words].copy_from_slice(&next_state[..n_words]);
+            gf2_apply_col_major(cur_a, &cur_b, &state, n_words, &mut next_state);
+            state.copy_from_slice(&next_state);
         }
         n >>= 1;
         if n > 0 {
-            gf2_compose_four_russians(
-                cur_a,
-                &cur_b[..n_words],
-                cur_a,
-                &cur_b[..n_words],
-                n_words,
-                nxt_a,
-                &mut nxt_b[..n_words],
-            );
+            gf2_compose_four_russians(cur_a, &cur_b, cur_a, &cur_b, n_words, nxt_a, &mut nxt_b);
             core::mem::swap(&mut cur_a, &mut nxt_a);
-            cur_b[..n_words].copy_from_slice(&nxt_b[..n_words]);
+            cur_b.copy_from_slice(&nxt_b);
         }
     }
-    out[..n_words].copy_from_slice(&state[..n_words]);
+    out[..n_words].copy_from_slice(&state);
     0
 }
 
@@ -1043,11 +1045,11 @@ pub fn gf2_affine_pow_col_major(
 /// `0=xor, 1=xor_const, 2=rotl, 3=rotr, 4=swap, 5=copy, 6=and_const, 7=or_const, 8=set`.
 pub fn gf2_byte_program_exec(ops: &[u32], initial: &[u8], cycles: u64, out: &mut [u8]) -> i32 {
     let size = initial.len();
-    if size == 0 || size > 128 || out.len() < size {
+    if size == 0 || size > 256 || out.len() < size {
         return -1;
     }
-    let mut buf = [0u8; 128];
-    buf[..size].copy_from_slice(initial);
+    let mut buf = vec![0u8; size];
+    buf.copy_from_slice(initial);
     for &ins in ops {
         let op = ins & 0xFF;
         let d = ((ins >> 8) & 0xFF) as usize;
@@ -1097,7 +1099,7 @@ pub unsafe extern "C" fn vl_gf2_byte_program_exec(
     if (n_ops > 0 && ops_ptr.is_null()) || initial_ptr.is_null() || out_ptr.is_null() {
         return -1;
     }
-    if size_bytes == 0 || size_bytes > 128 {
+    if size_bytes == 0 || size_bytes > 256 {
         return -2;
     }
     let (Some((op_addr, op_bytes)), Some((in_addr, in_bytes)), Some((o_addr, o_bytes))) = (
@@ -1137,10 +1139,9 @@ pub unsafe extern "C" fn vl_gf2_transpose_u64(
     if src_ptr.is_null() || dst_ptr.is_null() {
         return -1;
     }
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let len = 64 * n_words * n_words;
+    };
     let (Some((s_addr, s_bytes)), Some((d_addr, d_bytes))) = (
         valid_slice_span(src_ptr, len),
         valid_slice_span(dst_ptr as *const u64, len),
@@ -1176,10 +1177,9 @@ pub unsafe extern "C" fn vl_gf2_affine_steps_u64(
     if a_cols_ptr.is_null() || b_ptr.is_null() || x0_ptr.is_null() || out_ptr.is_null() {
         return -1;
     }
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let mat_len = 64 * n_words * n_words;
+    };
     let (
         Some((a_addr, a_bytes)),
         Some((b_addr, b_bytes)),
@@ -1214,7 +1214,7 @@ pub unsafe extern "C" fn vl_gf2_affine_steps_u64(
 ///
 /// # Safety
 ///
-/// For `1 <= n_words <= 16`, `a_cols_ptr` must be valid for `64 * n_words * n_words` aligned `u64`s,
+/// For any `n_words >= 1`, `a_cols_ptr` must be valid for `64 * n_words * n_words` aligned `u64`s,
 /// `b_ptr`, `x0_ptr`, and `out_ptr` must be valid for `n_words` aligned `u64`s, and `out_ptr`
 /// must not alias input slices.
 #[no_mangle]
@@ -1229,10 +1229,9 @@ pub unsafe extern "C" fn vl_gf2_affine_pow_u64(
     if a_cols_ptr.is_null() || b_ptr.is_null() || x0_ptr.is_null() || out_ptr.is_null() {
         return -1;
     }
-    if n_words == 0 || n_words > MAX_GF2_WORDS {
+    let Some(mat_len) = gf2_mat_u64s(n_words) else {
         return -2;
-    }
-    let mat_len = 64 * n_words * n_words;
+    };
     let (
         Some((a_addr, a_bytes)),
         Some((b_addr, b_bytes)),
@@ -2525,43 +2524,52 @@ fn read_i64_le(buf: &[u8], off: usize) -> i64 {
     ])
 }
 
-fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
-    let mut out = [0u32; 25];
+fn mat_mul_z32(dim: usize, a: &[u32], b: &[u32], out: &mut [u32]) {
+    let nn = dim * dim;
+    for slot in &mut out[..nn] {
+        *slot = 0;
+    }
     for i in 0..dim {
+        let row_a = i * dim;
         for k in 0..dim {
-            let aik = a[i * dim + k];
+            let aik = a[row_a + k];
             if aik != 0 {
+                let row_b = k * dim;
                 for j in 0..dim {
-                    out[i * dim + j] =
-                        out[i * dim + j].wrapping_add(aik.wrapping_mul(b[k * dim + j]));
+                    out[row_a + j] =
+                        out[row_a + j].wrapping_add(aik.wrapping_mul(b[row_b + j]));
                 }
             }
         }
     }
-    out
 }
 
-fn mat_pow_vec_z32(dim: usize, mat: &[u32; 25], state: &[u32; 5], steps: u64) -> [u32; 5] {
-    let mut acc = [0u32; 25];
+pub fn mat_pow_vec_z32(dim: usize, mat: &[u32], state: &[u32], steps: u64) -> Vec<u32> {
+    let nn = dim * dim;
+    let mut acc = vec![0u32; nn];
     for i in 0..dim {
         acc[i * dim + i] = 1;
     }
-    let mut cur = *mat;
+    let mut cur = mat[..nn].to_vec();
+    let mut tmp = vec![0u32; nn];
     let mut n = steps;
     while n > 0 {
         if (n & 1) == 1 {
-            acc = mat_mul_z32(dim, &cur, &acc);
+            mat_mul_z32(dim, &cur, &acc, &mut tmp);
+            acc.copy_from_slice(&tmp);
         }
         n >>= 1;
         if n > 0 {
-            cur = mat_mul_z32(dim, &cur, &cur);
+            mat_mul_z32(dim, &cur, &cur, &mut tmp);
+            cur.copy_from_slice(&tmp);
         }
     }
-    let mut out = [0u32; 5];
+    let mut out = vec![0u32; dim];
     for i in 0..dim {
         let mut s = 0u32;
+        let row_off = i * dim;
         for j in 0..dim {
-            s = s.wrapping_add(acc[i * dim + j].wrapping_mul(state[j]));
+            s = s.wrapping_add(acc[row_off + j].wrapping_mul(state[j]));
         }
         out[i] = s;
     }
@@ -2654,27 +2662,36 @@ pub fn capsule_step_binary(
             if input.len() < 68 || delta_steps < 0 {
                 return -3;
             }
-            let dim = input[64] as usize;
-            if dim == 0 || dim > 5 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+            let dim = read_u32_le(input, 64) as usize;
+            let Some(dim_sq) = dim.checked_mul(dim) else {
+                return -2;
+            };
+            let Some(expected_len) = dim
+                .checked_mul(4)
+                .and_then(|v| dim_sq.checked_mul(4).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(68))
+            else {
+                return -2;
+            };
+            if dim == 0 {
                 return -2;
             }
-            let expected_len = 68 + 4 * dim + 4 * dim * dim;
             if input.len() != expected_len {
                 return -3;
             }
-            let mut state = [0u32; 5];
-            let mut mat = [0u32; 25];
-            for (i, slot) in state.iter_mut().enumerate().take(dim) {
+            let mut state = vec![0u32; dim];
+            let mut mat = vec![0u32; dim_sq];
+            for (i, slot) in state.iter_mut().enumerate() {
                 *slot = read_u32_le(input, 68 + 4 * i);
             }
             let mat_off = 68 + 4 * dim;
-            for (i, slot) in mat.iter_mut().enumerate().take(dim * dim) {
+            for (i, slot) in mat.iter_mut().enumerate() {
                 *slot = read_u32_le(input, mat_off + 4 * i);
             }
             let next_state = mat_pow_vec_z32(dim, &mat, &state, delta_steps as u64);
             out[..expected_len].copy_from_slice(input);
             out[24..32].copy_from_slice(&new_tick.to_le_bytes());
-            for (i, &val) in next_state.iter().enumerate().take(dim) {
+            for (i, &val) in next_state.iter().enumerate() {
                 out[68 + 4 * i..68 + 4 * i + 4].copy_from_slice(&val.to_le_bytes());
             }
             *digest_out = sha256_bytes(&out[..expected_len]);
@@ -2684,23 +2701,28 @@ pub fn capsule_step_binary(
             if input.len() < 68 || delta_steps < 0 {
                 return -3;
             }
-            let n_words = input[64] as usize;
-            if n_words == 0 || n_words > 8 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+            let n_words = read_u32_le(input, 64) as usize;
+            let Some(mat_u64s) = gf2_mat_u64s(n_words) else {
                 return -2;
-            }
-            let mat_u64s = 64 * n_words * n_words;
-            let expected_len = 68 + 8 * n_words + 8 * n_words + 8 * mat_u64s;
+            };
+            let Some(expected_len) = n_words
+                .checked_mul(16)
+                .and_then(|v| mat_u64s.checked_mul(8).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(68))
+            else {
+                return -2;
+            };
             if input.len() != expected_len {
                 return -3;
             }
-            let mut x0 = [0u64; 8];
-            let mut b = [0u64; 8];
-            let mut x_out = [0u64; 8];
-            for (i, slot) in x0.iter_mut().enumerate().take(n_words) {
+            let mut x0 = vec![0u64; n_words];
+            let mut b = vec![0u64; n_words];
+            let mut x_out = vec![0u64; n_words];
+            for (i, slot) in x0.iter_mut().enumerate() {
                 *slot = read_u64_le(input, 68 + 8 * i);
             }
             let b_off = 68 + 8 * n_words;
-            for (i, slot) in b.iter_mut().enumerate().take(n_words) {
+            for (i, slot) in b.iter_mut().enumerate() {
                 *slot = read_u64_le(input, b_off + 8 * i);
             }
             let a_off = b_off + 8 * n_words;
@@ -2710,18 +2732,18 @@ pub fn capsule_step_binary(
             }
             let rc = gf2_affine_pow_col_major(
                 &a_cols,
-                &b[..n_words],
-                &x0[..n_words],
+                &b,
+                &x0,
                 n_words,
                 delta_steps as u64,
-                &mut x_out[..n_words],
+                &mut x_out,
             );
             if rc != 0 {
                 return rc;
             }
             out[..expected_len].copy_from_slice(input);
             out[24..32].copy_from_slice(&new_tick.to_le_bytes());
-            for (i, &word) in x_out.iter().enumerate().take(n_words) {
+            for (i, &word) in x_out.iter().enumerate() {
                 out[68 + 8 * i..68 + 8 * i + 8].copy_from_slice(&word.to_le_bytes());
             }
             *digest_out = sha256_bytes(&out[..expected_len]);
@@ -2731,17 +2753,21 @@ pub fn capsule_step_binary(
             if input.len() < 72 || delta_steps < 0 {
                 return -3;
             }
-            let dim = read_u16_le(input, 64) as usize;
-            let reserved = read_u16_le(input, 66);
+            let dim = read_u32_le(input, 64) as usize;
             let modulus_p = read_u32_le(input, 68);
-            if dim == 0
-                || dim > VLKC_CARLEMAN_FP_MAX_DIM
-                || reserved != 0
-                || !is_prime_u32(modulus_p)
-            {
+            if dim == 0 || !is_prime_u32(modulus_p) {
                 return -2;
             }
-            let expected_len = 72 + 4 * dim + 4 * dim * dim;
+            let Some(dim_sq) = dim.checked_mul(dim) else {
+                return -2;
+            };
+            let Some(expected_len) = dim
+                .checked_mul(4)
+                .and_then(|v| dim_sq.checked_mul(4).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(72))
+            else {
+                return -2;
+            };
             if input.len() != expected_len {
                 return -3;
             }
@@ -2754,7 +2780,7 @@ pub fn capsule_step_binary(
                 *slot = v;
             }
             let mat_off = 72 + 4 * dim;
-            let mut mat = vec![0u32; dim * dim];
+            let mut mat = vec![0u32; dim_sq];
             for (i, slot) in mat.iter_mut().enumerate() {
                 let v = read_u32_le(input, mat_off + 4 * i);
                 if v >= modulus_p {
@@ -3356,7 +3382,7 @@ pub unsafe extern "C" fn vl_stream_vision_scan(
     max_windows: usize,
     out_windows_written: *mut usize,
 ) -> i32 {
-    if window_size == 0 || dim == 0 || dim > STREAM_MAX_DIM {
+    if window_size == 0 || dim == 0 {
         return -2;
     }
     let (
@@ -3446,7 +3472,17 @@ pub unsafe extern "C" fn vl_stream_vision_scan(
     let out_surp = slice::from_raw_parts_mut(out_surprises_ptr, max_windows);
 
     let mut feats = [0.0f64; STREAM_FEATURE_COUNT];
-    let mut latent = [0.0f64; STREAM_MAX_DIM];
+    let mut stack_latent = [0.0f64; STREAM_MAX_DIM];
+    let mut heap_latent = if dim > STREAM_MAX_DIM {
+        vec![0.0f64; dim]
+    } else {
+        Vec::new()
+    };
+    let latent: &mut [f64] = if dim <= STREAM_MAX_DIM {
+        &mut stack_latent[..dim]
+    } else {
+        &mut heap_latent[..dim]
+    };
     let mut seq = meta[0];
     let mut stable_steps = meta[1];
     let mut total_bytes = meta[2];
@@ -3553,7 +3589,7 @@ pub unsafe extern "C" fn vl_active_observer_batch_f64(
     out_residuals_ptr: *mut f64,
     out_surprises_ptr: *mut f64,
 ) -> i32 {
-    if dim == 0 || dim > 4096 {
+    if dim == 0 {
         return -2;
     }
     let Some(total_elems) = n_steps.checked_mul(dim) else {
@@ -4661,5 +4697,161 @@ mod tests {
         bad_v[76..80].copy_from_slice(&257u32.to_le_bytes());
         assert_eq!(capsule_step_binary(&bad_v, 10, &mut out, &mut dg), -2);
         assert_eq!(capsule_step_binary(&cap, -1, &mut out, &mut dg), -3);
+    }
+
+    #[test]
+    fn test_stage28_unwalled_vlkc_beyond_former_ceilings() {
+        // 1. Kind 4 (gf2_affine) at n_words = 16 (1024 bits > former 512-bit / 8-word wall)
+        // Wire layout: header[64] + n_words:u32 + x0[n_words] + b[n_words] + a_cols[bits * n_words] (col-major!)
+        let n_words: usize = 16;
+        let bits = n_words * 64;
+        let cap4_len = 68 + 16 * n_words + 8 * bits * n_words;
+        let mut cap4 = vec![0u8; cap4_len];
+        cap4[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap4[4] = VLKC_VERSION;
+        cap4[5] = VLKC_KIND_GF2_AFFINE;
+        cap4[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap4[64..68].copy_from_slice(&(n_words as u32).to_le_bytes());
+        let mut state4 = vec![0u64; n_words];
+        for w in 0..n_words {
+            state4[w] = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((w + 1) as u64);
+            cap4[68 + 8 * w..68 + 8 * (w + 1)].copy_from_slice(&state4[w].to_le_bytes());
+        }
+        let b_off = 68 + 8 * n_words;
+        let mut b4 = vec![0u64; n_words];
+        b4[0] = 1u64;
+        b4[12] = 0x55AA_0001u64;
+        for w in 0..n_words {
+            cap4[b_off + 8 * w..b_off + 8 * (w + 1)].copy_from_slice(&b4[w].to_le_bytes());
+        }
+        // Column-major A: column j maps input bit j -> output bit (j+1)%bits, plus high-word taps into output bit 0
+        let a_off = b_off + 8 * n_words;
+        for col in 0..bits {
+            let dst = (col + 1) % bits;
+            let col_off = a_off + col * n_words * 8;
+            let mut col_words = vec![0u64; n_words];
+            col_words[dst / 64] |= 1u64 << (dst % 64);
+            if col == 1023 || col == 647 {
+                col_words[0] ^= 1u64;
+            }
+            for w in 0..n_words {
+                cap4[col_off + 8 * w..col_off + 8 * (w + 1)]
+                    .copy_from_slice(&col_words[w].to_le_bytes());
+            }
+        }
+        let mut out4 = vec![0u8; cap4_len];
+        let mut dg4 = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap4, 250, &mut out4, &mut dg4), cap4_len as i32);
+        // Direct column-major oracle for 250 steps: nxt = b4 ^ XOR_{col: ref4[col]=1} A[:, col]
+        let mut ref4 = state4.clone();
+        for _ in 0..250 {
+            let mut nxt = b4.clone();
+            for col in 0..bits {
+                if ((ref4[col / 64] >> (col % 64)) & 1) != 0 {
+                    let dst = (col + 1) % bits;
+                    nxt[dst / 64] ^= 1u64 << (dst % 64);
+                    if col == 1023 || col == 647 {
+                        nxt[0] ^= 1u64;
+                    }
+                }
+            }
+            ref4 = nxt;
+        }
+        for w in 0..n_words {
+            assert_eq!(read_u64_le(&out4, 68 + 8 * w), ref4[w], "gf2 1024-bit mismatch at word {w}");
+        }
+        assert_eq!(dg4, sha256_bytes(&out4));
+        // Fail-closed zero words refusal
+        let mut bad4 = cap4.clone();
+        bad4[64..68].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(capsule_step_binary(&bad4, 1, &mut out4, &mut dg4), -2);
+
+        // 2. Kind 3 (affine_z32) at dim = 16 (> former 5D wall); wire: header[64] + dim:u32 + state[dim] + mat[dim*dim]
+        let dim3: usize = 16;
+        let cap3_len = 68 + 4 * dim3 + 4 * dim3 * dim3;
+        let mut cap3 = vec![0u8; cap3_len];
+        cap3[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap3[4] = VLKC_VERSION;
+        cap3[5] = VLKC_KIND_AFFINE_Z32;
+        cap3[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap3[64..68].copy_from_slice(&(dim3 as u32).to_le_bytes());
+        let mut x3 = vec![0u32; dim3];
+        let mut a3 = vec![0u32; dim3 * dim3];
+        for i in 0..dim3 {
+            x3[i] = (i as u32).wrapping_mul(17).wrapping_add(3);
+            a3[i * dim3 + i] = 3;
+            a3[i * dim3 + ((i + 1) % dim3)] = 1;
+        }
+        for (i, &v) in x3.iter().enumerate() {
+            cap3[68 + 4 * i..68 + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        let a3_off = 68 + 4 * dim3;
+        for (i, &v) in a3.iter().enumerate() {
+            cap3[a3_off + 4 * i..a3_off + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out3 = vec![0u8; cap3_len];
+        let mut dg3 = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap3, 120, &mut out3, &mut dg3), cap3_len as i32);
+        let mut ref3 = x3.clone();
+        for _ in 0..120 {
+            let mut nxt = vec![0u32; dim3];
+            for i in 0..dim3 {
+                let mut acc = 0u32;
+                for j in 0..dim3 {
+                    acc = acc.wrapping_add(a3[i * dim3 + j].wrapping_mul(ref3[j]));
+                }
+                nxt[i] = acc;
+            }
+            ref3 = nxt;
+        }
+        for i in 0..dim3 {
+            assert_eq!(read_u32_le(&out3, 68 + 4 * i), ref3[i]);
+        }
+
+        // 3. Kind 5 (carleman_fp) at dim = 80 (> former 64D wall) over F_65521
+        let dim5: usize = 80;
+        let p5: u32 = 65521;
+        let cap5_len = 72 + 4 * dim5 + 4 * dim5 * dim5;
+        let mut cap5 = vec![0u8; cap5_len];
+        cap5[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap5[4] = VLKC_VERSION;
+        cap5[5] = VLKC_KIND_CARLEMAN_FP;
+        cap5[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap5[64..68].copy_from_slice(&(dim5 as u32).to_le_bytes());
+        cap5[68..72].copy_from_slice(&p5.to_le_bytes());
+        let mut x5 = vec![0u32; dim5];
+        let mut m5 = vec![0u32; dim5 * dim5];
+        for i in 0..dim5 {
+            x5[i] = ((i * 31 + 7) % (p5 as usize)) as u32;
+            m5[i * dim5 + i] = 2;
+            if i + 1 < dim5 {
+                m5[i * dim5 + i + 1] = 1;
+            }
+        }
+        for (i, &v) in x5.iter().enumerate() {
+            cap5[72 + 4 * i..72 + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        let m5_off = 72 + 4 * dim5;
+        for (i, &v) in m5.iter().enumerate() {
+            cap5[m5_off + 4 * i..m5_off + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out5 = vec![0u8; cap5_len];
+        let mut dg5 = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap5, 75, &mut out5, &mut dg5), cap5_len as i32);
+        let mut ref5 = x5.clone();
+        for _ in 0..75 {
+            let mut nxt = vec![0u32; dim5];
+            for i in 0..dim5 {
+                let mut acc = (2u64 * (ref5[i] as u64)) % (p5 as u64);
+                if i + 1 < dim5 {
+                    acc = (acc + (ref5[i + 1] as u64)) % (p5 as u64);
+                }
+                nxt[i] = acc as u32;
+            }
+            ref5 = nxt;
+        }
+        for i in 0..dim5 {
+            assert_eq!(read_u32_le(&out5, 72 + 4 * i), ref5[i]);
+        }
     }
 }

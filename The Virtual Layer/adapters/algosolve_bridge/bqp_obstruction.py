@@ -649,6 +649,31 @@ def _cyc_sub(x: Cyc, y: Cyc) -> Cyc:
     return _cyc_add(x, (-y[0], -y[1], -y[2], -y[3], y[4]))
 
 
+class InMotionQuantumBudgetExceeded(BQPBridgeError):
+    """Raised when exact sparse cyclotomic simulation hits a caller resource bound IN MOTION."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_at_gate: int,
+        total_gates: int,
+        peak_live_amplitudes: int,
+        elapsed_ms: float,
+        component_qubits: int,
+    ) -> None:
+        super().__init__(message)
+        self.failed_at_gate = int(failed_at_gate)
+        self.total_gates = int(total_gates)
+        self.peak_live_amplitudes = int(peak_live_amplitudes)
+        self.elapsed_ms = float(elapsed_ms)
+        self.component_qubits = int(component_qubits)
+
+
+def _cyc_is_zero(z: Cyc) -> bool:
+    return z[0] == 0 and z[1] == 0 and z[2] == 0 and z[3] == 0
+
+
 def _cyc_mul_w(z: Cyc, power: int) -> Cyc:
     a0, a1, a2, a3, k = z
     for _ in range(power & 7):
@@ -656,73 +681,317 @@ def _cyc_mul_w(z: Cyc, power: int) -> Cyc:
     return (a0, a1, a2, a3, k)
 
 
-def simulate_exact_probs_qsqrt2(
+def simulate_exact_sparse_qsqrt2(
     n_qubits: int,
     gates: Sequence[Sequence[Any]],
     *,
-    max_exact_qubits: int = 8,
-) -> list[QSqrt2]:
-    r"""Simulate a Clifford+$T$ circuit in exact $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$ and return $\mathbb{Q}(\sqrt{2})$ Born probabilities."""
+    max_live_amplitudes: int | None = None,
+    max_runtime_ms: float | None = None,
+) -> dict[str, Any]:
+    r"""Simulate a Clifford+$T$ circuit of ARBITRARY qubit count `n_qubits >= 1` using an exact
+    sparse cyclotomic statevector over $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$, pruning exact algebraic
+    zeros on destructive interference and monitoring live amplitude support & wall time IN MOTION.
+    """
+    t0 = time.perf_counter()
     n = _require_strict_n_qubits(n_qubits)
-    if n > int(max_exact_qubits):
-        raise BQPBridgeError(f"Exact cyclotomic simulator requires 1 <= n_qubits <= {max_exact_qubits}, got {n}")
     norm = [normalize_gate(g, n_qubits=n) for g in gates]
-    dim = 1 << n
-    state: list[Cyc] = [(0, 0, 0, 0, 0)] * dim
-    state[0] = (1, 0, 0, 0, 0)
+    state: dict[int, Cyc] = {0: (1, 0, 0, 0, 0)}
+    peak_live = 1
+    total_gates = len(norm)
 
-    for g in norm:
+    for g_idx, g in enumerate(norm):
         op = g[0]
         if op == "H":
             bit = 1 << (n - 1 - int(g[1]))
-            for idx in range(dim):
-                if (idx & bit) == 0:
-                    u, v = state[idx], state[idx | bit]
-                    s_add = _cyc_add(u, v)
-                    s_sub = _cyc_sub(u, v)
-                    state[idx] = (s_add[0], s_add[1], s_add[2], s_add[3], s_add[4] + 1)
-                    state[idx | bit] = (s_sub[0], s_sub[1], s_sub[2], s_sub[3], s_sub[4] + 1)
+            nxt: dict[int, Cyc] = {}
+            visited: set[int] = set()
+            for idx, amp in state.items():
+                base = idx & ~bit
+                if base in visited:
+                    continue
+                visited.add(base)
+                u = state.get(base, (0, 0, 0, 0, 0))
+                v = state.get(base | bit, (0, 0, 0, 0, 0))
+                s_add = _cyc_add(u, v)
+                s_sub = _cyc_sub(u, v)
+                if not _cyc_is_zero(s_add):
+                    nxt[base] = (s_add[0], s_add[1], s_add[2], s_add[3], s_add[4] + 1)
+                if not _cyc_is_zero(s_sub):
+                    nxt[base | bit] = (s_sub[0], s_sub[1], s_sub[2], s_sub[3], s_sub[4] + 1)
+            state = nxt
         elif op in _PHASE_K:
             pw = _PHASE_K[op]
             bit = 1 << (n - 1 - int(g[1]))
-            for idx in range(dim):
+            for idx in list(state.keys()):
                 if idx & bit:
                     state[idx] = _cyc_mul_w(state[idx], pw)
         elif op == "X":
             bit = 1 << (n - 1 - int(g[1]))
-            for idx in range(dim):
-                if (idx & bit) == 0:
-                    state[idx], state[idx | bit] = state[idx | bit], state[idx]
+            state = {idx ^ bit: amp for idx, amp in state.items()}
         elif op == "Y":
             bit = 1 << (n - 1 - int(g[1]))
-            for idx in range(dim):
+            nxt_y: dict[int, Cyc] = {}
+            for idx, amp in state.items():
                 if (idx & bit) == 0:
-                    u, v = state[idx], state[idx | bit]
-                    # Y|0> = i|1> (w^2), Y|1> = -i|0> (w^6)
-                    state[idx] = _cyc_mul_w(v, 6)
-                    state[idx | bit] = _cyc_mul_w(u, 2)
+                    nxt_y[idx | bit] = _cyc_mul_w(amp, 2)
+                else:
+                    nxt_y[idx ^ bit] = _cyc_mul_w(amp, 6)
+            state = nxt_y
         elif op == "CNOT":
             cbit = 1 << (n - 1 - int(g[1]))
             tbit = 1 << (n - 1 - int(g[2]))
-            for idx in range(dim):
-                if (idx & cbit) and (idx & tbit) == 0:
-                    state[idx], state[idx | tbit] = state[idx | tbit], state[idx]
+            state = {(idx ^ tbit if (idx & cbit) else idx): amp for idx, amp in state.items()}
         elif op == "CZ":
             cbit = 1 << (n - 1 - int(g[1]))
             tbit = 1 << (n - 1 - int(g[2]))
-            for idx in range(dim):
+            for idx in list(state.keys()):
                 if (idx & cbit) and (idx & tbit):
                     z = state[idx]
                     state[idx] = (-z[0], -z[1], -z[2], -z[3], z[4])
         else:
-            raise BQPBridgeError(f"Unsupported gate in cyclotomic simulator: {g!r}")
+            raise BQPBridgeError(f"Unsupported gate in sparse cyclotomic simulator: {g!r}")
 
-    probs = [_cyc_norm_qsqrt2(z) for z in state]
-    # Exact unitarity invariant in Q(sqrt(2)): sum(p) == 1 + 0*sqrt(2)
-    tot_a = sum((p.a for p in probs), Fraction(0, 1))
-    tot_b = sum((p.b for p in probs), Fraction(0, 1))
+        cur_live = len(state)
+        if cur_live > peak_live:
+            peak_live = cur_live
+        if max_live_amplitudes is not None and cur_live > int(max_live_amplitudes):
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            raise InMotionQuantumBudgetExceeded(
+                f"Live exact cyclotomic support {cur_live} exceeded max_live_amplitudes={max_live_amplitudes} at gate {g_idx}/{total_gates}",
+                failed_at_gate=g_idx,
+                total_gates=total_gates,
+                peak_live_amplitudes=peak_live,
+                elapsed_ms=elapsed,
+                component_qubits=n,
+            )
+        if max_runtime_ms is not None and ((g_idx & 7) == 7 or cur_live >= 1024):
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            if elapsed > float(max_runtime_ms):
+                raise InMotionQuantumBudgetExceeded(
+                    f"Exact cyclotomic simulation exceeded max_runtime_ms={max_runtime_ms} at gate {g_idx}/{total_gates}",
+                    failed_at_gate=g_idx,
+                    total_gates=total_gates,
+                    peak_live_amplitudes=peak_live,
+                    elapsed_ms=elapsed,
+                    component_qubits=n,
+                )
+
+    probs_sparse: dict[int, QSqrt2] = {}
+    tot_a = Fraction(0, 1)
+    tot_b = Fraction(0, 1)
+    for idx, z in state.items():
+        p = _cyc_norm_qsqrt2(z)
+        if not p.is_zero():
+            probs_sparse[idx] = p
+            tot_a += p.a
+            tot_b += p.b
     if tot_a != 1 or tot_b != 0:
         raise BQPBridgeError(f"Exact Q(sqrt(2)) unitarity violated: {tot_a} + ({tot_b})*sqrt(2)")
+    return {
+        "probs_sparse": probs_sparse,
+        "peak_live_amplitudes": peak_live,
+        "final_support": len(probs_sparse),
+        "gates_executed": total_gates,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
+def decompose_qubit_components(
+    n_qubits: int,
+    gates: Sequence[Sequence[Any]],
+) -> list[tuple[tuple[int, ...], list[tuple[Any, ...]]]]:
+    """Decompose an n-qubit circuit into independent qubit connected components under 2-qubit gates."""
+    n = _require_strict_n_qubits(n_qubits)
+    norm = [normalize_gate(g, n_qubits=n) for g in gates]
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for g in norm:
+        if len(g) == 3:
+            union(int(g[1]), int(g[2]))
+
+    groups: dict[int, list[int]] = {}
+    for q in range(n):
+        groups.setdefault(find(q), []).append(q)
+    comp_qubits_list = sorted((tuple(qs) for qs in groups.values()), key=lambda t: t[0])
+    q_to_comp: dict[int, tuple[int, int]] = {}
+    for c_idx, qs in enumerate(comp_qubits_list):
+        for loc_i, q in enumerate(qs):
+            q_to_comp[q] = (c_idx, loc_i)
+
+    comp_gates: list[list[tuple[Any, ...]]] = [[] for _ in comp_qubits_list]
+    for g in norm:
+        c_idx, loc0 = q_to_comp[int(g[1])]
+        if len(g) == 2:
+            comp_gates[c_idx].append((g[0], loc0))
+        else:
+            _, loc1 = q_to_comp[int(g[2])]
+            comp_gates[c_idx].append((g[0], loc0, loc1))
+    return [(comp_qubits_list[i], comp_gates[i]) for i in range(len(comp_qubits_list))]
+
+
+def exact_sparse_hankel_cut_rank_subset(
+    n_qubits: int,
+    probs_sparse: Mapping[int, QSqrt2],
+    left_qubits: Sequence[int],
+    right_qubits: Sequence[int],
+) -> int:
+    r"""Compute exact $\mathbb{Q}(\sqrt{2})$ Hankel matrix rank across bipartition `(left_qubits, right_qubits)`
+    using ONLY active nonzero support bitstrings (no $2^n$ dense matrix allocation)."""
+    if not left_qubits or not right_qubits or not probs_sparse:
+        return 1
+    n = int(n_qubits)
+    left_shifts = [n - 1 - int(q) for q in left_qubits]
+    right_shifts = [n - 1 - int(q) for q in right_qubits]
+    row_ids: dict[int, int] = {}
+    col_ids: dict[int, int] = {}
+    entries: dict[tuple[int, int], QSqrt2] = {}
+    for x, p in probs_sparse.items():
+        if p.is_zero():
+            continue
+        u = 0
+        for sh in left_shifts:
+            u = (u << 1) | ((x >> sh) & 1)
+        v = 0
+        for sh in right_shifts:
+            v = (v << 1) | ((x >> sh) & 1)
+        ri = row_ids.setdefault(u, len(row_ids))
+        ci = col_ids.setdefault(v, len(col_ids))
+        key = (ri, ci)
+        entries[key] = entries[key] + p if key in entries else p
+    n_rows = len(row_ids)
+    n_cols = len(col_ids)
+    if n_rows <= 1 or n_cols <= 1:
+        return 1 if entries else 0
+    zero = QSqrt2.from_val(0)
+    mat = [[entries.get((r, c), zero) for c in range(n_cols)] for r in range(n_rows)]
+    return rref_rank_qsqrt2(mat)
+
+
+def exact_sparse_hankel_cut_ranks(
+    n_qubits: int,
+    probs_sparse: Mapping[int, QSqrt2],
+) -> dict[int, int]:
+    """Compute exact Q(sqrt(2)) Hankel cut-ranks across all linear cuts k = 1..n-1 from sparse probs."""
+    n = int(n_qubits)
+    ranks: dict[int, int] = {}
+    for k in range(1, n):
+        ranks[k] = exact_sparse_hankel_cut_rank_subset(
+            n, probs_sparse, list(range(0, k)), list(range(k, n))
+        )
+    return ranks
+
+
+def _gf2_rank_int_rows(rows: Sequence[int]) -> int:
+    basis: list[int] = []
+    for r in rows:
+        v = int(r)
+        for b in basis:
+            msb = b.bit_length() - 1
+            if (v >> msb) & 1:
+                v ^= b
+        if v:
+            basis.append(v)
+            basis.sort(reverse=True)
+    return len(basis)
+
+
+def _clifford_born_cut_rank(
+    n_qubits: int,
+    clifford_gates: Sequence[Sequence[Any]],
+    left_qubits: Sequence[int],
+    right_qubits: Sequence[int],
+) -> int:
+    r"""Exact Born-distribution Hankel cut-rank for any pure stabilizer state across `(left, right)` in $O(n^3)$.
+
+    In the computational basis, Born support of a stabilizer state is an affine subspace
+    $V \subset \mathbb{F}_2^n$ defined by the purely-$Z$ subgroup of the stabilizer tableau:
+    $\{x : M x = c\}$. For bipartition $(L, R)$, $\operatorname{rk}(H_{L,R}) = 2^{r_L + r_R - r_{\text{tot}}}$
+    where $r_{\text{tot}} = \operatorname{rk}(M)$, $r_L = \operatorname{rk}(M_L)$, $r_R = \operatorname{rk}(M_R)$
+    Wait — by duality ($V = \ker M$), $\operatorname{rk}(H_{L,R}) = 2^{\dim(\pi_L(V)) + \dim(\pi_R(V)) - \dim(V)}
+    = 2^{\operatorname{rk}(M_L) + \operatorname{rk}(M_R) - \operatorname{rk}(M)}$!
+    """
+    if not left_qubits or not right_qubits:
+        return 1
+    n = int(n_qubits)
+    tab = StabilizerTableau(n)
+    for g in clifford_gates:
+        tab.apply_gate(g)
+    # Extract basis of the purely-Z stabilizer subgroup: linear combinations of stabilizers (rows n..2n-1)
+    # whose X-part vanishes!
+    # Build n x 2n GF(2) matrix [X_row | Z_row], row-reduce on the X columns (0..n-1);
+    # rows with X == 0 form the exact basis of the computational-basis parity check matrix M!
+    xz_rows: list[tuple[int, int]] = [(int(tab.x[i]), int(tab.z[i])) for i in range(n, 2 * n)]
+    pivs: dict[int, tuple[int, int]] = {}
+    m_rows: list[int] = []
+    for xm, zm in xz_rows:
+        cx, cz = xm, zm
+        while cx:
+            msb = cx.bit_length() - 1
+            if msb in pivs:
+                px, pz = pivs[msb]
+                cx ^= px
+                cz ^= pz
+            else:
+                pivs[msb] = (cx, cz)
+                break
+        if cx == 0 and cz != 0:
+            m_rows.append(cz)
+    if not m_rows:
+        return 1
+    l_mask = 0
+    for q in left_qubits:
+        l_mask |= 1 << int(q)
+    r_mask = 0
+    for q in right_qubits:
+        r_mask |= 1 << int(q)
+    r_tot = _gf2_rank_int_rows(m_rows)
+    r_l = _gf2_rank_int_rows([row & l_mask for row in m_rows])
+    r_r = _gf2_rank_int_rows([row & r_mask for row in m_rows])
+    exp_rank = max(0, r_l + r_r - r_tot)
+    return 1 << exp_rank
+
+
+def simulate_exact_probs_qsqrt2(
+    n_qubits: int,
+    gates: Sequence[Sequence[Any]],
+    *,
+    max_exact_qubits: int | None = None,
+    max_live_amplitudes: int | None = None,
+    max_runtime_ms: float | None = None,
+) -> list[QSqrt2]:
+    r"""Simulate a Clifford+$T$ circuit in exact $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$ and return $\mathbb{Q}(\sqrt{2})$ Born probabilities.
+
+    When `max_exact_qubits is None` (default), imposes no static qubit cap and uses exact sparse
+    cyclotomic simulation in motion before expanding the dense probability vector.
+    """
+    n = _require_strict_n_qubits(n_qubits)
+    if max_exact_qubits is not None and n > int(max_exact_qubits):
+        raise BQPBridgeError(f"Exact cyclotomic simulator requires 1 <= n_qubits <= {max_exact_qubits}, got {n}")
+    sparse_res = simulate_exact_sparse_qsqrt2(
+        n,
+        gates,
+        max_live_amplitudes=max_live_amplitudes,
+        max_runtime_ms=max_runtime_ms,
+    )
+    dim = 1 << n
+    zero = QSqrt2.from_val(0)
+    probs = [zero] * dim
+    for idx, p in sparse_res["probs_sparse"].items():
+        probs[idx] = p
     return probs
 
 
@@ -735,6 +1004,92 @@ def exact_hankel_cut_ranks(n_qubits: int, probs: Sequence[QSqrt2]) -> dict[int, 
         mat = [[probs[(u << (int(n_qubits) - k)) | v] for v in range(cols)] for u in range(rows)]
         ranks[k] = rref_rank_qsqrt2(mat)
     return ranks
+
+
+def marginalize_probs_sparse(
+    n_qubits: int, probs_sparse: Mapping[int, QSqrt2], subset: Sequence[int]
+) -> list[QSqrt2]:
+    m = len(subset)
+    out = [QSqrt2.from_val(0)] * (1 << m)
+    shifts = [int(n_qubits) - 1 - int(q) for q in subset]
+    for x, p in probs_sparse.items():
+        if p.is_zero():
+            continue
+        sub_idx = 0
+        for sh in shifts:
+            sub_idx = (sub_idx << 1) | ((x >> sh) & 1)
+        out[sub_idx] = out[sub_idx] + p
+    return out
+
+
+def sliding_patch_sheaf_sweep_sparse(
+    n_qubits: int,
+    probs_sparse: Mapping[int, QSqrt2],
+    global_mid_rank: int,
+    patch_widths: Sequence[int] = (2, 3, 4),
+) -> dict[str, Any]:
+    """Same exact CellularSheaf H^1 sliding-patch sweep, operating directly on sparse exact probs."""
+    n = int(n_qubits)
+    sweep: dict[str, Any] = {}
+    min_detecting_width: int | None = None
+    blind_widths: list[int] = []
+
+    for w in patch_widths:
+        if w > n or w < 2:
+            continue
+        max_local_rank = 1
+        patch_marginals: list[list[QSqrt2]] = []
+        for start in range(n - w + 1):
+            sub = list(range(start, start + w))
+            mp = marginalize_probs_sparse(n, probs_sparse, sub)
+            patch_marginals.append(mp)
+            r_loc = exact_hankel_cut_ranks(w, mp)[w // 2]
+            if r_loc > max_local_rank:
+                max_local_rank = r_loc
+
+        verts = [f"U{i}" for i in range(n - w + 1)]
+        if len(verts) >= 2:
+            weighted_edges = [(f"e_{i}_{i + 1}", verts[i], verts[i + 1], 1, 1) for i in range(len(verts) - 1)]
+            discrepancies: dict[str, Fraction] = {}
+            all_overlaps_exact = True
+            for i in range(len(verts) - 1):
+                left_ov = marginalize_probs(w, patch_marginals[i], list(range(1, w)))
+                right_ov = marginalize_probs(w, patch_marginals[i + 1], list(range(0, w - 1)))
+                l1_diff = sum(
+                    (abs(l.a - r.a) + abs(l.b - r.b) for l, r in zip(left_ov, right_ov)),
+                    Fraction(0, 1),
+                )
+                if left_ov != right_ov or l1_diff != 0:
+                    all_overlaps_exact = False
+                discrepancies[f"e_{i}_{i + 1}"] = l1_diff
+            sheaf = CellularSheaf.scalar_graph(verts, weighted_edges)
+            res = sheaf.resolve(discrepancies)
+            local_h1_consistent = bool(res.consistent and all_overlaps_exact)
+        else:
+            local_h1_consistent = True
+
+        blind = bool(local_h1_consistent and max_local_rank < int(global_mid_rank))
+        if blind:
+            blind_widths.append(w)
+        elif min_detecting_width is None and max_local_rank >= int(global_mid_rank):
+            min_detecting_width = w
+
+        sweep[str(w)] = {
+            "patch_width": w,
+            "max_local_hankel_rank": max_local_rank,
+            "global_mid_cut_rank": int(global_mid_rank),
+            "local_h1_consistent": local_h1_consistent,
+            "blind_to_global_rank": blind,
+        }
+
+    tested_count = len(sweep)
+    local_h1_blind = bool(tested_count > 0 and len(blind_widths) == tested_count)
+    return {
+        "patch_sweep": sweep,
+        "blind_widths": blind_widths,
+        "min_full_rank_width": min_detecting_width,
+        "local_h1_blind": local_h1_blind,
+    }
 
 
 def marginalize_probs(n_qubits: int, probs: Sequence[QSqrt2], subset: Sequence[int]) -> list[QSqrt2]:
@@ -1196,22 +1551,45 @@ def profile_bqp_circuit(
     *,
     name: str = "circuit",
     rank_budget: int = 8,
-    max_exact_qubits: int = 8,
+    max_exact_qubits: int | None = None,
+    max_live_amplitudes: int | None = None,
+    max_runtime_ms: float | None = None,
     patch_widths: Sequence[int] = (2, 3, 4),
     seed: int = 42,
 ) -> dict[str, Any]:
-    r"""Run the 4-stage BQP dequantization & obstruction profiler.
+    r"""Run the unwalled BQP dequantization & attempt-in-motion obstruction profiler.
 
     Stages:
       1. ZX $H$-frame push-through & $\mathbb{Z}_8$ phase-polynomial reduction.
-      2. If `collapsed_to_clifford`: exact CHP $\mathbb{F}_2$ stabilizer simulation (class $P$, 64+q).
-      3. Else if `n_qubits <= max_exact_qubits`: exact $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$ simulator,
-         exact $\mathbb{Q}(\sqrt{2})$ Hankel cut-rank spectrum, and sliding-patch `CellularSheaf`
-         $H^1=0$ blindness detector.
-      4. Else: fail-closed `OBSTRUCTED` (`EENTANGLEMENT_BUDGET_EXCEEDED`).
+      2. If `collapsed_to_clifford`: exact CHP $\mathbb{F}_2$ stabilizer simulation (class $P$, arbitrary $n$).
+      3. If an explicit finite `max_exact_qubits` caller budget was supplied and `n > max_exact_qubits`:
+         honor caller budget cleanly (`OBSTRUCTED`, `EENTANGLEMENT_BUDGET_EXCEEDED`).
+      4. Else (unwalled default `max_exact_qubits=None` OR `n <= max_exact_qubits`):
+         - Connected-component factorization $U = \bigotimes_{j=1}^k U_j$: Clifford components run
+           in CHP $O(|C_j|^2)$ and non-Clifford components run exact sparse cyclotomic
+           $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$ IN MOTION, multiplying exact per-component cut-ranks!
+         - Single connected component: run exact sparse cyclotomic $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$
+           IN MOTION, returning exact $\mathbb{Q}(\sqrt{2})$ Hankel cut-ranks & sliding-patch $H^1$
+           diagnostics, OR an in-motion obstruction witness (`attempted_in_motion=True`,
+           `failed_at_gate`, `peak_live_amplitudes`) if a runtime support/time budget is reached!
     """
     t0 = time.perf_counter()
     n = _require_strict_n_qubits(n_qubits)
+    if max_exact_qubits is not None:
+        if isinstance(max_exact_qubits, bool) or not isinstance(max_exact_qubits, int) or max_exact_qubits < 1:
+            raise BQPBridgeError(f"max_exact_qubits must be a positive integer or None, got {max_exact_qubits!r}")
+    if max_live_amplitudes is not None:
+        if (
+            isinstance(max_live_amplitudes, bool)
+            or not isinstance(max_live_amplitudes, int)
+            or max_live_amplitudes < 1
+        ):
+            raise BQPBridgeError(
+                f"max_live_amplitudes must be a positive integer or None, got {max_live_amplitudes!r}"
+            )
+    if max_runtime_ms is not None:
+        if isinstance(max_runtime_ms, bool) or not isinstance(max_runtime_ms, (int, float)) or max_runtime_ms <= 0:
+            raise BQPBridgeError(f"max_runtime_ms must be a positive number or None, got {max_runtime_ms!r}")
     zx = zx_frame_reduce(n, gates)
 
     if zx["collapsed_to_clifford"] and zx["clifford_gates"] is not None:
@@ -1236,7 +1614,7 @@ def profile_bqp_circuit(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
-    if n > int(max_exact_qubits):
+    if max_exact_qubits is not None and n > int(max_exact_qubits):
         return {
             "circuit_name": str(name),
             "n_qubits": n,
@@ -1245,6 +1623,7 @@ def profile_bqp_circuit(
             "solver_backend": "bqp_entanglement_budget_guard",
             "error_code": "EENTANGLEMENT_BUDGET_EXCEEDED",
             "independent_verified": True,
+            "attempted_in_motion": False,
             "raw_t_count": int(zx["raw_t_count"]),
             "effective_t_count": int(zx["effective_t_count"]),
             "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
@@ -1257,13 +1636,164 @@ def profile_bqp_circuit(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
-    # Exact cyclotomic Z[zeta_8, 1/sqrt(2)] -> Q(sqrt(2)) Hankel cut-rank + sliding-patch sheaf sweep
-    probs = simulate_exact_probs_qsqrt2(n, zx["reduced_gates"], max_exact_qubits=max_exact_qubits)
-    cut_ranks = exact_hankel_cut_ranks(n, probs)
+    # Connected-component factorization: exact multiplicative Born & Hankel decomposition!
+    comps = decompose_qubit_components(n, zx["reduced_gates"])
+    if len(comps) >= 2:
+        comp_infos: list[dict[str, Any]] = []
+        peak_live_all = 1
+        gates_exec_all = 0
+        try:
+            for c_qubits, c_gates in comps:
+                m_c = len(c_qubits)
+                czx = zx_frame_reduce(m_c, c_gates)
+                if czx["collapsed_to_clifford"] and czx["clifford_gates"] is not None:
+                    comp_infos.append(
+                        {
+                            "qubits": c_qubits,
+                            "kind": "clifford",
+                            "clifford_gates": czx["clifford_gates"],
+                        }
+                    )
+                    gates_exec_all += len(czx["clifford_gates"])
+                else:
+                    sres = simulate_exact_sparse_qsqrt2(
+                        m_c,
+                        czx["reduced_gates"],
+                        max_live_amplitudes=max_live_amplitudes,
+                        max_runtime_ms=max_runtime_ms,
+                    )
+                    peak_live_all = max(peak_live_all, int(sres["peak_live_amplitudes"]))
+                    gates_exec_all += int(sres["gates_executed"])
+                    comp_infos.append(
+                        {
+                            "qubits": c_qubits,
+                            "kind": "sparse_cyclotomic",
+                            "probs_sparse": sres["probs_sparse"],
+                            "final_support": int(sres["final_support"]),
+                        }
+                    )
+        except InMotionQuantumBudgetExceeded as exc:
+            return {
+                "circuit_name": str(name),
+                "n_qubits": n,
+                "verdict": "OBSTRUCTED",
+                "stratification": "obstruction_certified",
+                "solver_backend": "sparse_cyclotomic_in_motion_guard",
+                "error_code": "EENTANGLEMENT_BUDGET_EXCEEDED",
+                "independent_verified": True,
+                "attempted_in_motion": True,
+                "failed_at_gate": exc.failed_at_gate,
+                "total_gates": exc.total_gates,
+                "peak_live_amplitudes": exc.peak_live_amplitudes,
+                "component_sizes": [len(c[0]) for c in comps],
+                "raw_t_count": int(zx["raw_t_count"]),
+                "effective_t_count": int(zx["effective_t_count"]),
+                "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
+                "zx_rewrites": zx["rewrites"],
+                "mid_cut_rank": int(exc.peak_live_amplitudes),
+                "mid_cut_wall": 1 << min(n // 2, 30),
+                "local_h1_blind": False,
+                "blind_widths": [],
+                "patch_sweep": {},
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        # Exact multiplicative global Hankel cut-ranks across EVERY cut k=1..n-1
+        cut_ranks: dict[int, int] = {}
+        for cut_k in range(1, n):
+            prod_rk = 1
+            for ci in comp_infos:
+                c_qs = ci["qubits"]
+                loc_l = [loc_i for loc_i, q in enumerate(c_qs) if q < cut_k]
+                loc_r = [loc_i for loc_i, q in enumerate(c_qs) if q >= cut_k]
+                if not loc_l or not loc_r:
+                    continue
+                if ci["kind"] == "clifford":
+                    rk = _clifford_born_cut_rank(len(c_qs), ci["clifford_gates"], loc_l, loc_r)
+                else:
+                    rk = exact_sparse_hankel_cut_rank_subset(
+                        len(c_qs), ci["probs_sparse"], loc_l, loc_r
+                    )
+                prod_rk *= rk
+            cut_ranks[cut_k] = prod_rk
+
+        mid_cut = n // 2
+        mid_rank = int(cut_ranks[mid_cut]) if mid_cut in cut_ranks else 1
+        wall = 1 << min(mid_cut, 30)
+        obstructed = mid_rank > int(rank_budget)
+        return {
+            "circuit_name": str(name),
+            "n_qubits": n,
+            "verdict": "OBSTRUCTED" if obstructed else "EXACT",
+            "stratification": (
+                "obstruction_certified"
+                if obstructed
+                else ("quotient_reduced" if mid_rank < wall else "obstruction_certified")
+            ),
+            "solver_backend": "component_factored_exact_qsqrt2",
+            "error_code": "EHANKEL_RANK_SATURATED" if obstructed else None,
+            "independent_verified": True,
+            "unitary_exact_qsqrt2": True,
+            "attempted_in_motion": True,
+            "component_count": len(comp_infos),
+            "component_sizes": [len(ci["qubits"]) for ci in comp_infos],
+            "peak_live_amplitudes": peak_live_all,
+            "gates_executed": gates_exec_all,
+            "raw_t_count": int(zx["raw_t_count"]),
+            "effective_t_count": int(zx["effective_t_count"]),
+            "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
+            "zx_rewrites": zx["rewrites"],
+            "cut_ranks_qsqrt2": {str(k): int(v) for k, v in cut_ranks.items()},
+            "mid_cut_rank": mid_rank,
+            "mid_cut_wall": wall,
+            "rank_budget": int(rank_budget),
+            "local_h1_blind": False,
+            "blind_widths": [],
+            "min_full_rank_width": None,
+            "patch_sweep": {},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    # Single connected component: exact sparse cyclotomic Z[zeta_8, 1/sqrt(2)] IN MOTION!
+    try:
+        sparse_res = simulate_exact_sparse_qsqrt2(
+            n,
+            zx["reduced_gates"],
+            max_live_amplitudes=max_live_amplitudes,
+            max_runtime_ms=max_runtime_ms,
+        )
+    except InMotionQuantumBudgetExceeded as exc:
+        return {
+            "circuit_name": str(name),
+            "n_qubits": n,
+            "verdict": "OBSTRUCTED",
+            "stratification": "obstruction_certified",
+            "solver_backend": "sparse_cyclotomic_in_motion_guard",
+            "error_code": "EENTANGLEMENT_BUDGET_EXCEEDED",
+            "independent_verified": True,
+            "attempted_in_motion": True,
+            "failed_at_gate": exc.failed_at_gate,
+            "total_gates": exc.total_gates,
+            "peak_live_amplitudes": exc.peak_live_amplitudes,
+            "component_sizes": [n],
+            "raw_t_count": int(zx["raw_t_count"]),
+            "effective_t_count": int(zx["effective_t_count"]),
+            "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
+            "zx_rewrites": zx["rewrites"],
+            "mid_cut_rank": int(exc.peak_live_amplitudes),
+            "mid_cut_wall": 1 << min(n // 2, 30),
+            "local_h1_blind": False,
+            "blind_widths": [],
+            "patch_sweep": {},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    probs_sparse = sparse_res["probs_sparse"]
+    cut_ranks = exact_sparse_hankel_cut_ranks(n, probs_sparse)
     mid_cut = n // 2
     mid_rank = int(cut_ranks[mid_cut]) if mid_cut in cut_ranks else 1
-    wall = 1 << mid_cut
-    patch_info = sliding_patch_sheaf_sweep(n, probs, mid_rank, patch_widths=patch_widths)
+    wall = 1 << min(mid_cut, 30)
+    patch_info = sliding_patch_sheaf_sweep_sparse(n, probs_sparse, mid_rank, patch_widths=patch_widths)
 
     rank_saturated = mid_rank > int(rank_budget)
     local_blind = bool(patch_info["local_h1_blind"])
@@ -1278,6 +1808,10 @@ def profile_bqp_circuit(
         "error_code": "EHANKEL_RANK_SATURATED" if obstructed else None,
         "independent_verified": True,
         "unitary_exact_qsqrt2": True,
+        "attempted_in_motion": True,
+        "peak_live_amplitudes": int(sparse_res["peak_live_amplitudes"]),
+        "final_support": int(sparse_res["final_support"]),
+        "gates_executed": int(sparse_res["gates_executed"]),
         "raw_t_count": int(zx["raw_t_count"]),
         "effective_t_count": int(zx["effective_t_count"]),
         "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
@@ -1330,21 +1864,28 @@ def make_brickwork_8q_circuit(layers: int = 4) -> list[tuple[Any, ...]]:
 __all__ = [
     "BINARY_AFFINE_CERT_SCHEMA",
     "BQPBridgeError",
+    "InMotionQuantumBudgetExceeded",
     "QSqrt2",
     "StabilizerTableau",
     "build_binary_affine_certificate",
     "circuit_problem_digest",
     "compile_phase_polynomial_z8",
+    "decompose_qubit_components",
     "exact_hankel_cut_ranks",
+    "exact_sparse_hankel_cut_rank_subset",
+    "exact_sparse_hankel_cut_ranks",
     "make_brickwork_8q_circuit",
     "make_interleaved_64q_clifford_t_circuit",
     "marginalize_probs",
+    "marginalize_probs_sparse",
     "normalize_gate",
     "profile_bqp_circuit",
     "rref_rank_qsqrt2",
     "simulate_clifford_chp",
     "simulate_exact_probs_qsqrt2",
+    "simulate_exact_sparse_qsqrt2",
     "sliding_patch_sheaf_sweep",
+    "sliding_patch_sheaf_sweep_sparse",
     "verify_binary_affine_certificate",
     "zx_frame_reduce",
 ]

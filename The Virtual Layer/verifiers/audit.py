@@ -974,8 +974,8 @@ def audit_koopman_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if bundle.get("bundle_digest") != exp_dg:
         raise AuditError("Koopman bundle_digest mismatch.")
     width = int(bundle["width"])
-    if not (2 <= width <= 128):
-        raise AuditError("Koopman width must be in 2..128.")
+    if type(width) is not int or width < 2:
+        raise AuditError("Koopman width must be >= 2.")
     basis = [_parse_canonical_anf(poly, width) for poly in bundle["basis_anf"]]
     operators = [
         [_parse_canonical_anf(row, width) for row in op]
@@ -1861,7 +1861,7 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
         req_s = {"values"} if substrate == "affine_z32" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "values"}
         if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"dim", "matrix"}):
             raise AuditError(f"Malformed {substrate} capsule state/law.")
-        dim = _req_i(law["dim"], "law.dim", 1, 5)
+        dim = _req_i(law["dim"], "law.dim", 1)
         vals = st["values"]
         mat = law["matrix"]
         if not isinstance(vals, list) or len(vals) != dim:
@@ -1896,7 +1896,7 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
         req_s = {"words_dec"} if substrate == "gf2_affine" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "words_dec"}
         if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"a_cols_hex", "b_words_dec", "n_words"}):
             raise AuditError(f"Malformed {substrate} capsule state/law.")
-        nw = _req_i(law["n_words"], "law.n_words", 1, 8)
+        nw = _req_i(law["n_words"], "law.n_words", 1)
         words = st["words_dec"]
         bw = law["b_words_dec"]
         if not isinstance(words, list) or len(words) != nw or not isinstance(bw, list) or len(bw) != nw:
@@ -1918,7 +1918,7 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
             _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
             _req_i(st["trips_remaining"], "state.trips_remaining", 0)
             rids = st["reg_ids"]
-            if not isinstance(rids, list) or not (1 <= len(rids) <= 4):
+            if not isinstance(rids, list) or not (1 <= len(rids) <= 31):
                 raise AuditError("rv32_block_gf2 reg_ids invalid.")
             if len(rids) * 32 > 64 * nw:
                 raise AuditError("rv32_block_gf2 reg_ids exceed 64 * n_words bits.")
@@ -1931,7 +1931,7 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
     elif substrate == "carleman_fp":
         if not _has_exact_keys(st, {"values"}) or not _has_exact_keys(law, {"dim", "matrix", "modulus_p"}):
             raise AuditError("Malformed carleman_fp capsule state/law.")
-        dim = _req_i(law["dim"], "law.dim", 1, 64)
+        dim = _req_i(law["dim"], "law.dim", 1)
         mod_p = _req_i(law["modulus_p"], "law.modulus_p", 2, 0x7FFF_FFFF)
         if not _is_prime_int(mod_p):
             raise AuditError("carleman_fp law.modulus_p must be prime.")
@@ -1963,7 +1963,7 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
         _require_sha256_hex(st["window_digest"], "state.window_digest")
         if type(law["stream_id"]) is not str or not law["stream_id"].strip():
             raise AuditError("Invalid stream_observer stream_id.")
-        _req_i(law["dimension"], "law.dimension", 1, 1024)
+        _req_i(law["dimension"], "law.dimension", 1)
         _req_i(law["window_size"], "law.window_size", 1)
         ins_c = _req_i(law["inspect_count"], "law.inspect_count", 0)
         law_h = _req_i(law["law_hits"], "law.law_hits", 0)
@@ -3829,10 +3829,10 @@ def audit_factored_koopman_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     parity_ok = bundle.get("parity_verified")
     if type(parity_ok) is not bool or parity_ok is not admitted:
         raise AuditError("FactoredKoopmanReceipt parity_verified must match admitted.")
-    _req_stage11_int(bundle["state_width"], "state_width", lo=2, hi=128)
-    max_dim = _req_stage11_int(bundle["max_capsule_dim"], "max_capsule_dim", lo=1, hi=512)
+    _req_stage11_int(bundle["state_width"], "state_width", lo=2)
+    max_dim = _req_stage11_int(bundle["max_capsule_dim"], "max_capsule_dim", lo=1)
     _req_stage11_int(bundle["horizon_steps"], "horizon_steps", lo=0)
-    f_count = _req_stage11_int(bundle["factor_count"], "factor_count", lo=0, hi=32)
+    f_count = _req_stage11_int(bundle["factor_count"], "factor_count", lo=0)
     tot_dim = _req_stage11_int(bundle["total_factored_dim"], "total_factored_dim", lo=0)
     f_dims = bundle["factor_dims"]
     if not isinstance(f_dims, list) or len(f_dims) != f_count:
@@ -3935,8 +3935,8 @@ def audit_carleman_fp_capsule_receipt(bundle: Mapping[str, Any]) -> dict[str, An
     mod_p = _req_stage11_int(bundle["modulus_p"], "modulus_p", lo=3, hi=0x7FFF_FFFF)
     if not _is_prime_int(mod_p):
         raise AuditError("CarlemanFpCapsuleReceipt modulus_p must be an odd prime.")
-    cdim = _req_stage11_int(bundle["carleman_dim"], "carleman_dim", lo=0, hi=64)
-    deg = _req_stage11_int(bundle["degree"], "degree", lo=0, hi=16)
+    cdim = _req_stage11_int(bundle["carleman_dim"], "carleman_dim", lo=0)
+    deg = _req_stage11_int(bundle["degree"], "degree", lo=0)
     _req_stage11_int(bundle["horizon_steps"], "horizon_steps", lo=0)
     dmethod = bundle["discovery_method"]
     if dmethod not in ("observed_unique_fit", "declared_polynomial", "refused"):
@@ -6255,7 +6255,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         {**cfp_body, "predicted_state": [257, 0]},
         {**cfp_body, "interpreters_verified": ["python", "rust"], "three_way_parity_verified": True},
         {**cfp_body, "variety_verified": False},
-        {**cfp_body, "carleman_dim": 65},
+        {**cfp_body, "carleman_dim": 0},
     ):
         bad_cfp = {**bad_cfp_body, "receipt_digest": domain_digest("vl.carleman-fp-capsule.v1", bad_cfp_body)}
         try:

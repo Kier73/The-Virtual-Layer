@@ -23,15 +23,165 @@ const SHA256_K: [u32; 64] = [
 static mut SCRATCH_IN: [u8; 65536] = [0u8; 65536];
 static mut SCRATCH_OUT: [u8; 64] = [0u8; 64];
 static mut SCRATCH_CAPSULE_OUT: [u8; 65536] = [0u8; 65536];
-static mut GF2_CUR_A: [u64; 4096] = [0u64; 4096];
-static mut GF2_NXT_A: [u64; 4096] = [0u64; 4096];
-static mut FP_CUR_M: [u32; 4096] = [0u32; 4096];
-static mut FP_ACC_M: [u32; 4096] = [0u32; 4096];
-static mut FP_TMP_M: [u32; 4096] = [0u32; 4096];
 static mut SHA_STATE_H: [u32; 8] = [0u32; 8];
 static mut SHA_STATE_BUF: [u8; 64] = [0u8; 64];
 static mut SHA_STATE_BUF_LEN: usize = 0;
 static mut SHA_STATE_TOTAL_BYTES: u64 = 0;
+
+// Stage 28 Zero-Import Dynamic Linear-Memory Bump Arena (arbitrary VLKC widths/dimensions)
+#[cfg(target_arch = "wasm32")]
+static mut ARENA_BASE: usize = 0;
+#[cfg(target_arch = "wasm32")]
+static mut ARENA_CUR: usize = 0;
+#[cfg(target_arch = "wasm32")]
+static mut ARENA_END: usize = 0;
+
+#[cfg(not(target_arch = "wasm32"))]
+static mut HOST_ARENA_CHUNKS: Option<std::vec::Vec<std::boxed::Box<[u64]>>> = None;
+
+/// Allocate `byte_len` 8-byte-aligned bytes in the zero-import dynamic arena, growing
+/// WebAssembly linear memory via `memory.grow` on demand (zero host imports!).
+/// Returns null (`0`) on overflow or host OOM.
+///
+/// # Safety
+///
+/// Single-threaded WebAssembly execution; host callers must re-read `memory.buffer` after calls
+/// that may grow linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_arena_alloc(byte_len: usize) -> *mut u8 {
+    let aligned_bytes = match byte_len.checked_add(7) {
+        Some(v) => v & !7usize,
+        None => return core::ptr::null_mut(),
+    };
+    let alloc_bytes = if aligned_bytes == 0 { 8 } else { aligned_bytes };
+    #[cfg(target_arch = "wasm32")]
+    {
+        if *core::ptr::addr_of!(ARENA_BASE) == 0 {
+            let pages = core::arch::wasm32::memory_size(0);
+            let base = pages.saturating_mul(65536);
+            *core::ptr::addr_of_mut!(ARENA_BASE) = base;
+            *core::ptr::addr_of_mut!(ARENA_CUR) = base;
+            *core::ptr::addr_of_mut!(ARENA_END) = base;
+        }
+        let cur = (*core::ptr::addr_of!(ARENA_CUR) + 7) & !7usize;
+        let Some(next) = cur.checked_add(alloc_bytes) else {
+            return core::ptr::null_mut();
+        };
+        let mut end = *core::ptr::addr_of!(ARENA_END);
+        if next > end {
+            let deficit = next - end;
+            let pages_needed = (deficit + 65535) >> 16;
+            let prev = core::arch::wasm32::memory_grow(0, pages_needed);
+            if prev == usize::MAX {
+                return core::ptr::null_mut();
+            }
+            let new_end = match prev.checked_add(pages_needed).and_then(|p| p.checked_mul(65536)) {
+                Some(v) => v,
+                None => return core::ptr::null_mut(),
+            };
+            end = new_end;
+            *core::ptr::addr_of_mut!(ARENA_END) = end;
+        }
+        *core::ptr::addr_of_mut!(ARENA_CUR) = next;
+        cur as *mut u8
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = alloc_bytes >> 3;
+        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
+        let chunks = slot.get_or_insert_with(std::vec::Vec::new);
+        let mut boxed = std::vec![0u64; words].into_boxed_slice();
+        let ptr = boxed.as_mut_ptr() as *mut u8;
+        chunks.push(boxed);
+        ptr
+    }
+}
+
+/// Reset the bump arena watermark back to its base so previously allocated linear memory
+/// pages are reused across subsequent unbounded capsule steps without leaking.
+///
+/// # Safety
+///
+/// Must be called only when no pointers previously returned by `vl_wasm_arena_alloc` are live.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_arena_reset() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let base = *core::ptr::addr_of!(ARENA_BASE);
+        if base != 0 {
+            *core::ptr::addr_of_mut!(ARENA_CUR) = base;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
+        if let Some(chunks) = slot.as_mut() {
+            chunks.clear();
+        }
+    }
+}
+
+#[inline]
+unsafe fn arena_mark() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        *core::ptr::addr_of!(ARENA_CUR)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let slot = &*core::ptr::addr_of!(HOST_ARENA_CHUNKS);
+        slot.as_ref().map_or(0, |v| v.len())
+    }
+}
+
+#[inline]
+unsafe fn arena_restore(mark: usize) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if mark != 0 {
+            *core::ptr::addr_of_mut!(ARENA_CUR) = mark;
+        } else {
+            vl_wasm_arena_reset();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
+        if let Some(chunks) = slot.as_mut() {
+            chunks.truncate(mark);
+        }
+    }
+}
+
+unsafe fn arena_alloc_u32<'a>(count: usize) -> Option<&'a mut [u32]> {
+    let bytes = count.checked_mul(4)?;
+    let ptr = vl_wasm_arena_alloc(bytes) as *mut u32;
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = core::slice::from_raw_parts_mut(ptr, count);
+    let mut i = 0usize;
+    while i < count {
+        slice[i] = 0;
+        i += 1;
+    }
+    Some(slice)
+}
+
+unsafe fn arena_alloc_u64<'a>(count: usize) -> Option<&'a mut [u64]> {
+    let bytes = count.checked_mul(8)?;
+    let ptr = vl_wasm_arena_alloc(bytes) as *mut u64;
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = core::slice::from_raw_parts_mut(ptr, count);
+    let mut i = 0usize;
+    while i < count {
+        slice[i] = 0;
+        i += 1;
+    }
+    Some(slice)
+}
 
 // Stage 18 Neural & Associative Flash-Merge aligned linear-memory scratch buffers (zero-init .bss)
 const NEURAL_F32_CAP: usize = 65536;
@@ -496,18 +646,25 @@ fn mat_mul_fp_wasm(dim: usize, p: u64, a: &[u32], b: &[u32], out: &mut [u32]) {
     }
 }
 
-fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
-    let mut out = [0u32; 25];
+fn mat_mul_z32_wasm(dim: usize, a: &[u32], b: &[u32], out: &mut [u32]) {
+    let nn = dim * dim;
+    let mut idx = 0usize;
+    while idx < nn {
+        out[idx] = 0;
+        idx += 1;
+    }
     let mut i = 0usize;
     while i < dim {
+        let row_a = i * dim;
         let mut k = 0usize;
         while k < dim {
-            let aik = a[i * dim + k];
+            let aik = a[row_a + k];
             if aik != 0 {
+                let row_b = k * dim;
                 let mut j = 0usize;
                 while j < dim {
-                    out[i * dim + j] =
-                        out[i * dim + j].wrapping_add(aik.wrapping_mul(b[k * dim + j]));
+                    out[row_a + j] =
+                        out[row_a + j].wrapping_add(aik.wrapping_mul(b[row_b + j]));
                     j += 1;
                 }
             }
@@ -515,45 +672,10 @@ fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
         }
         i += 1;
     }
-    out
-}
-
-fn mat_pow_vec_z32(dim: usize, mat: &[u32; 25], state: &[u32; 5], steps: u64) -> [u32; 5] {
-    let mut acc = [0u32; 25];
-    let mut i = 0usize;
-    while i < dim {
-        acc[i * dim + i] = 1;
-        i += 1;
-    }
-    let mut cur = *mat;
-    let mut n = steps;
-    while n > 0 {
-        if (n & 1) == 1 {
-            acc = mat_mul_z32(dim, &cur, &acc);
-        }
-        n >>= 1;
-        if n > 0 {
-            cur = mat_mul_z32(dim, &cur, &cur);
-        }
-    }
-    let mut out = [0u32; 5];
-    i = 0;
-    while i < dim {
-        let mut s = 0u32;
-        let mut j = 0usize;
-        while j < dim {
-            s = s.wrapping_add(acc[i * dim + j].wrapping_mul(state[j]));
-            j += 1;
-        }
-        out[i] = s;
-        i += 1;
-    }
-    out
 }
 
 #[inline]
-fn gf2_apply_col_major(a_cols: &[u64], b: &[u64; 8], x: &[u64; 8], n_words: usize) -> [u64; 8] {
-    let mut out = [0u64; 8];
+fn gf2_apply_col_major_dyn(a_cols: &[u64], b: &[u64], x: &[u64], n_words: usize, out: &mut [u64]) {
     let mut k = 0usize;
     while k < n_words {
         out[k] = b[k];
@@ -575,15 +697,15 @@ fn gf2_apply_col_major(a_cols: &[u64], b: &[u64; 8], x: &[u64; 8], n_words: usiz
         }
         u += 1;
     }
-    out
 }
 
-fn gf2_square_col_major(
+fn gf2_square_four_russians_dyn(
     src_a: &[u64],
-    src_b: &[u64; 8],
+    src_b: &[u64],
     n_words: usize,
     dst_a: &mut [u64],
-    dst_b: &mut [u64; 8],
+    dst_b: &mut [u64],
+    lut: &mut [u64],
 ) {
     let w = 64 * n_words;
     let mat_len = w * n_words;
@@ -592,55 +714,101 @@ fn gf2_square_col_major(
         dst_a[idx] = 0;
         idx += 1;
     }
-    let mut j = 0usize;
-    while j < w {
-        let col_off = j * n_words;
-        let mut u = 0usize;
-        while u < n_words {
-            let mut bits = src_a[col_off + u];
-            let base_i = u << 6;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                let src_off = (base_i + tz) * n_words;
-                let mut m = 0usize;
-                while m < n_words {
-                    dst_a[col_off + m] ^= src_a[src_off + m];
-                    m += 1;
-                }
-                bits &= bits - 1;
-            }
-            u += 1;
-        }
-        j += 1;
+    let mut k = 0usize;
+    while k < n_words {
+        dst_b[k] = src_b[k];
+        k += 1;
     }
-    let zero_b = [0u64; 8];
-    let ab = gf2_apply_col_major(src_a, &zero_b, src_b, n_words);
-    let mut m = 0usize;
-    while m < n_words {
-        dst_b[m] = ab[m] ^ src_b[m];
-        m += 1;
+    let n_bytes = 8 * n_words;
+    let mut g = 0usize;
+    while g < n_bytes {
+        let word_idx = g >> 3;
+        let byte_shift = (g & 7) << 3;
+        let base_bit = g << 3;
+
+        let mut z = 0usize;
+        while z < n_words {
+            lut[z] = 0;
+            z += 1;
+        }
+        let mut bit = 0usize;
+        while bit < 8 {
+            let step = 1usize << bit;
+            let col_off = (base_bit + bit) * n_words;
+            let mut prev = 0usize;
+            while prev < step {
+                let lo_off = prev * n_words;
+                let hi_off = (step + prev) * n_words;
+                let mut u = 0usize;
+                while u < n_words {
+                    lut[hi_off + u] = lut[lo_off + u] ^ src_a[col_off + u];
+                    u += 1;
+                }
+                prev += 1;
+            }
+            bit += 1;
+        }
+
+        let mut col_k = 0usize;
+        while col_k < w {
+            let byte_val = ((src_a[col_k * n_words + word_idx] >> byte_shift) & 0xFF) as usize;
+            if byte_val != 0 {
+                let lut_off = byte_val * n_words;
+                let dst_off = col_k * n_words;
+                let mut u = 0usize;
+                while u < n_words {
+                    dst_a[dst_off + u] ^= lut[lut_off + u];
+                    u += 1;
+                }
+            }
+            col_k += 1;
+        }
+
+        let b_byte = ((src_b[word_idx] >> byte_shift) & 0xFF) as usize;
+        if b_byte != 0 {
+            let lut_off = b_byte * n_words;
+            let mut u = 0usize;
+            while u < n_words {
+                dst_b[u] ^= lut[lut_off + u];
+                u += 1;
+            }
+        }
+        g += 1;
     }
 }
 
-/// Step a binary `VLKC` v1 key-state capsule stored in `SCRATCH_IN[..in_len]` by `delta_steps`.
-/// Writes the updated `VLKC` bytes to `SCRATCH_CAPSULE_OUT[..out_len]` and its 32-byte
-/// FIPS 180-4 SHA-256 wire digest to `SCRATCH_OUT[..32]`.
-/// Returns `out_len` (`> 0`) on success, or a negative error code on refusal.
+/// Step a binary `VLKC` v1 key-state capsule at arbitrary linear-memory pointers `(in_ptr, out_ptr)`
+/// of arbitrary width/dimension (`in_len >= 64`) by `delta_steps`.
+/// Writes updated `VLKC` bytes to `out_ptr[..in_len]` and 32-byte FIPS 180-4 SHA-256 to `SCRATCH_OUT[..32]`.
+/// Returns `in_len` (`> 0`) on success, or a negative error code on refusal.
 ///
 /// # Safety
 ///
-/// Must be called within single-threaded WebAssembly linear-memory execution with no concurrent
-/// mutable references to static scratch buffers.
+/// `in_ptr` and `out_ptr` must be valid, non-overlapping slices of length `in_len` within linear memory.
 #[no_mangle]
-pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -> i32 {
-    if !(64..=65536).contains(&in_len) {
+pub unsafe extern "C" fn vl_wasm_capsule_step_at(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    delta_steps: i64,
+) -> i32 {
+    if in_ptr.is_null() || out_ptr.is_null() || in_len < 64 || in_len > (i32::MAX as usize) {
         return -1;
     }
-    let input = core::slice::from_raw_parts(core::ptr::addr_of!(SCRATCH_IN) as *const u8, in_len);
-    let out = core::slice::from_raw_parts_mut(
-        core::ptr::addr_of_mut!(SCRATCH_CAPSULE_OUT) as *mut u8,
-        in_len,
-    );
+    let mark = arena_mark();
+    let rc = capsule_step_at_inner(in_ptr, in_len, out_ptr, delta_steps);
+    arena_restore(mark);
+    rc
+}
+
+unsafe fn capsule_step_at_inner(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    delta_steps: i64,
+) -> i32 {
+    let input = core::slice::from_raw_parts(in_ptr, in_len);
+    let out = core::slice::from_raw_parts_mut(out_ptr, in_len);
     let dg_out =
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SCRATCH_OUT) as *mut u8, 32);
 
@@ -716,16 +884,32 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             if in_len < 68 || delta_steps < 0 {
                 return -3;
             }
-            let dim = input[64] as usize;
-            if dim == 0 || dim > 5 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+            let dim = read_u32_le(input, 64) as usize;
+            if dim == 0 {
                 return -2;
             }
-            let expected_len = 68 + 4 * dim + 4 * dim * dim;
+            let Some(nn) = dim.checked_mul(dim) else {
+                return -2;
+            };
+            let Some(expected_len) = dim
+                .checked_mul(4)
+                .and_then(|v| nn.checked_mul(4).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(68))
+            else {
+                return -2;
+            };
             if in_len != expected_len {
                 return -3;
             }
-            let mut state = [0u32; 5];
-            let mut mat = [0u32; 25];
+            let (Some(state), Some(next_state), Some(cur_m), Some(acc_m), Some(tmp_m)) = (
+                arena_alloc_u32(dim),
+                arena_alloc_u32(dim),
+                arena_alloc_u32(nn),
+                arena_alloc_u32(nn),
+                arena_alloc_u32(nn),
+            ) else {
+                return -5;
+            };
             let mut i = 0usize;
             while i < dim {
                 state[i] = read_u32_le(input, 68 + 4 * i);
@@ -733,11 +917,39 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             }
             let mat_off = 68 + 4 * dim;
             i = 0;
-            while i < dim * dim {
-                mat[i] = read_u32_le(input, mat_off + 4 * i);
+            while i < nn {
+                cur_m[i] = read_u32_le(input, mat_off + 4 * i);
                 i += 1;
             }
-            let next_state = mat_pow_vec_z32(dim, &mat, &state, delta_steps as u64);
+            i = 0;
+            while i < dim {
+                acc_m[i * dim + i] = 1;
+                i += 1;
+            }
+            let mut n = delta_steps as u64;
+            while n > 0 {
+                if (n & 1) == 1 {
+                    mat_mul_z32_wasm(dim, cur_m, acc_m, tmp_m);
+                    acc_m.copy_from_slice(tmp_m);
+                }
+                n >>= 1;
+                if n > 0 {
+                    mat_mul_z32_wasm(dim, cur_m, cur_m, tmp_m);
+                    cur_m.copy_from_slice(tmp_m);
+                }
+            }
+            i = 0;
+            while i < dim {
+                let mut s = 0u32;
+                let row_off = i * dim;
+                let mut j = 0usize;
+                while j < dim {
+                    s = s.wrapping_add(acc_m[row_off + j].wrapping_mul(state[j]));
+                    j += 1;
+                }
+                next_state[i] = s;
+                i += 1;
+            }
             out.copy_from_slice(input);
             out[24..32].copy_from_slice(&new_tick.to_le_bytes());
             i = 0;
@@ -752,18 +964,47 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             if in_len < 68 || delta_steps < 0 {
                 return -3;
             }
-            let n_words = input[64] as usize;
-            if n_words == 0 || n_words > 8 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+            let n_words = read_u32_le(input, 64) as usize;
+            let Some(mat_u64s) = (if n_words == 0 {
+                None
+            } else {
+                64usize.checked_mul(n_words).and_then(|w| w.checked_mul(n_words))
+            }) else {
                 return -2;
-            }
-            let mat_u64s = 64 * n_words * n_words;
-            let expected_len = 68 + 16 * n_words + 8 * mat_u64s;
+            };
+            let Some(expected_len) = n_words
+                .checked_mul(16)
+                .and_then(|v| mat_u64s.checked_mul(8).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(68))
+            else {
+                return -2;
+            };
             if in_len != expected_len {
                 return -3;
             }
-            let mut state = [0u64; 8];
-            let mut cur_b = [0u64; 8];
-            let mut nxt_b = [0u64; 8];
+            let Some(lut_len) = 256usize.checked_mul(n_words) else {
+                return -2;
+            };
+            let (
+                Some(state),
+                Some(nxt_state),
+                Some(cur_b),
+                Some(nxt_b),
+                Some(cur_a_buf),
+                Some(nxt_a_buf),
+                Some(lut_buf),
+            ) = (
+                arena_alloc_u64(n_words),
+                arena_alloc_u64(n_words),
+                arena_alloc_u64(n_words),
+                arena_alloc_u64(n_words),
+                arena_alloc_u64(mat_u64s),
+                arena_alloc_u64(mat_u64s),
+                arena_alloc_u64(lut_len),
+            )
+            else {
+                return -5;
+            };
             let mut i = 0usize;
             while i < n_words {
                 state[i] = read_u64_le(input, 68 + 8 * i);
@@ -771,14 +1012,6 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
                 i += 1;
             }
             let a_off = 68 + 16 * n_words;
-            let cur_a_buf = core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(GF2_CUR_A) as *mut u64,
-                mat_u64s,
-            );
-            let nxt_a_buf = core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(GF2_NXT_A) as *mut u64,
-                mat_u64s,
-            );
             i = 0;
             while i < mat_u64s {
                 cur_a_buf[i] = read_u64_le(input, a_off + 8 * i);
@@ -788,20 +1021,25 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             let mut n = delta_steps as u64;
             while n > 0 {
                 if (n & 1) == 1 {
-                    state = if use_cur {
-                        gf2_apply_col_major(cur_a_buf, &cur_b, &state, n_words)
+                    if use_cur {
+                        gf2_apply_col_major_dyn(cur_a_buf, cur_b, state, n_words, nxt_state);
                     } else {
-                        gf2_apply_col_major(nxt_a_buf, &cur_b, &state, n_words)
-                    };
+                        gf2_apply_col_major_dyn(nxt_a_buf, cur_b, state, n_words, nxt_state);
+                    }
+                    state.copy_from_slice(nxt_state);
                 }
                 n >>= 1;
                 if n > 0 {
                     if use_cur {
-                        gf2_square_col_major(cur_a_buf, &cur_b, n_words, nxt_a_buf, &mut nxt_b);
+                        gf2_square_four_russians_dyn(
+                            cur_a_buf, cur_b, n_words, nxt_a_buf, nxt_b, lut_buf,
+                        );
                     } else {
-                        gf2_square_col_major(nxt_a_buf, &cur_b, n_words, cur_a_buf, &mut nxt_b);
+                        gf2_square_four_russians_dyn(
+                            nxt_a_buf, cur_b, n_words, cur_a_buf, nxt_b, lut_buf,
+                        );
                     }
-                    cur_b = nxt_b;
+                    cur_b.copy_from_slice(nxt_b);
                     use_cur = !use_cur;
                 }
             }
@@ -819,17 +1057,33 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             if in_len < 72 || delta_steps < 0 {
                 return -3;
             }
-            let dim = read_u16_le(input, 64) as usize;
-            let reserved = read_u16_le(input, 66);
+            let dim = read_u32_le(input, 64) as usize;
             let modulus_p = read_u32_le(input, 68);
-            if dim == 0 || dim > 64 || reserved != 0 || !is_prime_u32(modulus_p) {
+            if dim == 0 || !is_prime_u32(modulus_p) {
                 return -2;
             }
-            let expected_len = 72 + 4 * dim + 4 * dim * dim;
+            let Some(nn) = dim.checked_mul(dim) else {
+                return -2;
+            };
+            let Some(expected_len) = dim
+                .checked_mul(4)
+                .and_then(|v| nn.checked_mul(4).and_then(|m| v.checked_add(m)))
+                .and_then(|tot| tot.checked_add(72))
+            else {
+                return -2;
+            };
             if in_len != expected_len {
                 return -3;
             }
-            let mut state = [0u32; 64];
+            let (Some(state), Some(next_state), Some(cur_m), Some(acc_m), Some(tmp_m)) = (
+                arena_alloc_u32(dim),
+                arena_alloc_u32(dim),
+                arena_alloc_u32(nn),
+                arena_alloc_u32(nn),
+                arena_alloc_u32(nn),
+            ) else {
+                return -5;
+            };
             let mut i = 0usize;
             while i < dim {
                 let v = read_u32_le(input, 72 + 4 * i);
@@ -840,19 +1094,6 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
                 i += 1;
             }
             let mat_off = 72 + 4 * dim;
-            let nn = dim * dim;
-            let cur_m = core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(FP_CUR_M) as *mut u32,
-                nn,
-            );
-            let acc_m = core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(FP_ACC_M) as *mut u32,
-                nn,
-            );
-            let tmp_m = core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(FP_TMP_M) as *mut u32,
-                nn,
-            );
             i = 0;
             while i < nn {
                 let v = read_u32_le(input, mat_off + 4 * i);
@@ -860,7 +1101,6 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
                     return -2;
                 }
                 cur_m[i] = v;
-                acc_m[i] = 0;
                 i += 1;
             }
             i = 0;
@@ -881,7 +1121,6 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
                     cur_m.copy_from_slice(tmp_m);
                 }
             }
-            let mut next_state = [0u32; 64];
             i = 0;
             while i < dim {
                 let mut s: u64 = 0;
@@ -906,6 +1145,28 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
         }
         _ => -2,
     }
+}
+
+/// Step a binary `VLKC` v1 key-state capsule stored in `SCRATCH_IN[..in_len]` by `delta_steps`.
+/// Writes the updated `VLKC` bytes to `SCRATCH_CAPSULE_OUT[..out_len]` and its 32-byte
+/// FIPS 180-4 SHA-256 wire digest to `SCRATCH_OUT[..32]`.
+/// Returns `out_len` (`> 0`) on success, or a negative error code on refusal.
+///
+/// # Safety
+///
+/// Must be called within single-threaded WebAssembly linear-memory execution with no concurrent
+/// mutable references to static scratch buffers.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -> i32 {
+    if !(64..=65536).contains(&in_len) {
+        return -1;
+    }
+    vl_wasm_capsule_step_at(
+        core::ptr::addr_of!(SCRATCH_IN) as *const u8,
+        in_len,
+        core::ptr::addr_of_mut!(SCRATCH_CAPSULE_OUT) as *mut u8,
+        delta_steps,
+    )
 }
 
 // ============================================================================
@@ -1380,6 +1641,112 @@ mod tests {
             }
             assert_eq!(read_u32_le(out_slice, 76), rx as u32);
             assert_eq!(read_u32_le(out_slice, 80), ry as u32);
+        }
+    }
+
+    #[test]
+    fn test_stage28_wasm_unwalled_arena_large_capsules() {
+        unsafe {
+            // 1. Unwalled 1024-bit (n_words=16, 131,396 B > 64 KiB scratch!) VLKC Kind 4 via dynamic arena
+            let n_words: usize = 16;
+            let bits = n_words * 64;
+            let cap4_len = 68 + 8 * n_words + 8 * bits * n_words + 8 * n_words;
+            let in_ptr = vl_wasm_arena_alloc(cap4_len);
+            let out_ptr = vl_wasm_arena_alloc(cap4_len);
+            assert!(!in_ptr.is_null() && !out_ptr.is_null());
+            let cap4 = core::slice::from_raw_parts_mut(in_ptr, cap4_len);
+            cap4.fill(0);
+            cap4[0..4].copy_from_slice(b"VLKC");
+            cap4[4] = 1;
+            cap4[5] = 4;
+            cap4[16..24].copy_from_slice(&1u64.to_le_bytes());
+            cap4[64..68].copy_from_slice(&(n_words as u32).to_le_bytes());
+            let mut state4 = [0u64; 16];
+            for w in 0..n_words {
+                state4[w] = 0x1234_5678_9ABC_DEF0u64.wrapping_mul((w + 1) as u64);
+                cap4[68 + 8 * w..68 + 8 * (w + 1)].copy_from_slice(&state4[w].to_le_bytes());
+            }
+            let b_off = 68 + 8 * n_words;
+            cap4[b_off..b_off + 8].copy_from_slice(&1u64.to_le_bytes());
+            let a_off = b_off + 8 * n_words;
+            for col in 0..bits {
+                let dst = (col + 1) % bits;
+                let col_off = a_off + col * n_words * 8;
+                let mut cw = [0u64; 16];
+                cw[dst / 64] |= 1u64 << (dst % 64);
+                if col == 1023 || col == 647 {
+                    cw[0] ^= 1u64;
+                }
+                for w in 0..n_words {
+                    cap4[col_off + 8 * w..col_off + 8 * (w + 1)]
+                        .copy_from_slice(&cw[w].to_le_bytes());
+                }
+            }
+            let rc4 = vl_wasm_capsule_step_at(in_ptr, cap4_len, out_ptr, 64);
+            assert_eq!(rc4, cap4_len as i32);
+            let out4 = core::slice::from_raw_parts(out_ptr, cap4_len);
+            let mut ref4 = state4;
+            for _ in 0..64 {
+                let mut nxt = [0u64; 16];
+                nxt[0] = 1u64;
+                for col in 0..bits {
+                    if ((ref4[col / 64] >> (col % 64)) & 1) != 0 {
+                        let dst = (col + 1) % bits;
+                        nxt[dst / 64] ^= 1u64 << (dst % 64);
+                        if col == 1023 || col == 647 {
+                            nxt[0] ^= 1u64;
+                        }
+                    }
+                }
+                ref4 = nxt;
+            }
+            for w in 0..n_words {
+                assert_eq!(read_u64_le(out4, 68 + 8 * w), ref4[w]);
+            }
+
+            // 2. Unwalled dim=80 (>64D ceiling) Kind 5 (carleman_fp) over F_65521
+            let dim5: usize = 80;
+            let p5: u32 = 65521;
+            let cap5_len = 72 + 4 * dim5 + 4 * dim5 * dim5;
+            let in5 = vl_wasm_arena_alloc(cap5_len);
+            let out5p = vl_wasm_arena_alloc(cap5_len);
+            assert!(!in5.is_null() && !out5p.is_null());
+            let cap5 = core::slice::from_raw_parts_mut(in5, cap5_len);
+            cap5.fill(0);
+            cap5[0..4].copy_from_slice(b"VLKC");
+            cap5[4] = 1;
+            cap5[5] = 5;
+            cap5[16..24].copy_from_slice(&1u64.to_le_bytes());
+            cap5[64..68].copy_from_slice(&(dim5 as u32).to_le_bytes());
+            cap5[68..72].copy_from_slice(&p5.to_le_bytes());
+            let mut ref5 = [0u32; 80];
+            for i in 0..dim5 {
+                ref5[i] = ((i * 19 + 3) % (p5 as usize)) as u32;
+                cap5[72 + 4 * i..72 + 4 * (i + 1)].copy_from_slice(&ref5[i].to_le_bytes());
+                let row_off = 72 + 4 * dim5 + 4 * (i * dim5);
+                cap5[row_off + 4 * i..row_off + 4 * (i + 1)].copy_from_slice(&2u32.to_le_bytes());
+                if i + 1 < dim5 {
+                    cap5[row_off + 4 * (i + 1)..row_off + 4 * (i + 2)]
+                        .copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            assert_eq!(vl_wasm_capsule_step_at(in5, cap5_len, out5p, 40), cap5_len as i32);
+            let out5 = core::slice::from_raw_parts(out5p, cap5_len);
+            for _ in 0..40 {
+                let mut nxt = [0u32; 80];
+                for i in 0..dim5 {
+                    let mut acc = (2u64 * (ref5[i] as u64)) % (p5 as u64);
+                    if i + 1 < dim5 {
+                        acc = (acc + (ref5[i + 1] as u64)) % (p5 as u64);
+                    }
+                    nxt[i] = acc as u32;
+                }
+                ref5 = nxt;
+            }
+            for i in 0..dim5 {
+                assert_eq!(read_u32_le(out5, 72 + 4 * i), ref5[i]);
+            }
+            vl_wasm_arena_reset();
         }
     }
 }

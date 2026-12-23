@@ -468,8 +468,8 @@ export class VlWasmBrowserRuntime {
     }
     if (kind === 3) {
       if (buf.length < 68) throw new BrowserAuditError("Invalid VLKC Kind-3 length");
-      const dim = buf[64];
-      if (dim < 1 || dim > 5 || buf[65] !== 0 || buf[66] !== 0 || buf[67] !== 0) {
+      const dim = dv.getUint32(64, true);
+      if (dim < 1) {
         throw new BrowserAuditError("Invalid VLKC Kind-3 header");
       }
       if (buf.length !== 68 + 4 * dim + 4 * dim * dim) {
@@ -490,8 +490,8 @@ export class VlWasmBrowserRuntime {
     }
     if (kind === 4) {
       if (buf.length < 68) throw new BrowserAuditError("Invalid VLKC Kind-4 length");
-      const nw = buf[64];
-      if (nw < 1 || nw > 8 || buf[65] !== 0 || buf[66] !== 0 || buf[67] !== 0) {
+      const nw = dv.getUint32(64, true);
+      if (nw < 1) {
         throw new BrowserAuditError("Invalid VLKC Kind-4 header");
       }
       const matU64s = 64 * nw * nw;
@@ -507,23 +507,70 @@ export class VlWasmBrowserRuntime {
       const aColsHex = bytesToHex(buf.subarray(68 + 16 * nw));
       return { a_cols_hex: aColsHex, anchor_sha256: anchorSha256, b_words: bWords, flags, kind, n_words: nw, origin, stride, tick, words };
     }
+    if (kind === 5) {
+      if (buf.length < 72) throw new BrowserAuditError("Invalid VLKC Kind-5 length");
+      const dim = dv.getUint32(64, true);
+      const modulusP = dv.getUint32(68, true);
+      if (dim < 1 || modulusP < 2) {
+        throw new BrowserAuditError("Invalid VLKC Kind-5 header");
+      }
+      if (buf.length !== 72 + 4 * dim + 4 * dim * dim) {
+        throw new BrowserAuditError("VLKC Kind-5 length mismatch");
+      }
+      const values = [];
+      for (let i = 0; i < dim; i++) values.push(dv.getUint32(72 + 4 * i, true));
+      const matOff = 72 + 4 * dim;
+      const matrix = [];
+      for (let i = 0; i < dim; i++) {
+        const row = [];
+        for (let j = 0; j < dim; j++) {
+          row.push(dv.getUint32(matOff + 4 * (i * dim + j), true));
+        }
+        matrix.push(row);
+      }
+      return { anchor_sha256: anchorSha256, dim, flags, kind, matrix, modulus_p: modulusP, origin, stride, tick, values };
+    }
     throw new BrowserAuditError(`Unsupported VLKC kind ${kind}`);
   }
 
   /** Step raw binary `VLKC` bytes inside zero-import `vl_wasm.wasm`. */
   stepVlkcBinary(vlkcBytes, deltaSteps) {
     const buf = vlkcBytes instanceof Uint8Array ? vlkcBytes : new Uint8Array(vlkcBytes);
-    if (buf.length < 64 || buf.length > 65536) {
-      throw new BrowserAuditError("VLKC length outside [64, 65536]");
+    if (buf.length < 64) {
+      throw new BrowserAuditError("VLKC length below 64-byte header");
     }
-    const mem = this._mem();
-    mem.set(buf, this._inPtr);
-    const rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
+    let outPtr = this._capOutPtr;
+    let rc;
+    if (buf.length <= 65536) {
+      this._mem().set(buf, this._inPtr);
+      rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
+    } else {
+      if (
+        typeof this._exp.vl_wasm_arena_alloc !== "function" ||
+        typeof this._exp.vl_wasm_capsule_step_at !== "function"
+      ) {
+        throw new BrowserAuditError("WASM module lacks dynamic arena exports for >64KiB VLKC");
+      }
+      const inPtr = this._exp.vl_wasm_arena_alloc(buf.length);
+      outPtr = this._exp.vl_wasm_arena_alloc(buf.length);
+      if (!inPtr || !outPtr) {
+        throw new BrowserAuditError("WASM dynamic arena allocation failed");
+      }
+      this._mem().set(buf, inPtr);
+      rc = this._exp.vl_wasm_capsule_step_at(inPtr, buf.length, outPtr, BigInt(deltaSteps));
+    }
     if (rc <= 0) {
+      if (typeof this._exp.vl_wasm_arena_reset === "function") {
+        this._exp.vl_wasm_arena_reset();
+      }
       throw new BrowserAuditError(`vl_wasm_capsule_step refused binary VLKC (rc=${rc})`);
     }
-    const outBytes = new Uint8Array(mem.subarray(this._capOutPtr, this._capOutPtr + rc));
-    const wireSha256 = bytesToHex(mem.subarray(this._outPtr, this._outPtr + 32));
+    const memAfter = this._mem();
+    const outBytes = new Uint8Array(memAfter.subarray(outPtr, outPtr + rc));
+    const wireSha256 = bytesToHex(memAfter.subarray(this._outPtr, this._outPtr + 32));
+    if (buf.length > 65536 && typeof this._exp.vl_wasm_arena_reset === "function") {
+      this._exp.vl_wasm_arena_reset();
+    }
     return {
       bytes: outBytes,
       decoded: this.decodeVlkcBinary(outBytes),
