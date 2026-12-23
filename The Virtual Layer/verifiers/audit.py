@@ -1722,7 +1722,15 @@ _CAPSULE_STREAM_MODALITIES: frozenset[str] = frozenset(
 )
 _CAPSULE_STREAM_ROUTES: frozenset[str] = frozenset({"WARMUP", "ROUTINE", "INSPECT", "NOVEL"})
 _CAPSULE_JUMPABLE: frozenset[str] = frozenset(
-    {"lcg_mod", "cubic_shear_u32", "affine_z32", "gf2_affine", "rv32_block_z32", "rv32_block_gf2"}
+    {
+        "lcg_mod",
+        "cubic_shear_u32",
+        "affine_z32",
+        "gf2_affine",
+        "carleman_fp",
+        "rv32_block_z32",
+        "rv32_block_gf2",
+    }
 )
 _CAPSULE_ALL: frozenset[str] = _CAPSULE_JUMPABLE | frozenset(
     {"stream_observer", "external_window", "procedural_operator", "gtns_container", "vdnat_strand"}
@@ -1920,6 +1928,26 @@ def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
                 if ir in seen_rids_gf2:
                     raise AuditError("rv32_block_gf2 duplicate reg_id.")
                 seen_rids_gf2.add(ir)
+    elif substrate == "carleman_fp":
+        if not _has_exact_keys(st, {"values"}) or not _has_exact_keys(law, {"dim", "matrix", "modulus_p"}):
+            raise AuditError("Malformed carleman_fp capsule state/law.")
+        dim = _req_i(law["dim"], "law.dim", 1, 64)
+        mod_p = _req_i(law["modulus_p"], "law.modulus_p", 2, 0x7FFF_FFFF)
+        if not _is_prime_int(mod_p):
+            raise AuditError("carleman_fp law.modulus_p must be prime.")
+        vals = st["values"]
+        mat = law["matrix"]
+        if not isinstance(vals, list) or len(vals) != dim:
+            raise AuditError("carleman_fp values length mismatch.")
+        for v in vals:
+            _req_i(v, "state.values[]", 0, mod_p - 1)
+        if not isinstance(mat, list) or len(mat) != dim:
+            raise AuditError("carleman_fp matrix rows mismatch.")
+        for row in mat:
+            if not isinstance(row, list) or len(row) != dim:
+                raise AuditError("carleman_fp matrix cols mismatch.")
+            for mv in row:
+                _req_i(mv, "law.matrix[][]", 0, mod_p - 1)
     elif substrate == "stream_observer":
         req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
         req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
@@ -3743,6 +3771,221 @@ def audit_compounding_loop_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_prime_int(n: int) -> bool:
+    if n < 2 or n > 0x7FFF_FFFF:
+        return False
+    if n in (2, 3):
+        return True
+    if (n & 1) == 0 or n % 3 == 0:
+        return False
+    d = 5
+    while d * d <= n:
+        if n % d == 0 or n % (d + 2) == 0:
+            return False
+        d += 6
+    return True
+
+
+def audit_factored_koopman_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed standalone verification for Stage 21 `vl.factored-koopman.v1` (#30)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("FactoredKoopmanReceipt must be a JSON object.")
+    expected_keys = {
+        "admitted",
+        "combinator_anf",
+        "contains_float",
+        "decomposition_kind",
+        "factor_count",
+        "factor_dims",
+        "flat_wall_exceeded",
+        "horizon_steps",
+        "interpreters_verified",
+        "lean_module_sha256",
+        "max_capsule_dim",
+        "parity_verified",
+        "predicted_bit",
+        "receipt_digest",
+        "schema",
+        "state_width",
+        "status",
+        "total_factored_dim",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("FactoredKoopmanReceipt key set mismatch.")
+    if bundle.get("schema") != "vl.factored-koopman.v1":
+        raise AuditError("FactoredKoopmanReceipt schema must be 'vl.factored-koopman.v1'.")
+    if bundle.get("contains_float") is not False:
+        raise AuditError("FactoredKoopmanReceipt must declare contains_float=false.")
+    admitted = bundle.get("admitted")
+    if type(admitted) is not bool:
+        raise AuditError("FactoredKoopmanReceipt admitted must be bool.")
+    verdict = bundle.get("status")
+    if verdict not in ("ADMITTED_FACTORED_KOOPMAN", "REFUSED_IRREDUCIBLE_KOOPMAN_WALL"):
+        raise AuditError(f"FactoredKoopmanReceipt invalid status {verdict!r}.")
+    if admitted != (verdict == "ADMITTED_FACTORED_KOOPMAN"):
+        raise AuditError("FactoredKoopmanReceipt admitted/status contradiction.")
+    if type(bundle.get("flat_wall_exceeded")) is not bool:
+        raise AuditError("FactoredKoopmanReceipt flat_wall_exceeded must be bool.")
+    parity_ok = bundle.get("parity_verified")
+    if type(parity_ok) is not bool or parity_ok is not admitted:
+        raise AuditError("FactoredKoopmanReceipt parity_verified must match admitted.")
+    _req_stage11_int(bundle["state_width"], "state_width", lo=2, hi=128)
+    max_dim = _req_stage11_int(bundle["max_capsule_dim"], "max_capsule_dim", lo=1, hi=512)
+    _req_stage11_int(bundle["horizon_steps"], "horizon_steps", lo=0)
+    f_count = _req_stage11_int(bundle["factor_count"], "factor_count", lo=0, hi=32)
+    tot_dim = _req_stage11_int(bundle["total_factored_dim"], "total_factored_dim", lo=0)
+    f_dims = bundle["factor_dims"]
+    if not isinstance(f_dims, list) or len(f_dims) != f_count:
+        raise AuditError("FactoredKoopmanReceipt factor_dims length must equal factor_count.")
+    sum_dims = 0
+    for idx, d in enumerate(f_dims):
+        dv = _req_stage11_int(d, f"factor_dims[{idx}]", lo=1, hi=max_dim)
+        sum_dims += dv
+    if sum_dims != tot_dim:
+        raise AuditError("FactoredKoopmanReceipt total_factored_dim must equal sum(factor_dims).")
+    dkind = bundle["decomposition_kind"]
+    valid_dkinds = (
+        "single_capsule",
+        "invariant_closure_product",
+        "skew_product_fiber",
+        "additive_split",
+        "refused_irreducible",
+    )
+    if dkind not in valid_dkinds:
+        raise AuditError(f"FactoredKoopmanReceipt invalid decomposition_kind {dkind!r}.")
+    comb = bundle["combinator_anf"]
+    if not isinstance(comb, list):
+        raise AuditError("FactoredKoopmanReceipt combinator_anf must be a list.")
+    for idx, m in enumerate(comb):
+        _req_stage11_int(m, f"combinator_anf[{idx}]", lo=0)
+    interps = bundle["interpreters_verified"]
+    if not isinstance(interps, list) or not all(type(x) is str and x.strip() for x in interps):
+        raise AuditError("FactoredKoopmanReceipt interpreters_verified must be list of strings.")
+    if interps != sorted(set(interps)):
+        raise AuditError("FactoredKoopmanReceipt interpreters_verified must be strictly sorted unique.")
+    pred_bit = _req_stage11_int(bundle["predicted_bit"], "predicted_bit", lo=-1, hi=1)
+    if admitted:
+        if f_count < 1 or dkind == "refused_irreducible":
+            raise AuditError("Admitted FactoredKoopmanReceipt requires >= 1 factor and non-refused decomposition_kind.")
+        if pred_bit not in (0, 1):
+            raise AuditError("Admitted FactoredKoopmanReceipt predicted_bit must be 0 or 1.")
+        if "python" not in interps:
+            raise AuditError("Admitted FactoredKoopmanReceipt must include 'python' in interpreters_verified.")
+    else:
+        if f_count != 0 or dkind != "refused_irreducible" or pred_bit != -1 or interps != [] or comb != []:
+            raise AuditError("Refused FactoredKoopmanReceipt must have zero factors, predicted_bit=-1, and empty combinator/interpreters.")
+    _require_sha256_hex(bundle["lean_module_sha256"], "lean_module_sha256")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.factored-koopman.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("FactoredKoopmanReceipt receipt_digest mismatch.")
+    return {
+        "admitted": admitted,
+        "factor_count": f_count,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "total_factored_dim": tot_dim,
+        "verdict": verdict,
+    }
+
+
+def audit_carleman_fp_capsule_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed standalone verification for Stage 21 `vl.carleman-fp-capsule.v1` (#31)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("CarlemanFpCapsuleReceipt must be a JSON object.")
+    expected_keys = {
+        "admitted",
+        "carleman_dim",
+        "contains_float",
+        "degree",
+        "discovery_method",
+        "horizon_steps",
+        "initial_capsule_digest",
+        "interpreters_verified",
+        "jumped_capsule_digest",
+        "lean_module_sha256",
+        "modulus_p",
+        "predicted_state",
+        "receipt_digest",
+        "schema",
+        "status",
+        "three_way_parity_verified",
+        "variety_verified",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("CarlemanFpCapsuleReceipt key set mismatch.")
+    if bundle.get("schema") != "vl.carleman-fp-capsule.v1":
+        raise AuditError("CarlemanFpCapsuleReceipt schema must be 'vl.carleman-fp-capsule.v1'.")
+    if bundle.get("contains_float") is not False:
+        raise AuditError("CarlemanFpCapsuleReceipt must declare contains_float=false.")
+    admitted = bundle.get("admitted")
+    if type(admitted) is not bool:
+        raise AuditError("CarlemanFpCapsuleReceipt admitted must be bool.")
+    verdict = bundle.get("status")
+    valid_statuses = (
+        "ADMITTED_CARLEMAN_FP",
+        "REFUSED_CARLEMAN_DIMENSION_WALL",
+        "REFUSED_UNIDENTIFIED_FP_LAW",
+    )
+    if verdict not in valid_statuses:
+        raise AuditError(f"CarlemanFpCapsuleReceipt invalid status {verdict!r}.")
+    if admitted != (verdict == "ADMITTED_CARLEMAN_FP"):
+        raise AuditError("CarlemanFpCapsuleReceipt admitted/status contradiction.")
+    mod_p = _req_stage11_int(bundle["modulus_p"], "modulus_p", lo=3, hi=0x7FFF_FFFF)
+    if not _is_prime_int(mod_p):
+        raise AuditError("CarlemanFpCapsuleReceipt modulus_p must be an odd prime.")
+    cdim = _req_stage11_int(bundle["carleman_dim"], "carleman_dim", lo=0, hi=64)
+    deg = _req_stage11_int(bundle["degree"], "degree", lo=0, hi=16)
+    _req_stage11_int(bundle["horizon_steps"], "horizon_steps", lo=0)
+    dmethod = bundle["discovery_method"]
+    if dmethod not in ("observed_unique_fit", "declared_polynomial", "refused"):
+        raise AuditError(f"CarlemanFpCapsuleReceipt invalid discovery_method {dmethod!r}.")
+    interps = bundle["interpreters_verified"]
+    if not isinstance(interps, list) or not all(type(x) is str and x.strip() for x in interps):
+        raise AuditError("CarlemanFpCapsuleReceipt interpreters_verified must be list of strings.")
+    if interps != sorted(set(interps)):
+        raise AuditError("CarlemanFpCapsuleReceipt interpreters_verified must be strictly sorted unique.")
+    pred_state = bundle["predicted_state"]
+    if not isinstance(pred_state, list):
+        raise AuditError("CarlemanFpCapsuleReceipt predicted_state must be a list.")
+    for idx, v in enumerate(pred_state):
+        _req_stage11_int(v, f"predicted_state[{idx}]", lo=0, hi=mod_p - 1)
+    twp = bundle["three_way_parity_verified"]
+    vv = bundle["variety_verified"]
+    if type(twp) is not bool or type(vv) is not bool:
+        raise AuditError("CarlemanFpCapsuleReceipt parity/variety flags must be bool.")
+    if admitted:
+        if cdim < 1 or deg < 2 or dmethod == "refused" or len(pred_state) == 0:
+            raise AuditError("Admitted CarlemanFpCapsuleReceipt requires carleman_dim>=1, degree>=2, non-empty predicted_state.")
+        if vv is not True:
+            raise AuditError("Admitted CarlemanFpCapsuleReceipt requires variety_verified=true.")
+        exp_twp = all(k in interps for k in ("python", "rust", "wasm"))
+        if twp is not exp_twp:
+            raise AuditError("CarlemanFpCapsuleReceipt three_way_parity_verified disagrees with interpreters_verified.")
+        if "python" not in interps:
+            raise AuditError("Admitted CarlemanFpCapsuleReceipt must include 'python' in interpreters_verified.")
+    else:
+        if cdim != 0 or deg != 0 or dmethod != "refused" or pred_state != [] or interps != [] or twp or vv:
+            raise AuditError("Refused CarlemanFpCapsuleReceipt must have zeroed dimensions and false parity/variety flags.")
+    for hf in ("initial_capsule_digest", "jumped_capsule_digest", "lean_module_sha256"):
+        _require_sha256_hex(bundle[hf], hf)
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.carleman-fp-capsule.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("CarlemanFpCapsuleReceipt receipt_digest mismatch.")
+    return {
+        "admitted": admitted,
+        "carleman_dim": cdim,
+        "modulus_p": mod_p,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "three_way_parity_verified": twp,
+        "verdict": verdict,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -4843,6 +5086,105 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.compounding-loop.v1 unexpectedly accepted!")
 
+    # Stage 21 selftest: `vl.factored-koopman.v1` (#30) & `vl.carleman-fp-capsule.v1` (#31)
+    stage21_checks = 0
+    fk_body: dict[str, Any] = {
+        "admitted": True,
+        "combinator_anf": [3],
+        "contains_float": False,
+        "decomposition_kind": "invariant_closure_product",
+        "factor_count": 2,
+        "factor_dims": [24, 24],
+        "flat_wall_exceeded": True,
+        "horizon_steps": 1_000_000_000,
+        "interpreters_verified": ["python", "rust", "wasm"],
+        "lean_module_sha256": zero64,
+        "max_capsule_dim": 512,
+        "parity_verified": True,
+        "predicted_bit": 1,
+        "schema": "vl.factored-koopman.v1",
+        "state_width": 12,
+        "status": "ADMITTED_FACTORED_KOOPMAN",
+        "total_factored_dim": 48,
+    }
+    fk_ok = {**fk_body, "receipt_digest": domain_digest("vl.factored-koopman.v1", fk_body)}
+    assert audit_factored_koopman_receipt(fk_ok)["status"] == "PASS"
+    stage21_checks += 1
+    fk_ref_body: dict[str, Any] = {
+        "admitted": False,
+        "combinator_anf": [],
+        "contains_float": False,
+        "decomposition_kind": "refused_irreducible",
+        "factor_count": 0,
+        "factor_dims": [],
+        "flat_wall_exceeded": True,
+        "horizon_steps": 1000,
+        "interpreters_verified": [],
+        "lean_module_sha256": zero64,
+        "max_capsule_dim": 512,
+        "parity_verified": False,
+        "predicted_bit": -1,
+        "schema": "vl.factored-koopman.v1",
+        "state_width": 10,
+        "status": "REFUSED_IRREDUCIBLE_KOOPMAN_WALL",
+        "total_factored_dim": 0,
+    }
+    fk_ref_ok = {**fk_ref_body, "receipt_digest": domain_digest("vl.factored-koopman.v1", fk_ref_body)}
+    assert audit_factored_koopman_receipt(fk_ref_ok)["status"] == "PASS"
+    stage21_checks += 1
+    for bad_fk_body in (
+        {**fk_body, "admitted": False},
+        {**fk_body, "contains_float": True},
+        {**fk_body, "factor_dims": [513, 24], "total_factored_dim": 537},
+        {**fk_body, "total_factored_dim": 47},
+        {**fk_body, "parity_verified": False},
+        {**fk_body, "predicted_bit": -1},
+    ):
+        bad_fk = {**bad_fk_body, "receipt_digest": domain_digest("vl.factored-koopman.v1", bad_fk_body)}
+        try:
+            audit_factored_koopman_receipt(bad_fk)
+        except AuditError:
+            stage21_checks += 1
+        else:
+            raise AuditError("Forged vl.factored-koopman.v1 unexpectedly accepted!")
+
+    cfp_body: dict[str, Any] = {
+        "admitted": True,
+        "carleman_dim": 5,
+        "contains_float": False,
+        "degree": 3,
+        "discovery_method": "observed_unique_fit",
+        "horizon_steps": 1_000_000_000,
+        "initial_capsule_digest": zero64,
+        "interpreters_verified": ["python", "rust", "wasm"],
+        "jumped_capsule_digest": zero64,
+        "lean_module_sha256": zero64,
+        "modulus_p": 257,
+        "predicted_state": [12, 34],
+        "schema": "vl.carleman-fp-capsule.v1",
+        "status": "ADMITTED_CARLEMAN_FP",
+        "three_way_parity_verified": True,
+        "variety_verified": True,
+    }
+    cfp_ok = {**cfp_body, "receipt_digest": domain_digest("vl.carleman-fp-capsule.v1", cfp_body)}
+    assert audit_carleman_fp_capsule_receipt(cfp_ok)["status"] == "PASS"
+    stage21_checks += 1
+    for bad_cfp_body in (
+        {**cfp_body, "modulus_p": 9},
+        {**cfp_body, "degree": 1},
+        {**cfp_body, "predicted_state": [257, 0]},
+        {**cfp_body, "interpreters_verified": ["python", "rust"], "three_way_parity_verified": True},
+        {**cfp_body, "variety_verified": False},
+        {**cfp_body, "carleman_dim": 65},
+    ):
+        bad_cfp = {**bad_cfp_body, "receipt_digest": domain_digest("vl.carleman-fp-capsule.v1", bad_cfp_body)}
+        try:
+            audit_carleman_fp_capsule_receipt(bad_cfp)
+        except AuditError:
+            stage21_checks += 1
+        else:
+            raise AuditError("Forged vl.carleman-fp-capsule.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -4855,6 +5197,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage18_checks": stage18_checks,
         "stage19_checks": stage19_checks,
         "stage20_checks": stage20_checks,
+        "stage21_checks": stage21_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -4885,6 +5228,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.chat-turn.v1",
             "vl.cross-wave-evidence.v1",
             "vl.compounding-loop.v1",
+            "vl.factored-koopman.v1",
+            "vl.carleman-fp-capsule.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -4957,6 +5302,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_cross_wave_evidence_receipt(bundle)
         elif schema == "vl.compounding-loop.v1":
             res = audit_compounding_loop_receipt(bundle)
+        elif schema == "vl.factored-koopman.v1":
+            res = audit_factored_koopman_receipt(bundle)
+        elif schema == "vl.carleman-fp-capsule.v1":
+            res = audit_carleman_fp_capsule_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

@@ -969,11 +969,67 @@ class NativeCoreBridge:
                 nxt_arr = self.gf2_affine_pow_u64(a_cols, b_w, x0_w, n_words, delta_steps)
                 nxt_w = [int(v) for v in nxt_arr]
             struct.pack_into(f"<{n_words}Q", out, 68, *nxt_w)
+        elif kind == 5:  # carleman_fp
+            if len(raw) < 72 or delta_steps < 0:
+                raise ValueError("VLKC carleman_fp requires delta_steps >= 0.")
+            dim, reserved, modulus_p = struct.unpack_from("<HHI", raw, 64)
+            if not (1 <= dim <= 64) or reserved != 0 or not self._is_prime_u32(modulus_p):
+                raise ValueError("VLKC carleman_fp requires 1 <= dim <= 64, reserved=0, prime modulus_p <= 2^31-1.")
+            exp_len = 72 + 4 * dim + 4 * dim * dim
+            if len(raw) != exp_len:
+                raise ValueError("VLKC carleman_fp byte length mismatch.")
+            state = list(struct.unpack_from(f"<{dim}I", raw, 72))
+            if any(v >= modulus_p for v in state):
+                raise ValueError("VLKC carleman_fp state entry >= modulus_p.")
+            flat_m = struct.unpack_from(f"<{dim * dim}I", raw, 72 + 4 * dim)
+            if any(v >= modulus_p for v in flat_m):
+                raise ValueError("VLKC carleman_fp matrix entry >= modulus_p.")
+            mat = [list(flat_m[i * dim : (i + 1) * dim]) for i in range(dim)]
+
+            def _mul_fp(m1: list[list[int]], m2: list[list[int]]) -> list[list[int]]:
+                res = [[0] * dim for _ in range(dim)]
+                for i in range(dim):
+                    row1 = m1[i]
+                    row_r = res[i]
+                    for k_idx in range(dim):
+                        v = row1[k_idx]
+                        if v:
+                            row2 = m2[k_idx]
+                            for j in range(dim):
+                                row_r[j] = (row_r[j] + v * row2[j]) % modulus_p
+                return res
+
+            acc = [[1 % modulus_p if i == j else 0 for j in range(dim)] for i in range(dim)]
+            cur = mat
+            n = delta_steps
+            while n > 0:
+                if n & 1:
+                    acc = _mul_fp(cur, acc)
+                n >>= 1
+                if n > 0:
+                    cur = _mul_fp(cur, cur)
+            nxt = [sum(acc[i][j] * state[j] for j in range(dim)) % modulus_p for i in range(dim)]
+            struct.pack_into(f"<{dim}I", out, 72, *nxt)
         else:
             raise ValueError(f"Unsupported VLKC kind {kind}.")
 
         final_bytes = bytes(out)
         return final_bytes, hashlib.sha256(final_bytes).hexdigest()
+
+    @staticmethod
+    def _is_prime_u32(p: int) -> bool:
+        if p < 2 or p > 0x7FFF_FFFF:
+            return False
+        if p in (2, 3):
+            return True
+        if (p & 1) == 0 or p % 3 == 0:
+            return False
+        d = 5
+        while d * d <= p:
+            if p % d == 0 or p % (d + 2) == 0:
+                return False
+            d += 6
+        return True
 
     @staticmethod
     def _gf2_pow_python_only(

@@ -2039,6 +2039,117 @@ export function runSelftest(vectorsPath = null) {
     stage20Checks++;
   }
 
+  // Stage 21 selftest: `vl.factored-koopman.v1` (#30) & `vl.carleman-fp-capsule.v1` (#31)
+  let stage21Checks = 0;
+  const fkBody = {
+    admitted: true,
+    combinator_anf: [3],
+    contains_float: false,
+    decomposition_kind: "invariant_closure_product",
+    factor_count: 2,
+    factor_dims: [24, 24],
+    flat_wall_exceeded: true,
+    horizon_steps: 1000000000,
+    interpreters_verified: ["python", "rust", "wasm"],
+    lean_module_sha256: zero64s19,
+    max_capsule_dim: 512,
+    parity_verified: true,
+    predicted_bit: 1,
+    schema: "vl.factored-koopman.v1",
+    state_width: 12,
+    status: "ADMITTED_FACTORED_KOOPMAN",
+    total_factored_dim: 48,
+  };
+  const fkOk = { ...fkBody, receipt_digest: domainDigest("vl.factored-koopman.v1", fkBody) };
+  if (auditFactoredKoopmanReceipt(fkOk).status !== "PASS") {
+    throw new AuditError("Valid vl.factored-koopman.v1 failed selftest");
+  }
+  stage21Checks++;
+  const fkRefBody = {
+    admitted: false,
+    combinator_anf: [],
+    contains_float: false,
+    decomposition_kind: "refused_irreducible",
+    factor_count: 0,
+    factor_dims: [],
+    flat_wall_exceeded: true,
+    horizon_steps: 1000,
+    interpreters_verified: [],
+    lean_module_sha256: zero64s19,
+    max_capsule_dim: 512,
+    parity_verified: false,
+    predicted_bit: -1,
+    schema: "vl.factored-koopman.v1",
+    state_width: 10,
+    status: "REFUSED_IRREDUCIBLE_KOOPMAN_WALL",
+    total_factored_dim: 0,
+  };
+  const fkRefOk = { ...fkRefBody, receipt_digest: domainDigest("vl.factored-koopman.v1", fkRefBody) };
+  if (auditFactoredKoopmanReceipt(fkRefOk).status !== "PASS") {
+    throw new AuditError("Valid refused vl.factored-koopman.v1 failed selftest");
+  }
+  stage21Checks++;
+  for (const badFkBody of [
+    { ...fkBody, admitted: false },
+    { ...fkBody, contains_float: true },
+    { ...fkBody, factor_dims: [513, 24], total_factored_dim: 537 },
+    { ...fkBody, total_factored_dim: 47 },
+    { ...fkBody, parity_verified: false },
+    { ...fkBody, predicted_bit: -1 },
+  ]) {
+    const badFk = { ...badFkBody, receipt_digest: domainDigest("vl.factored-koopman.v1", badFkBody) };
+    let rejected = false;
+    try {
+      auditFactoredKoopmanReceipt(badFk);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.factored-koopman.v1 unexpectedly accepted");
+    stage21Checks++;
+  }
+
+  const cfpBody = {
+    admitted: true,
+    carleman_dim: 5,
+    contains_float: false,
+    degree: 3,
+    discovery_method: "observed_unique_fit",
+    horizon_steps: 1000000000,
+    initial_capsule_digest: zero64s19,
+    interpreters_verified: ["python", "rust", "wasm"],
+    jumped_capsule_digest: zero64s19,
+    lean_module_sha256: zero64s19,
+    modulus_p: 257,
+    predicted_state: [12, 34],
+    schema: "vl.carleman-fp-capsule.v1",
+    status: "ADMITTED_CARLEMAN_FP",
+    three_way_parity_verified: true,
+    variety_verified: true,
+  };
+  const cfpOk = { ...cfpBody, receipt_digest: domainDigest("vl.carleman-fp-capsule.v1", cfpBody) };
+  if (auditCarlemanFpCapsuleReceipt(cfpOk).status !== "PASS") {
+    throw new AuditError("Valid vl.carleman-fp-capsule.v1 failed selftest");
+  }
+  stage21Checks++;
+  for (const badCfpBody of [
+    { ...cfpBody, modulus_p: 9 },
+    { ...cfpBody, degree: 1 },
+    { ...cfpBody, predicted_state: [257, 0] },
+    { ...cfpBody, interpreters_verified: ["python", "rust"], three_way_parity_verified: true },
+    { ...cfpBody, variety_verified: false },
+    { ...cfpBody, carleman_dim: 65 },
+  ]) {
+    const badCfp = { ...badCfpBody, receipt_digest: domainDigest("vl.carleman-fp-capsule.v1", badCfpBody) };
+    let rejected = false;
+    try {
+      auditCarlemanFpCapsuleReceipt(badCfp);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.carleman-fp-capsule.v1 unexpectedly accepted");
+    stage21Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2052,6 +2163,7 @@ export function runSelftest(vectorsPath = null) {
     stage18_checks: stage18Checks,
     stage19_checks: stage19Checks,
     stage20_checks: stage20Checks,
+    stage21_checks: stage21Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -3094,6 +3206,7 @@ const CAPSULE_JUMPABLE = new Set([
   "cubic_shear_u32",
   "affine_z32",
   "gf2_affine",
+  "carleman_fp",
   "rv32_block_z32",
   "rv32_block_gf2",
 ]);
@@ -3296,6 +3409,26 @@ export function auditKeyStateCapsule(bundle) {
         if (seenRg.has(ir)) throw new AuditError("rv32_block_gf2 duplicate reg_id");
         seenRg.add(ir);
       }
+    }
+  } else if (sub === "carleman_fp") {
+    if (!hasExactKeysJs(st, ["values"]) || !hasExactKeysJs(law, ["dim", "matrix", "modulus_p"])) {
+      throw new AuditError("Malformed carleman_fp capsule state/law");
+    }
+    const dim = reqInt(law.dim, "law.dim", 1, 64);
+    const modP = reqInt(law.modulus_p, "law.modulus_p", 2, 0x7fffffff);
+    if (!isPrimeJs(modP)) throw new AuditError("carleman_fp law.modulus_p must be prime");
+    if (!Array.isArray(st.values) || st.values.length !== dim) {
+      throw new AuditError("carleman_fp values length mismatch");
+    }
+    for (const v of st.values) reqInt(v, "state.values[]", 0, modP - 1);
+    if (!Array.isArray(law.matrix) || law.matrix.length !== dim) {
+      throw new AuditError("carleman_fp matrix rows mismatch");
+    }
+    for (const row of law.matrix) {
+      if (!Array.isArray(row) || row.length !== dim) {
+        throw new AuditError("carleman_fp matrix cols mismatch");
+      }
+      for (const mv of row) reqInt(mv, "law.matrix[][]", 0, modP - 1);
     }
   } else if (sub === "stream_observer") {
     if (
@@ -5301,6 +5434,271 @@ export function auditCompoundingLoopReceipt(bundle) {
   };
 }
 
+export function auditFactoredKoopmanReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("FactoredKoopmanReceipt must be a JSON object");
+  }
+  const expectedKeys = new Set([
+    "admitted",
+    "combinator_anf",
+    "contains_float",
+    "decomposition_kind",
+    "factor_count",
+    "factor_dims",
+    "flat_wall_exceeded",
+    "horizon_steps",
+    "interpreters_verified",
+    "lean_module_sha256",
+    "max_capsule_dim",
+    "parity_verified",
+    "predicted_bit",
+    "receipt_digest",
+    "schema",
+    "state_width",
+    "status",
+    "total_factored_dim",
+  ]);
+  const keys = Object.keys(bundle);
+  if (keys.length !== expectedKeys.size || !keys.every((k) => expectedKeys.has(k))) {
+    throw new AuditError("FactoredKoopmanReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.factored-koopman.v1") {
+    throw new AuditError("FactoredKoopmanReceipt schema must be vl.factored-koopman.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("FactoredKoopmanReceipt must declare contains_float=false");
+  }
+  if (typeof bundle.admitted !== "boolean") {
+    throw new AuditError("FactoredKoopmanReceipt admitted must be bool");
+  }
+  const verdict = bundle.status;
+  if (verdict !== "ADMITTED_FACTORED_KOOPMAN" && verdict !== "REFUSED_IRREDUCIBLE_KOOPMAN_WALL") {
+    throw new AuditError(`FactoredKoopmanReceipt invalid status ${verdict}`);
+  }
+  if (bundle.admitted !== (verdict === "ADMITTED_FACTORED_KOOPMAN")) {
+    throw new AuditError("FactoredKoopmanReceipt admitted/status contradiction");
+  }
+  if (typeof bundle.flat_wall_exceeded !== "boolean") {
+    throw new AuditError("FactoredKoopmanReceipt flat_wall_exceeded must be bool");
+  }
+  if (typeof bundle.parity_verified !== "boolean" || bundle.parity_verified !== bundle.admitted) {
+    throw new AuditError("FactoredKoopmanReceipt parity_verified must match admitted");
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`FactoredKoopmanReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  reqInt(bundle.state_width, "state_width", 2, 128);
+  const maxDim = reqInt(bundle.max_capsule_dim, "max_capsule_dim", 1, 512);
+  reqInt(bundle.horizon_steps, "horizon_steps", 0);
+  const fCount = reqInt(bundle.factor_count, "factor_count", 0, 32);
+  const totDim = reqInt(bundle.total_factored_dim, "total_factored_dim", 0);
+  if (!Array.isArray(bundle.factor_dims) || bundle.factor_dims.length !== fCount) {
+    throw new AuditError("FactoredKoopmanReceipt factor_dims length mismatch");
+  }
+  let sumDims = 0;
+  for (let i = 0; i < bundle.factor_dims.length; i++) {
+    sumDims += reqInt(bundle.factor_dims[i], `factor_dims[${i}]`, 1, maxDim);
+  }
+  if (sumDims !== totDim) {
+    throw new AuditError("FactoredKoopmanReceipt total_factored_dim must equal sum(factor_dims)");
+  }
+  const validDkinds = new Set([
+    "single_capsule",
+    "invariant_closure_product",
+    "skew_product_fiber",
+    "additive_split",
+    "refused_irreducible",
+  ]);
+  if (!validDkinds.has(bundle.decomposition_kind)) {
+    throw new AuditError(`FactoredKoopmanReceipt invalid decomposition_kind ${bundle.decomposition_kind}`);
+  }
+  if (!Array.isArray(bundle.combinator_anf)) {
+    throw new AuditError("FactoredKoopmanReceipt combinator_anf must be array");
+  }
+  for (let i = 0; i < bundle.combinator_anf.length; i++) {
+    reqInt(bundle.combinator_anf[i], `combinator_anf[${i}]`, 0);
+  }
+  const interps = bundle.interpreters_verified;
+  if (!Array.isArray(interps) || !interps.every((x) => typeof x === "string" && x.trim().length > 0)) {
+    throw new AuditError("FactoredKoopmanReceipt interpreters_verified must be string array");
+  }
+  const sortedInterps = Array.from(new Set(interps)).sort(compareCodePoints);
+  if (sortedInterps.length !== interps.length || interps.some((v, i) => v !== sortedInterps[i])) {
+    throw new AuditError("FactoredKoopmanReceipt interpreters_verified must be strictly sorted unique");
+  }
+  const predBit = reqInt(bundle.predicted_bit, "predicted_bit", -1, 1);
+  if (bundle.admitted) {
+    if (fCount < 1 || bundle.decomposition_kind === "refused_irreducible") {
+      throw new AuditError("Admitted FactoredKoopmanReceipt requires >=1 factor and valid decomposition_kind");
+    }
+    if (predBit !== 0 && predBit !== 1) {
+      throw new AuditError("Admitted FactoredKoopmanReceipt predicted_bit must be 0 or 1");
+    }
+    if (!interps.includes("python")) {
+      throw new AuditError("Admitted FactoredKoopmanReceipt must include python");
+    }
+  } else {
+    if (
+      fCount !== 0 ||
+      bundle.decomposition_kind !== "refused_irreducible" ||
+      predBit !== -1 ||
+      interps.length !== 0 ||
+      bundle.combinator_anf.length !== 0
+    ) {
+      throw new AuditError("Refused FactoredKoopmanReceipt must have empty factors/combinator/interpreters");
+    }
+  }
+  requireSha256HexJs(bundle.lean_module_sha256, "lean_module_sha256");
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.factored-koopman.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("FactoredKoopmanReceipt receipt_digest mismatch");
+  }
+  return {
+    admitted: bundle.admitted,
+    factor_count: fCount,
+    receipt_digest: expRdg,
+    status: "PASS",
+    total_factored_dim: totDim,
+    verdict,
+  };
+}
+
+export function auditCarlemanFpCapsuleReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("CarlemanFpCapsuleReceipt must be a JSON object");
+  }
+  const expectedKeys = new Set([
+    "admitted",
+    "carleman_dim",
+    "contains_float",
+    "degree",
+    "discovery_method",
+    "horizon_steps",
+    "initial_capsule_digest",
+    "interpreters_verified",
+    "jumped_capsule_digest",
+    "lean_module_sha256",
+    "modulus_p",
+    "predicted_state",
+    "receipt_digest",
+    "schema",
+    "status",
+    "three_way_parity_verified",
+    "variety_verified",
+  ]);
+  const keys = Object.keys(bundle);
+  if (keys.length !== expectedKeys.size || !keys.every((k) => expectedKeys.has(k))) {
+    throw new AuditError("CarlemanFpCapsuleReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.carleman-fp-capsule.v1") {
+    throw new AuditError("CarlemanFpCapsuleReceipt schema must be vl.carleman-fp-capsule.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("CarlemanFpCapsuleReceipt must declare contains_float=false");
+  }
+  if (typeof bundle.admitted !== "boolean") {
+    throw new AuditError("CarlemanFpCapsuleReceipt admitted must be bool");
+  }
+  const verdict = bundle.status;
+  const validStatuses = new Set([
+    "ADMITTED_CARLEMAN_FP",
+    "REFUSED_CARLEMAN_DIMENSION_WALL",
+    "REFUSED_UNIDENTIFIED_FP_LAW",
+  ]);
+  if (!validStatuses.has(verdict)) {
+    throw new AuditError(`CarlemanFpCapsuleReceipt invalid status ${verdict}`);
+  }
+  if (bundle.admitted !== (verdict === "ADMITTED_CARLEMAN_FP")) {
+    throw new AuditError("CarlemanFpCapsuleReceipt admitted/status contradiction");
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`CarlemanFpCapsuleReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const modP = reqInt(bundle.modulus_p, "modulus_p", 3, 0x7fffffff);
+  if (!isPrimeJs(modP)) {
+    throw new AuditError("CarlemanFpCapsuleReceipt modulus_p must be odd prime");
+  }
+  const cdim = reqInt(bundle.carleman_dim, "carleman_dim", 0, 64);
+  const deg = reqInt(bundle.degree, "degree", 0, 16);
+  reqInt(bundle.horizon_steps, "horizon_steps", 0);
+  if (!["observed_unique_fit", "declared_polynomial", "refused"].includes(bundle.discovery_method)) {
+    throw new AuditError(`CarlemanFpCapsuleReceipt invalid discovery_method ${bundle.discovery_method}`);
+  }
+  const interps = bundle.interpreters_verified;
+  if (!Array.isArray(interps) || !interps.every((x) => typeof x === "string" && x.trim().length > 0)) {
+    throw new AuditError("CarlemanFpCapsuleReceipt interpreters_verified must be string array");
+  }
+  const sortedInterps = Array.from(new Set(interps)).sort(compareCodePoints);
+  if (sortedInterps.length !== interps.length || interps.some((v, i) => v !== sortedInterps[i])) {
+    throw new AuditError("CarlemanFpCapsuleReceipt interpreters_verified must be strictly sorted unique");
+  }
+  const predState = bundle.predicted_state;
+  if (!Array.isArray(predState)) {
+    throw new AuditError("CarlemanFpCapsuleReceipt predicted_state must be array");
+  }
+  for (let i = 0; i < predState.length; i++) {
+    reqInt(predState[i], `predicted_state[${i}]`, 0, modP - 1);
+  }
+  if (typeof bundle.three_way_parity_verified !== "boolean" || typeof bundle.variety_verified !== "boolean") {
+    throw new AuditError("CarlemanFpCapsuleReceipt parity/variety flags must be bool");
+  }
+  if (bundle.admitted) {
+    if (cdim < 1 || deg < 2 || bundle.discovery_method === "refused" || predState.length === 0) {
+      throw new AuditError("Admitted CarlemanFpCapsuleReceipt requires carleman_dim>=1, degree>=2, non-empty predicted_state");
+    }
+    if (bundle.variety_verified !== true) {
+      throw new AuditError("Admitted CarlemanFpCapsuleReceipt requires variety_verified=true");
+    }
+    const expTwp = ["python", "rust", "wasm"].every((k) => interps.includes(k));
+    if (bundle.three_way_parity_verified !== expTwp) {
+      throw new AuditError("CarlemanFpCapsuleReceipt three_way_parity_verified disagrees with interpreters_verified");
+    }
+    if (!interps.includes("python")) {
+      throw new AuditError("Admitted CarlemanFpCapsuleReceipt must include python");
+    }
+  } else {
+    if (
+      cdim !== 0 ||
+      deg !== 0 ||
+      bundle.discovery_method !== "refused" ||
+      predState.length !== 0 ||
+      interps.length !== 0 ||
+      bundle.three_way_parity_verified ||
+      bundle.variety_verified
+    ) {
+      throw new AuditError("Refused CarlemanFpCapsuleReceipt must have zeroed dimensions and false flags");
+    }
+  }
+  for (const hf of ["initial_capsule_digest", "jumped_capsule_digest", "lean_module_sha256"]) {
+    requireSha256HexJs(bundle[hf], hf);
+  }
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.carleman-fp-capsule.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("CarlemanFpCapsuleReceipt receipt_digest mismatch");
+  }
+  return {
+    admitted: bundle.admitted,
+    carleman_dim: cdim,
+    modulus_p: modP,
+    receipt_digest: expRdg,
+    status: "PASS",
+    three_way_parity_verified: bundle.three_way_parity_verified,
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -5361,6 +5759,10 @@ export function auditAnyBundle(bundle) {
       return auditCrossWaveEvidenceReceipt(bundle);
     case "vl.compounding-loop.v1":
       return auditCompoundingLoopReceipt(bundle);
+    case "vl.factored-koopman.v1":
+      return auditFactoredKoopmanReceipt(bundle);
+    case "vl.carleman-fp-capsule.v1":
+      return auditCarlemanFpCapsuleReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -5397,7 +5799,9 @@ if (isMain) {
         bundle.schema === "vl.bootstrap-manifest.v1" ||
         bundle.schema === "vl.chat-turn.v1" ||
         bundle.schema === "vl.cross-wave-evidence.v1" ||
-        bundle.schema === "vl.compounding-loop.v1")
+        bundle.schema === "vl.compounding-loop.v1" ||
+        bundle.schema === "vl.factored-koopman.v1" ||
+        bundle.schema === "vl.carleman-fp-capsule.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

@@ -2399,6 +2399,7 @@ pub unsafe extern "C" fn vl_rho_atlas_build_i32(
 //       Kind 2: `cubic_shear_u32` (bijective Word32 cubic shear, signed steps)
 //       Kind 3: `affine_z32` / `rv32_block_z32` (1..=5D matrix power mod 2^32)
 //       Kind 4: `gf2_affine` / `rv32_block_gf2` (1..=8 u64-word Four-Russians GF(2))
+//       Kind 5: `carleman_fp` (1..=64D exact prime-field F_p matrix power, p prime <= 2^31-1)
 // ============================================================================
 
 pub const VLKC_MAGIC: [u8; 4] = *b"VLKC";
@@ -2408,6 +2409,83 @@ pub const VLKC_KIND_LCG_MOD: u8 = 1;
 pub const VLKC_KIND_CUBIC_SHEAR_U32: u8 = 2;
 pub const VLKC_KIND_AFFINE_Z32: u8 = 3;
 pub const VLKC_KIND_GF2_AFFINE: u8 = 4;
+pub const VLKC_KIND_CARLEMAN_FP: u8 = 5;
+pub const VLKC_CARLEMAN_FP_MAX_DIM: usize = 64;
+
+#[inline]
+pub fn is_prime_u32(p: u32) -> bool {
+    if p < 2 || p > 0x7FFF_FFFF {
+        return false;
+    }
+    if p == 2 || p == 3 {
+        return true;
+    }
+    if (p & 1) == 0 || p % 3 == 0 {
+        return false;
+    }
+    let mut d: u64 = 5;
+    let pu = p as u64;
+    while d * d <= pu {
+        if pu % d == 0 || pu % (d + 2) == 0 {
+            return false;
+        }
+        d += 6;
+    }
+    true
+}
+
+fn mat_mul_fp(dim: usize, p: u64, a: &[u32], b: &[u32], out: &mut [u32]) {
+    let nn = dim * dim;
+    for slot in &mut out[..nn] {
+        *slot = 0;
+    }
+    for i in 0..dim {
+        let row_a = i * dim;
+        for k in 0..dim {
+            let aik = a[row_a + k] as u64;
+            if aik != 0 {
+                let row_b = k * dim;
+                for j in 0..dim {
+                    let cur = out[row_a + j] as u64;
+                    out[row_a + j] = ((cur + aik * (b[row_b + j] as u64)) % p) as u32;
+                }
+            }
+        }
+    }
+}
+
+pub fn mat_pow_vec_fp(dim: usize, modulus_p: u32, mat: &[u32], state: &[u32], steps: u64) -> Vec<u32> {
+    let p = modulus_p as u64;
+    let nn = dim * dim;
+    let mut acc = vec![0u32; nn];
+    for i in 0..dim {
+        acc[i * dim + i] = 1 % modulus_p;
+    }
+    let mut cur = mat[..nn].to_vec();
+    let mut tmp = vec![0u32; nn];
+    let mut n = steps;
+    while n > 0 {
+        if (n & 1) == 1 {
+            mat_mul_fp(dim, p, &cur, &acc, &mut tmp);
+            acc.copy_from_slice(&tmp);
+        }
+        n >>= 1;
+        if n > 0 {
+            mat_mul_fp(dim, p, &cur, &cur, &mut tmp);
+            cur.copy_from_slice(&tmp);
+        }
+    }
+    let mut out = vec![0u32; dim];
+    for i in 0..dim {
+        let mut s: u64 = 0;
+        let row_off = i * dim;
+        for j in 0..dim {
+            s = (s + (acc[row_off + j] as u64) * (state[j] as u64)) % p;
+        }
+        out[i] = s as u32;
+    }
+    out
+}
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -2645,6 +2723,50 @@ pub fn capsule_step_binary(
             out[24..32].copy_from_slice(&new_tick.to_le_bytes());
             for (i, &word) in x_out.iter().enumerate().take(n_words) {
                 out[68 + 8 * i..68 + 8 * i + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            *digest_out = sha256_bytes(&out[..expected_len]);
+            expected_len as i32
+        }
+        VLKC_KIND_CARLEMAN_FP => {
+            if input.len() < 72 || delta_steps < 0 {
+                return -3;
+            }
+            let dim = read_u16_le(input, 64) as usize;
+            let reserved = read_u16_le(input, 66);
+            let modulus_p = read_u32_le(input, 68);
+            if dim == 0
+                || dim > VLKC_CARLEMAN_FP_MAX_DIM
+                || reserved != 0
+                || !is_prime_u32(modulus_p)
+            {
+                return -2;
+            }
+            let expected_len = 72 + 4 * dim + 4 * dim * dim;
+            if input.len() != expected_len {
+                return -3;
+            }
+            let mut state = vec![0u32; dim];
+            for (i, slot) in state.iter_mut().enumerate() {
+                let v = read_u32_le(input, 72 + 4 * i);
+                if v >= modulus_p {
+                    return -2;
+                }
+                *slot = v;
+            }
+            let mat_off = 72 + 4 * dim;
+            let mut mat = vec![0u32; dim * dim];
+            for (i, slot) in mat.iter_mut().enumerate() {
+                let v = read_u32_le(input, mat_off + 4 * i);
+                if v >= modulus_p {
+                    return -2;
+                }
+                *slot = v;
+            }
+            let next_state = mat_pow_vec_fp(dim, modulus_p, &mat, &state, delta_steps as u64);
+            out[..expected_len].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            for (i, &val) in next_state.iter().enumerate() {
+                out[72 + 4 * i..72 + 4 * i + 4].copy_from_slice(&val.to_le_bytes());
             }
             *digest_out = sha256_bytes(&out[..expected_len]);
             expected_len as i32
@@ -4476,5 +4598,68 @@ mod tests {
             unsafe { vl_fab16m_hrw_select(0, packed.as_ptr(), (i32::MAX as usize) + 1) },
             -1
         );
+    }
+
+    #[test]
+    fn test_stage21_vlkc_carleman_fp_repeated_squaring_and_refusals() {
+        // Quadratic triangular polynomial system over F_257:
+        //   y_{t+1} = (3*y_t + 5) mod 257
+        //   x_{t+1} = (2*x_t + 7*y_t^2 + 11*y_t + 13) mod 257
+        // Exact Carleman basis: [1, x, y, y^2] (dim = 4)
+        let p: u32 = 257;
+        let dim: usize = 4;
+        let y0: u32 = 17;
+        let x0: u32 = 42;
+        let state = [1u32, x0, y0, (y0 * y0) % p];
+        // Rows:
+        // 1'   = 1
+        // x'   = 13*1 + 2*x + 11*y + 7*y^2
+        // y'   = 5*1  + 0*x + 3*y  + 0*y^2
+        // y'^2 = 25*1 + 0*x + 30*y + 9*y^2
+        let mat: [u32; 16] = [
+            1, 0, 0, 0,
+            13, 2, 11, 7,
+            5, 0, 3, 0,
+            25, 0, 30, 9,
+        ];
+        let expected_len = 72 + 4 * dim + 4 * dim * dim;
+        let mut cap = vec![0u8; expected_len];
+        cap[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap[4] = VLKC_VERSION;
+        cap[5] = VLKC_KIND_CARLEMAN_FP;
+        cap[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap[64..66].copy_from_slice(&(dim as u16).to_le_bytes());
+        cap[68..72].copy_from_slice(&p.to_le_bytes());
+        for (i, &v) in state.iter().enumerate() {
+            cap[72 + 4 * i..72 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in mat.iter().enumerate() {
+            cap[72 + 4 * dim + 4 * i..72 + 4 * dim + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out = vec![0u8; expected_len];
+        let mut dg = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap, 1000, &mut out, &mut dg), expected_len as i32);
+        let mut rx = x0 as u64;
+        let mut ry = y0 as u64;
+        for _ in 0..1000 {
+            let nx = (2 * rx + 7 * ry * ry + 11 * ry + 13) % (p as u64);
+            let ny = (3 * ry + 5) % (p as u64);
+            rx = nx;
+            ry = ny;
+        }
+        assert_eq!(read_u32_le(&out, 72), 1);
+        assert_eq!(read_u32_le(&out, 76), rx as u32);
+        assert_eq!(read_u32_le(&out, 80), ry as u32);
+        assert_eq!(read_u32_le(&out, 84), ((ry * ry) % (p as u64)) as u32);
+        assert_eq!(dg, sha256_bytes(&out));
+
+        // Non-prime modulus (e.g. 9) and out-of-range state entry refused fail-closed
+        let mut bad_p = cap.clone();
+        bad_p[68..72].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(capsule_step_binary(&bad_p, 10, &mut out, &mut dg), -2);
+        let mut bad_v = cap.clone();
+        bad_v[76..80].copy_from_slice(&257u32.to_le_bytes());
+        assert_eq!(capsule_step_binary(&bad_v, 10, &mut out, &mut dg), -2);
+        assert_eq!(capsule_step_binary(&cap, -1, &mut out, &mut dg), -3);
     }
 }

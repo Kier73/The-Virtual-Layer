@@ -40,6 +40,8 @@ VLKC_KIND_LCG_MOD: int = 1
 VLKC_KIND_CUBIC_SHEAR_U32: int = 2
 VLKC_KIND_AFFINE_Z32: int = 3
 VLKC_KIND_GF2_AFFINE: int = 4
+VLKC_KIND_CARLEMAN_FP: int = 5
+VLKC_CARLEMAN_FP_MAX_DIM: int = 64
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _UINT_DEC_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,20})\Z")
@@ -56,6 +58,7 @@ _JUMPABLE_SUBSTRATES: frozenset[str] = frozenset(
         "cubic_shear_u32",
         "affine_z32",
         "gf2_affine",
+        "carleman_fp",
         "rv32_block_z32",
         "rv32_block_gf2",
     }
@@ -350,6 +353,32 @@ def _validate_substrate_state_law(
                 if not (1 <= irid <= 31) or irid in seen_rids_gf2:
                     raise CapsuleError("Invalid or duplicate RV32 register id.")
                 seen_rids_gf2.add(irid)
+    elif substrate == "carleman_fp":
+        if set(state.keys()) != {"values"} or set(law.keys()) != {"dim", "matrix", "modulus_p"}:
+            raise CapsuleError("Malformed carleman_fp state or law keys.")
+        dim = _req_non_bool_int(law["dim"], "law.dim")
+        modulus_p = _req_non_bool_int(law["modulus_p"], "law.modulus_p")
+        if not (1 <= dim <= VLKC_CARLEMAN_FP_MAX_DIM):
+            raise CapsuleError(f"carleman_fp requires 1 <= dim <= {VLKC_CARLEMAN_FP_MAX_DIM}.")
+        if not BRIDGE._is_prime_u32(modulus_p):
+            raise CapsuleError("carleman_fp requires prime modulus_p in [2, 2^31-1].")
+        vals = state["values"]
+        mat = law["matrix"]
+        if not isinstance(vals, list) or len(vals) != dim:
+            raise CapsuleError("carleman_fp state.values length must equal dim.")
+        for idx, v in enumerate(vals):
+            iv = _req_non_bool_int(v, f"state.values[{idx}]")
+            if not (0 <= iv < modulus_p):
+                raise CapsuleError("carleman_fp state values must be in [0, modulus_p).")
+        if not isinstance(mat, list) or len(mat) != dim:
+            raise CapsuleError("carleman_fp law.matrix must be dim x dim.")
+        for r_idx, row in enumerate(mat):
+            if not isinstance(row, list) or len(row) != dim:
+                raise CapsuleError(f"carleman_fp matrix row {r_idx} length mismatch.")
+            for c_idx, mv in enumerate(row):
+                imv = _req_non_bool_int(mv, f"law.matrix[{r_idx}][{c_idx}]")
+                if not (0 <= imv < modulus_p):
+                    raise CapsuleError("carleman_fp matrix entries must be in [0, modulus_p).")
     elif substrate == "stream_observer":
         req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
         req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
@@ -667,6 +696,8 @@ class KeyStateCapsule:
             if self.substrate == "rv32_block_gf2":
                 rem = int(self.state["trips_remaining"])
                 next_state["trips_remaining"] = max(0, rem - delta)
+        elif self.substrate == "carleman_fp":
+            next_state["values"] = list(decoded["values"])
 
         next_cap = KeyStateCapsule(
             capsule_id=self.capsule_id,
@@ -848,6 +879,43 @@ class KeyStateCapsule:
                 "b_words_dec": [str(int(w) & _U64_MAX) for w in b_words],
                 "n_words": int(n_words),
             },
+            external_anchors=tuple(external_anchors),
+            local_memory_budget=LocalMemoryBudget(
+                max_local_bytes=max(max_local_bytes, wire_len), resident_bytes=wire_len
+            ),
+        )
+
+    @classmethod
+    def from_carleman_fp(
+        cls,
+        *,
+        capsule_id: str,
+        modulus_p: int,
+        values: Sequence[int],
+        matrix: Sequence[Sequence[int]],
+        clock_id: str = "obs.carleman_fp",
+        origin: int = 0,
+        stride: int = 1,
+        tick: int = 0,
+        intention_scope: str = "field:fp_carleman",
+        external_anchors: Sequence[ExternalSpaceAnchor] = (),
+        max_local_bytes: int = 65536,
+    ) -> KeyStateCapsule:
+        p = _req_non_bool_int(modulus_p, "modulus_p")
+        if not BRIDGE._is_prime_u32(p):
+            raise CapsuleError(f"carleman_fp requires prime modulus_p in [2, 2^31-1], got {p!r}.")
+        dim = len(values)
+        norm_vals = [int(v) % p for v in values]
+        norm_mat = [[int(v) % p for v in row] for row in matrix]
+        wire_len = 72 + 4 * dim + 4 * dim * dim
+        return cls(
+            capsule_id=capsule_id,
+            substrate="carleman_fp",
+            epistemic_status=EpistemicStatus.CERTIFIED_GROUND.value,
+            observable_time={"clock_id": clock_id, "origin": origin, "stride": stride, "tick": tick},
+            intention_scope=intention_scope,
+            state={"values": norm_vals},
+            law={"dim": dim, "matrix": norm_mat, "modulus_p": p},
             external_anchors=tuple(external_anchors),
             local_memory_budget=LocalMemoryBudget(
                 max_local_bytes=max(max_local_bytes, wire_len), resident_bytes=wire_len
@@ -1087,6 +1155,17 @@ def encode_vlkc_binary(capsule: KeyStateCapsule) -> bytes:
             + struct.pack(f"<{n_words}Q", *b_w)
             + a_bytes
         )
+    elif capsule.substrate == "carleman_fp":
+        kind = VLKC_KIND_CARLEMAN_FP
+        dim = int(capsule.law["dim"])
+        modulus_p = int(capsule.law["modulus_p"])
+        vals = [int(v) for v in capsule.state["values"]]
+        flat_mat = [int(v) for row in capsule.law["matrix"] for v in row]
+        body = (
+            struct.pack("<HHI", dim, 0, modulus_p)
+            + struct.pack(f"<{dim}I", *vals)
+            + struct.pack(f"<{dim * dim}I", *flat_mat)
+        )
     else:
         raise CapsuleError(f"Unsupported binary capsule substrate {capsule.substrate!r}.")
 
@@ -1185,6 +1264,31 @@ def decode_vlkc_binary(raw: bytes | bytearray) -> dict[str, Any]:
                 "n_words": n_words,
                 "substrate": "rv32_block_gf2" if (flags & 1) else "gf2_affine",
                 "words": x_w,
+            }
+        )
+    elif kind == VLKC_KIND_CARLEMAN_FP:
+        if len(buf) < 72:
+            raise CapsuleError("Truncated VLKC carleman_fp payload.")
+        dim, reserved, modulus_p = struct.unpack_from("<HHI", buf, 64)
+        if not (1 <= dim <= VLKC_CARLEMAN_FP_MAX_DIM) or reserved != 0 or not BRIDGE._is_prime_u32(modulus_p):
+            raise CapsuleError("Invalid VLKC carleman_fp header/modulus_p.")
+        exp_len = 72 + 4 * dim + 4 * dim * dim
+        if len(buf) != exp_len:
+            raise CapsuleError("VLKC carleman_fp length mismatch.")
+        vals = list(struct.unpack_from(f"<{dim}I", buf, 72))
+        if any(v >= modulus_p for v in vals):
+            raise CapsuleError("VLKC carleman_fp state entry >= modulus_p.")
+        flat_m = struct.unpack_from(f"<{dim * dim}I", buf, 72 + 4 * dim)
+        if any(v >= modulus_p for v in flat_m):
+            raise CapsuleError("VLKC carleman_fp matrix entry >= modulus_p.")
+        mat = [list(flat_m[i * dim : (i + 1) * dim]) for i in range(dim)]
+        base.update(
+            {
+                "dim": dim,
+                "matrix": mat,
+                "modulus_p": modulus_p,
+                "substrate": "carleman_fp",
+                "values": vals,
             }
         )
     else:

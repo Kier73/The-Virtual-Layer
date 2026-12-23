@@ -25,6 +25,9 @@ static mut SCRATCH_OUT: [u8; 64] = [0u8; 64];
 static mut SCRATCH_CAPSULE_OUT: [u8; 65536] = [0u8; 65536];
 static mut GF2_CUR_A: [u64; 4096] = [0u64; 4096];
 static mut GF2_NXT_A: [u64; 4096] = [0u64; 4096];
+static mut FP_CUR_M: [u32; 4096] = [0u32; 4096];
+static mut FP_ACC_M: [u32; 4096] = [0u32; 4096];
+static mut FP_TMP_M: [u32; 4096] = [0u32; 4096];
 static mut SHA_STATE_H: [u32; 8] = [0u32; 8];
 static mut SHA_STATE_BUF: [u8; 64] = [0u8; 64];
 static mut SHA_STATE_BUF_LEN: usize = 0;
@@ -444,6 +447,55 @@ fn read_i64_le(buf: &[u8], off: usize) -> i64 {
     ])
 }
 
+fn is_prime_u32(p: u32) -> bool {
+    if p < 2 || p > 0x7FFF_FFFF {
+        return false;
+    }
+    if p == 2 || p == 3 {
+        return true;
+    }
+    if (p & 1) == 0 || p % 3 == 0 {
+        return false;
+    }
+    let mut d: u64 = 5;
+    let pu = p as u64;
+    while d * d <= pu {
+        if pu % d == 0 || pu % (d + 2) == 0 {
+            return false;
+        }
+        d += 6;
+    }
+    true
+}
+
+fn mat_mul_fp_wasm(dim: usize, p: u64, a: &[u32], b: &[u32], out: &mut [u32]) {
+    let nn = dim * dim;
+    let mut idx = 0usize;
+    while idx < nn {
+        out[idx] = 0;
+        idx += 1;
+    }
+    let mut i = 0usize;
+    while i < dim {
+        let row_a = i * dim;
+        let mut k = 0usize;
+        while k < dim {
+            let aik = a[row_a + k] as u64;
+            if aik != 0 {
+                let row_b = k * dim;
+                let mut j = 0usize;
+                while j < dim {
+                    let cur = out[row_a + j] as u64;
+                    out[row_a + j] = ((cur + aik * (b[row_b + j] as u64)) % p) as u32;
+                    j += 1;
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+}
+
 fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
     let mut out = [0u32; 25];
     let mut i = 0usize;
@@ -758,6 +810,95 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             i = 0;
             while i < n_words {
                 out[68 + 8 * i..68 + 8 * i + 8].copy_from_slice(&state[i].to_le_bytes());
+                i += 1;
+            }
+            dg_out.copy_from_slice(&sha256_slice(out));
+            expected_len as i32
+        }
+        5 => {
+            if in_len < 72 || delta_steps < 0 {
+                return -3;
+            }
+            let dim = read_u16_le(input, 64) as usize;
+            let reserved = read_u16_le(input, 66);
+            let modulus_p = read_u32_le(input, 68);
+            if dim == 0 || dim > 64 || reserved != 0 || !is_prime_u32(modulus_p) {
+                return -2;
+            }
+            let expected_len = 72 + 4 * dim + 4 * dim * dim;
+            if in_len != expected_len {
+                return -3;
+            }
+            let mut state = [0u32; 64];
+            let mut i = 0usize;
+            while i < dim {
+                let v = read_u32_le(input, 72 + 4 * i);
+                if v >= modulus_p {
+                    return -2;
+                }
+                state[i] = v;
+                i += 1;
+            }
+            let mat_off = 72 + 4 * dim;
+            let nn = dim * dim;
+            let cur_m = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(FP_CUR_M) as *mut u32,
+                nn,
+            );
+            let acc_m = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(FP_ACC_M) as *mut u32,
+                nn,
+            );
+            let tmp_m = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(FP_TMP_M) as *mut u32,
+                nn,
+            );
+            i = 0;
+            while i < nn {
+                let v = read_u32_le(input, mat_off + 4 * i);
+                if v >= modulus_p {
+                    return -2;
+                }
+                cur_m[i] = v;
+                acc_m[i] = 0;
+                i += 1;
+            }
+            i = 0;
+            while i < dim {
+                acc_m[i * dim + i] = 1 % modulus_p;
+                i += 1;
+            }
+            let p64 = modulus_p as u64;
+            let mut n = delta_steps as u64;
+            while n > 0 {
+                if (n & 1) == 1 {
+                    mat_mul_fp_wasm(dim, p64, cur_m, acc_m, tmp_m);
+                    acc_m.copy_from_slice(tmp_m);
+                }
+                n >>= 1;
+                if n > 0 {
+                    mat_mul_fp_wasm(dim, p64, cur_m, cur_m, tmp_m);
+                    cur_m.copy_from_slice(tmp_m);
+                }
+            }
+            let mut next_state = [0u32; 64];
+            i = 0;
+            while i < dim {
+                let mut s: u64 = 0;
+                let row_off = i * dim;
+                let mut j = 0usize;
+                while j < dim {
+                    s = (s + (acc_m[row_off + j] as u64) * (state[j] as u64)) % p64;
+                    j += 1;
+                }
+                next_state[i] = s as u32;
+                i += 1;
+            }
+            out.copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            i = 0;
+            while i < dim {
+                out[72 + 4 * i..72 + 4 * i + 4].copy_from_slice(&next_state[i].to_le_bytes());
                 i += 1;
             }
             dg_out.copy_from_slice(&sha256_slice(out));
@@ -1199,6 +1340,46 @@ mod tests {
             assert!(win == 0 || win == 1);
             assert_eq!(vl_wasm_fab16m_hrw_select(16_777_216, 2), -2);
             assert_eq!(vl_wasm_fab16m_hrw_select(0, 0), -1);
+
+            // Stage 21 VLKC Kind 5 (carleman_fp) quadratic triangular system mod 257
+            let p: u32 = 257;
+            let dim: usize = 4;
+            let exp_len = 72 + 4 * dim + 4 * dim * dim;
+            let mut cap = [0u8; 72 + 16 + 64];
+            cap[0..4].copy_from_slice(b"VLKC");
+            cap[4] = 1;
+            cap[5] = 5;
+            cap[16..24].copy_from_slice(&1u64.to_le_bytes());
+            cap[64..66].copy_from_slice(&(dim as u16).to_le_bytes());
+            cap[68..72].copy_from_slice(&p.to_le_bytes());
+            let st = [1u32, 42, 17, (17 * 17) % p];
+            for (idx, &v) in st.iter().enumerate() {
+                cap[72 + 4 * idx..72 + 4 * idx + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mat: [u32; 16] = [
+                1, 0, 0, 0,
+                13, 2, 11, 7,
+                5, 0, 3, 0,
+                25, 0, 30, 9,
+            ];
+            for (idx, &v) in mat.iter().enumerate() {
+                cap[88 + 4 * idx..88 + 4 * idx + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            core::ptr::copy_nonoverlapping(cap.as_ptr(), in_p, exp_len);
+            let rc = vl_wasm_capsule_step(exp_len, 1000);
+            assert_eq!(rc, exp_len as i32);
+            let out_p = vl_wasm_capsule_out_ptr();
+            let out_slice = core::slice::from_raw_parts(out_p, exp_len);
+            let mut rx = 42u64;
+            let mut ry = 17u64;
+            for _ in 0..1000 {
+                let nx = (2 * rx + 7 * ry * ry + 11 * ry + 13) % (p as u64);
+                let ny = (3 * ry + 5) % (p as u64);
+                rx = nx;
+                ry = ny;
+            }
+            assert_eq!(read_u32_le(out_slice, 76), rx as u32);
+            assert_eq!(read_u32_le(out_slice, 80), ry as u32);
         }
     }
 }

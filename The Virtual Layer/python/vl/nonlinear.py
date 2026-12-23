@@ -1036,3 +1036,927 @@ def route_observable_with_representation_revision(
                 "route": "revised-z2n-coordinate-arithmetic",
             }
         raise
+
+
+# ============================================================================
+# 7. Stage 21 (`U_{1.1}`): Factored Multi-Capsule Koopman (`K_1 ⋊ ... ⋊ K_r`)
+#    & Exact Prime-Field F_p Polynomial Carleman Discovery + VLKC Kind 5 Lift
+# ============================================================================
+
+
+def _anf_vars_in_poly(poly: Sequence[int]) -> set[int]:
+    used: set[int] = set()
+    for mask in poly:
+        bits = int(mask)
+        while bits:
+            lsb = bits & -bits
+            used.add(lsb.bit_length() - 1)
+            bits ^= lsb
+    return used
+
+
+def _dependency_closures(operator_anf: Sequence[tuple[int, ...]]) -> list[frozenset[int]]:
+    """Compute exact backward causal dependency closure D(v) for each variable v in 0..n-1."""
+    n = len(operator_anf)
+    direct = [_anf_vars_in_poly(row) for row in operator_anf]
+    closures: list[frozenset[int]] = []
+    for v in range(n):
+        seen: set[int] = {v}
+        stack = [v]
+        while stack:
+            cur = stack.pop()
+            for dep in direct[cur]:
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        closures.append(frozenset(seen))
+    return closures
+
+
+def _remap_anf_to_subset(
+    poly: Sequence[int], subset_sorted: Sequence[int]
+) -> tuple[int, ...]:
+    """Remap monomial bitmasks from ambient indices to local indices `0..len(subset_sorted)-1`."""
+    pos = {v: idx for idx, v in enumerate(subset_sorted)}
+    out: set[int] = set()
+    for mask in poly:
+        bits = int(mask)
+        new_m = 0
+        while bits:
+            lsb = bits & -bits
+            v = lsb.bit_length() - 1
+            if v not in pos:
+                raise NonlinearLiftRefused(f"Variable {v} outside invariant factor subset {subset_sorted}.")
+            new_m |= 1 << pos[v]
+            bits ^= lsb
+        if new_m in out:
+            out.remove(new_m)
+        else:
+            out.add(new_m)
+    return tuple(sorted(out))
+
+
+@dataclass(frozen=True)
+class KoopmanFactorSpec:
+    """Single bounded-dimension invariant Koopman factor (`dim <= max_capsule_dim <= 512`)."""
+
+    factor_index: int
+    var_indices: tuple[int, ...]
+    local_observers_anf: tuple[tuple[int, ...], ...]
+    lift: BooleanKoopmanLift
+    readout_masks: tuple[int, ...]  # bitmask over `lift.basis_anf` per local observer
+
+    @property
+    def koopman_dim(self) -> int:
+        return len(self.lift.basis_anf)
+
+    def project_state(self, ambient_state: int) -> int:
+        local = 0
+        for idx, v in enumerate(self.var_indices):
+            if (ambient_state >> v) & 1:
+                local |= 1 << idx
+        return local
+
+    def to_vlkc_capsule(
+        self,
+        *,
+        capsule_id: str,
+        ambient_state: int,
+        clock_id: str = "stage21.factored_koopman",
+        intention_scope: str = "stage21:factored_koopman_factor",
+        external_anchors: Sequence[Any] = (),
+    ) -> Any:
+        from vl.capsule import KeyStateCapsule
+
+        m_dim = self.koopman_dim
+        if not (1 <= m_dim <= 512):
+            raise NonlinearLiftRefused(f"Factor Koopman dim {m_dim} exceeds 512-bit VLKC bound.")
+        n_words = (m_dim + 63) // 64
+        width = 64 * n_words
+        mask64 = (1 << 64) - 1
+        k_mat = self.lift.koopman_matrices[0]
+        a_cols = [0] * (width * n_words)
+        for j in range(m_dim):
+            col_int = 0
+            for i in range(m_dim):
+                if k_mat[i][j]:
+                    col_int |= 1 << i
+            base_off = j * n_words
+            for u in range(n_words):
+                a_cols[base_off + u] = (col_int >> (64 * u)) & mask64
+
+        local_s = self.project_state(ambient_state)
+        x_int = 0
+        for i, poly in enumerate(self.lift.basis_anf):
+            if anf_eval(poly, local_s):
+                x_int |= 1 << i
+        x_words = [(x_int >> (64 * u)) & mask64 for u in range(n_words)]
+        return KeyStateCapsule.from_gf2_affine(
+            capsule_id=capsule_id,
+            n_words=n_words,
+            x_words=x_words,
+            b_words=[0] * n_words,
+            a_cols=a_cols,
+            clock_id=clock_id,
+            origin=0,
+            stride=1,
+            tick=0,
+            intention_scope=intention_scope,
+            external_anchors=external_anchors,
+            max_local_bytes=65536,
+        )
+
+    def read_outputs_from_words(self, words: Sequence[int]) -> tuple[int, ...]:
+        q_mask = sum(int(words[u]) << (64 * u) for u in range(len(words)))
+        return tuple((rm & q_mask).bit_count() & 1 for rm in self.readout_masks)
+
+
+@dataclass(frozen=True)
+class FactoredBooleanKoopmanLift:
+    r"""Exact Factored Multi-Capsule Koopman Decomposition ($K_1 \ltimes K_2 \ltimes \dots \ltimes K_r$).
+
+    Breaks past the 512-bit single-capsule VLKC wall on coupled nonlinear Boolean systems by
+    discovering exact $T$-invariant dependency closures $S_1, \dots, S_r$, lifting each factor
+    into a verified `VLKC` (`gf2_affine`, $\dim(K_j) \le 512$), and linking their outputs through
+    an exact Boolean ANF readout combinator $C(y_0, \dots, y_{K-1})$.
+    Fails closed with `NonlinearLiftRefused("REFUSED_IRREDUCIBLE_KOOPMAN_WALL: ...")` whenever no
+    valid factorization exists within budget.
+    """
+
+    width: int
+    operator_anf: tuple[tuple[int, ...], ...]
+    observer_anf: tuple[int, ...]
+    factors: tuple[KoopmanFactorSpec, ...]
+    combinator_anf: tuple[int, ...]  # ANF over concatenated factor outputs y_0..y_{K-1}
+    decomposition_kind: str  # "single_capsule" | "invariant_closure_product" | "skew_product_fiber" | "additive_split"
+    max_capsule_dim: int
+
+    @property
+    def factor_dims(self) -> tuple[int, ...]:
+        return tuple(f.koopman_dim for f in self.factors)
+
+    @property
+    def total_factored_dim(self) -> int:
+        return sum(self.factor_dims)
+
+    @classmethod
+    def construct(
+        cls,
+        width: int,
+        operator_anf: Sequence[Sequence[int]],
+        observer_anf: Sequence[int],
+        *,
+        max_capsule_dim: int = 512,
+        max_factors: int = 16,
+        skip_flat_attempt: bool = False,
+    ) -> "FactoredBooleanKoopmanLift":
+        if not (2 <= width <= 128) or len(operator_anf) != width:
+            raise NonlinearLiftRefused("FactoredBooleanKoopmanLift requires width in 2..128 matching operator rows.")
+        if not (1 <= max_capsule_dim <= 512) or not (1 <= max_factors <= 32):
+            raise NonlinearLiftRefused("Require 1 <= max_capsule_dim <= 512 and 1 <= max_factors <= 32.")
+
+        op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
+        obs_norm = _normalize_anf_poly(observer_anf, width)
+
+        # Fast path 0: single flat capsule fits directly within max_capsule_dim
+        if not skip_flat_attempt:
+            try:
+                flat_lift = BooleanKoopmanLift.construct(
+                    width=width,
+                    operators_anf=(op_norm,),
+                    observers_anf=(obs_norm,),
+                    max_basis_dim=max_capsule_dim,
+                )
+                rmasks = tuple(flat_lift._observer_decompositions((obs_norm,)))
+                fac = KoopmanFactorSpec(
+                    factor_index=0,
+                    var_indices=tuple(range(width)),
+                    local_observers_anf=(obs_norm,),
+                    lift=flat_lift,
+                    readout_masks=rmasks,
+                )
+                return cls(
+                    width=width,
+                    operator_anf=op_norm,
+                    observer_anf=obs_norm,
+                    factors=(fac,),
+                    combinator_anf=(1,),
+                    decomposition_kind="single_capsule",
+                    max_capsule_dim=max_capsule_dim,
+                )
+            except NonlinearLiftRefused:
+                pass
+
+        # Strategy 1: Exact invariant dependency-closure factorization (covers disjoint products AND
+        # overlapping triangular/semidirect skew-products K_B ⋊ K_1, K_B ⋊ K_2!)
+        closures = _dependency_closures(op_norm)
+        obs_vars = sorted(_anf_vars_in_poly(obs_norm))
+        closure_groups: dict[frozenset[int], list[int]] = {}
+        for v in obs_vars:
+            cset = closures[v]
+            closure_groups.setdefault(cset, []).append(v)
+
+        # Deterministic canonical order of distinct invariant closures
+        ordered_closures = sorted(closure_groups.keys(), key=lambda s: (len(s), sorted(s)))
+        if len(ordered_closures) >= 2:
+            # Map each ambient variable in obs_vars to its closure group index
+            var_to_group: dict[int, int] = {}
+            for g_idx, cset in enumerate(ordered_closures):
+                for v in closure_groups[cset]:
+                    var_to_group[v] = g_idx
+
+            # Decompose each monomial m in obs_norm into product of per-group local monomials
+            group_submonomials: list[list[tuple[int, ...]]] = [[] for _ in ordered_closures]
+            group_sub_idx: list[dict[tuple[int, ...], int]] = [{} for _ in ordered_closures]
+            monomial_factor_refs: list[list[tuple[int, int]]] = []
+            has_const_one = False
+
+            for m in obs_norm:
+                if m == 0:
+                    has_const_one = True
+                    continue
+                per_group_mask: dict[int, int] = {}
+                bits = m
+                while bits:
+                    lsb = bits & -bits
+                    v = lsb.bit_length() - 1
+                    g_idx = var_to_group[v]
+                    per_group_mask[g_idx] = per_group_mask.get(g_idx, 0) | lsb
+                    bits ^= lsb
+                refs: list[tuple[int, int]] = []
+                for g_idx in sorted(per_group_mask.keys()):
+                    sub_sorted = sorted(ordered_closures[g_idx])
+                    local_poly = _remap_anf_to_subset((per_group_mask[g_idx],), sub_sorted)
+                    if local_poly not in group_sub_idx[g_idx]:
+                        group_sub_idx[g_idx][local_poly] = len(group_submonomials[g_idx])
+                        group_submonomials[g_idx].append(local_poly)
+                    refs.append((g_idx, group_sub_idx[g_idx][local_poly]))
+                monomial_factor_refs.append(refs)
+
+            # Build bounded Koopman capsules per invariant closure (splitting local observers if needed)
+            factors: list[KoopmanFactorSpec] = []
+            ref_to_out_bit: dict[tuple[int, int], int] = {}
+            out_bit_cursor = 0
+            closure_ok = True
+
+            for g_idx, cset in enumerate(ordered_closures):
+                sub_sorted = tuple(sorted(cset))
+                sub_op = tuple(_remap_anf_to_subset(op_norm[v], sub_sorted) for v in sub_sorted)
+                local_obs = tuple(group_submonomials[g_idx])
+                if not local_obs:
+                    continue
+                # Pad 1-bit invariant subset to width 2 with inert dummy variable if needed by BooleanKoopmanLift
+                eff_vars = sub_sorted
+                eff_op = sub_op
+                if len(eff_vars) == 1:
+                    eff_op = (sub_op[0], (2,))
+                try:
+                    lift = BooleanKoopmanLift.construct(
+                        width=max(2, len(eff_vars)),
+                        operators_anf=(eff_op,),
+                        observers_anf=local_obs,
+                        max_basis_dim=max_capsule_dim,
+                    )
+                    rmasks = tuple(lift._observer_decompositions(local_obs))
+                    factors.append(
+                        KoopmanFactorSpec(
+                            factor_index=len(factors),
+                            var_indices=eff_vars,
+                            local_observers_anf=local_obs,
+                            lift=lift,
+                            readout_masks=rmasks,
+                        )
+                    )
+                    for l_idx in range(len(local_obs)):
+                        ref_to_out_bit[(g_idx, l_idx)] = out_bit_cursor
+                        out_bit_cursor += 1
+                except NonlinearLiftRefused:
+                    # Try splitting local observers into individual capsules on the same invariant closure
+                    for l_idx, single_obs in enumerate(local_obs):
+                        try:
+                            lift = BooleanKoopmanLift.construct(
+                                width=max(2, len(eff_vars)),
+                                operators_anf=(eff_op,),
+                                observers_anf=(single_obs,),
+                                max_basis_dim=max_capsule_dim,
+                            )
+                        except NonlinearLiftRefused:
+                            closure_ok = False
+                            break
+                        rmasks = tuple(lift._observer_decompositions((single_obs,)))
+                        factors.append(
+                            KoopmanFactorSpec(
+                                factor_index=len(factors),
+                                var_indices=eff_vars,
+                                local_observers_anf=(single_obs,),
+                                lift=lift,
+                                readout_masks=rmasks,
+                            )
+                        )
+                        ref_to_out_bit[(g_idx, l_idx)] = out_bit_cursor
+                        out_bit_cursor += 1
+                    if not closure_ok:
+                        break
+
+            if closure_ok and 1 <= len(factors) <= max_factors:
+                comb_set: set[int] = set()
+                if has_const_one:
+                    comb_set.add(0)
+                for refs in monomial_factor_refs:
+                    cmask = 0
+                    for ref in refs:
+                        cmask |= 1 << ref_to_out_bit[ref]
+                    if cmask in comb_set:
+                        comb_set.remove(cmask)
+                    else:
+                        comb_set.add(cmask)
+                # Detect disjoint product vs overlapping triangular skew-product
+                has_overlap = any(
+                    bool(set(ordered_closures[i]) & set(ordered_closures[j]))
+                    for i in range(len(ordered_closures))
+                    for j in range(i + 1, len(ordered_closures))
+                )
+                kind = "skew_product_fiber" if has_overlap else "invariant_closure_product"
+                return cls(
+                    width=width,
+                    operator_anf=op_norm,
+                    observer_anf=obs_norm,
+                    factors=tuple(factors),
+                    combinator_anf=tuple(sorted(comb_set)),
+                    decomposition_kind=kind,
+                    max_capsule_dim=max_capsule_dim,
+                )
+
+        # Strategy 2: Additive XOR split across individual non-constant monomials of obs_norm
+        non_const = [m for m in obs_norm if m != 0]
+        if 2 <= len(non_const) <= max_factors:
+            add_factors: list[KoopmanFactorSpec] = []
+            add_ok = True
+            for m in non_const:
+                m_vars = _anf_vars_in_poly((m,))
+                cset: set[int] = set()
+                for v in m_vars:
+                    cset.update(closures[v])
+                sub_sorted = tuple(sorted(cset))
+                sub_op = tuple(_remap_anf_to_subset(op_norm[v], sub_sorted) for v in sub_sorted)
+                local_m = _remap_anf_to_subset((m,), sub_sorted)
+                eff_op = (sub_op[0], (2,)) if len(sub_sorted) == 1 else sub_op
+                try:
+                    lift = BooleanKoopmanLift.construct(
+                        width=max(2, len(sub_sorted)),
+                        operators_anf=(eff_op,),
+                        observers_anf=(local_m,),
+                        max_basis_dim=max_capsule_dim,
+                    )
+                except NonlinearLiftRefused:
+                    add_ok = False
+                    break
+                rmasks = tuple(lift._observer_decompositions((local_m,)))
+                add_factors.append(
+                    KoopmanFactorSpec(
+                        factor_index=len(add_factors),
+                        var_indices=sub_sorted,
+                        local_observers_anf=(local_m,),
+                        lift=lift,
+                        readout_masks=rmasks,
+                    )
+                )
+            if add_ok and len(add_factors) <= max_factors:
+                comb_terms = [1 << i for i in range(len(add_factors))]
+                if 0 in obs_norm:
+                    comb_terms.insert(0, 0)
+                return cls(
+                    width=width,
+                    operator_anf=op_norm,
+                    observer_anf=obs_norm,
+                    factors=tuple(add_factors),
+                    combinator_anf=tuple(sorted(comb_terms)),
+                    decomposition_kind="additive_split",
+                    max_capsule_dim=max_capsule_dim,
+                )
+
+        raise NonlinearLiftRefused(
+            f"REFUSED_IRREDUCIBLE_KOOPMAN_WALL: no factored multi-capsule decomposition exists "
+            f"within max_capsule_dim={max_capsule_dim} and max_factors={max_factors}."
+        )
+
+    def evaluate_direct(self, state_bits: int, steps: int) -> int:
+        """Direct state evolution with cycle detection (for exact oracle cross-checking)."""
+        if steps < 0:
+            raise NonlinearLiftRefused("steps must be >= 0.")
+        cur = int(state_bits) & ((1 << self.width) - 1)
+        seen: dict[int, int] = {cur: 0}
+        hist: list[int] = [cur]
+        for s in range(1, steps + 1):
+            nxt = 0
+            for i, row in enumerate(self.operator_anf):
+                if anf_eval(row, cur):
+                    nxt |= 1 << i
+            cur = nxt
+            if cur in seen:
+                c0 = seen[cur]
+                clen = s - c0
+                cur = hist[c0 + ((steps - c0) % clen)]
+                break
+            seen[cur] = s
+            hist.append(cur)
+        return anf_eval(self.observer_anf, cur)
+
+    def jump_with_parity(
+        self,
+        state_bits: int,
+        steps: int,
+        *,
+        include_wasm: bool = True,
+        capsule_prefix: str = "stage21-fk",
+    ) -> dict[str, Any]:
+        """Step all factor VLKC capsules independently across Python/Rust/WASM and combine via C."""
+        from vl.capsule import verify_cross_interpreter_parity
+
+        if steps < 0:
+            raise NonlinearLiftRefused("steps must be >= 0.")
+        packed_outputs = 0
+        out_cursor = 0
+        factor_reports: list[dict[str, Any]] = []
+        interps_common: set[str] | None = None
+
+        for fac in self.factors:
+            cap = fac.to_vlkc_capsule(
+                capsule_id=f"{capsule_prefix}-f{fac.factor_index}",
+                ambient_state=state_bits,
+            )
+            parity = verify_cross_interpreter_parity(cap, steps, include_wasm=include_wasm)
+            next_words = [int(w, 10) for w in parity["next_capsule"]["state"]["words_dec"]]
+            outs = fac.read_outputs_from_words(next_words)
+            for bit in outs:
+                if bit:
+                    packed_outputs |= 1 << out_cursor
+                out_cursor += 1
+            iset = set(parity["interpreters_verified"])
+            interps_common = iset if interps_common is None else (interps_common & iset)
+            factor_reports.append(
+                {
+                    "factor_index": fac.factor_index,
+                    "initial_capsule_digest": cap.capsule_digest,
+                    "interpreters_verified": list(parity["interpreters_verified"]),
+                    "jumped_capsule_digest": parity["capsule_digest"],
+                    "koopman_dim": fac.koopman_dim,
+                    "var_indices": list(fac.var_indices),
+                    "vlkc_n_words": int(cap.law["n_words"]),
+                    "wire_sha256": parity["wire_sha256"],
+                }
+            )
+
+        predicted_bit = anf_eval(self.combinator_anf, packed_outputs)
+        return {
+            "combinator_anf": list(self.combinator_anf),
+            "decomposition_kind": self.decomposition_kind,
+            "factor_count": len(self.factors),
+            "factor_reports": factor_reports,
+            "interpreters_verified": sorted(interps_common or set()),
+            "predicted_bit": int(predicted_bit),
+            "steps": int(steps),
+            "total_factored_dim": self.total_factored_dim,
+        }
+
+
+# ============================================================================
+# 8. Stage 21 (`U_{1.1}`): General Prime-Field F_p Polynomial Carleman Discovery
+#    & Portable VLKC Kind 5 (`carleman_fp`) Lift
+# ============================================================================
+
+FpPoly = dict[tuple[int, ...], int]
+
+
+def _fp_reduce_exp(exp: tuple[int, ...], p: int) -> tuple[int, ...]:
+    """Fermat's Little Theorem reduction in F_p[x_0..x_{k-1}]/(x_i^p - x_i)."""
+    pm1 = p - 1
+    return tuple(0 if e == 0 else (1 + ((e - 1) % pm1)) for e in exp)
+
+
+def _fp_poly_add(a: FpPoly, b: FpPoly, p: int) -> FpPoly:
+    out = dict(a)
+    for exp, coeff in b.items():
+        nv = (out.get(exp, 0) + coeff) % p
+        if nv:
+            out[exp] = nv
+        else:
+            out.pop(exp, None)
+    return out
+
+
+def _fp_poly_scale(a: FpPoly, scalar: int, p: int) -> FpPoly:
+    s = scalar % p
+    if s == 0:
+        return {}
+    return {exp: (c * s) % p for exp, c in a.items() if (c * s) % p != 0}
+
+
+def _fp_poly_mul(a: FpPoly, b: FpPoly, p: int, *, max_terms: int = 2048) -> FpPoly:
+    if not a or not b:
+        return {}
+    out: FpPoly = {}
+    for ea, ca in a.items():
+        for eb, cb in b.items():
+            ec = _fp_reduce_exp(tuple(x + y for x, y in zip(ea, eb)), p)
+            nv = (out.get(ec, 0) + ca * cb) % p
+            if nv:
+                out[ec] = nv
+            else:
+                out.pop(ec, None)
+            if len(out) > max_terms:
+                raise NonlinearLiftRefused("F_p polynomial product exceeded term budget.")
+    return out
+
+
+def _fp_poly_pow(base: FpPoly, exp_n: int, k: int, p: int, *, max_terms: int = 2048) -> FpPoly:
+    zero_exp = (0,) * k
+    acc: FpPoly = {zero_exp: 1}
+    cur = dict(base)
+    n = exp_n
+    while n > 0:
+        if n & 1:
+            acc = _fp_poly_mul(acc, cur, p, max_terms=max_terms)
+        n >>= 1
+        if n > 0:
+            cur = _fp_poly_mul(cur, cur, p, max_terms=max_terms)
+    return acc
+
+
+def _fp_poly_eval(poly: FpPoly, state: Sequence[int], p: int) -> int:
+    acc = 0
+    for exp, coeff in poly.items():
+        term = coeff
+        for xi, ei in zip(state, exp):
+            if ei:
+                term = (term * pow(xi % p, ei, p)) % p
+                if term == 0:
+                    break
+        acc = (acc + term) % p
+    return acc
+
+
+def _fp_poly_pullback(
+    poly: FpPoly, transition_polys: Sequence[FpPoly], p: int, *, max_terms: int = 2048
+) -> FpPoly:
+    k = len(transition_polys)
+    zero_exp = (0,) * k
+    out: FpPoly = {}
+    for exp, coeff in poly.items():
+        term: FpPoly = {zero_exp: coeff % p}
+        for var_i, ei in enumerate(exp):
+            if ei:
+                pw = _fp_poly_pow(transition_polys[var_i], ei, k, p, max_terms=max_terms)
+                term = _fp_poly_mul(term, pw, p, max_terms=max_terms)
+                if not term:
+                    break
+        out = _fp_poly_add(out, term, p)
+        if len(out) > max_terms:
+            raise NonlinearLiftRefused("F_p polynomial pullback exceeded term budget.")
+    return out
+
+
+def _fp_monomial_exponents(k: int, max_degree: int, p: int) -> list[tuple[int, ...]]:
+    """Enumerate canonical exponent tuples of total degree <= max_degree with each e_i < p."""
+    res: list[tuple[int, ...]] = []
+
+    def _gen(idx: int, rem: int, cur: list[int]) -> None:
+        if idx == k:
+            if rem == 0:
+                res.append(tuple(cur))
+            return
+        max_e = min(rem, p - 1)
+        for e in range(max_e, -1, -1):
+            cur.append(e)
+            _gen(idx + 1, rem - e, cur)
+            cur.pop()
+
+    for deg in range(0, max_degree + 1):
+        _gen(0, deg, [])
+    return res
+
+
+def _fp_solve_overdetermined_unique(
+    rows: Sequence[Sequence[int]], rhs: Sequence[int], width: int, p: int
+) -> list[int] | None:
+    """Solve `A x = b (mod p)` returning unique solution iff full column rank and exact consistency."""
+    if len(rows) < width:
+        return None
+    aug = [([v % p for v in rows[r]] + [rhs[r] % p]) for r in range(len(rows))]
+    piv_row = 0
+    piv_cols: list[int] = []
+    for col in range(width):
+        sel = next((r for r in range(piv_row, len(aug)) if aug[r][col] != 0), None)
+        if sel is None:
+            return None  # Rank deficient -> not uniquely determined!
+        aug[piv_row], aug[sel] = aug[sel], aug[piv_row]
+        inv = pow(aug[piv_row][col], -1, p)
+        aug[piv_row] = [(v * inv) % p for v in aug[piv_row]]
+        for r in range(len(aug)):
+            if r != piv_row and aug[r][col] != 0:
+                fac = aug[r][col]
+                aug[r] = [(aug[r][c] - fac * aug[piv_row][c]) % p for c in range(width + 1)]
+        piv_cols.append(col)
+        piv_row += 1
+    if len(piv_cols) != width:
+        return None
+    for r in range(piv_row, len(aug)):
+        if aug[r][width] != 0:
+            return None  # Inconsistent equation!
+    return [aug[i][width] for i in range(width)]
+
+
+@dataclass(frozen=True)
+class FpCarlemanRecurrenceLift:
+    r"""Exact prime-field $\mathbb{F}_p$ polynomial Carleman lift compiled to portable `VLKC` Kind 5.
+
+    Satisfies $\Phi_{\mathbb{F}_p}(T_{\text{poly}}^{[N]}(x_0)) \equiv M_p^N \Phi_{\mathbb{F}_p}(x_0) \pmod p$
+    for all horizons $N \in \mathbb{N}$ (Lean 4 certified in `VLMath.Core.FactoredKoopman`).
+    """
+
+    modulus_p: int
+    state_dim: int
+    degree: int
+    transition_polys: tuple[FpPoly, ...]
+    basis_polys: tuple[FpPoly, ...]  # index 0 is constant 1; indices 1..state_dim are x_0..x_{k-1}
+    carleman_matrix: tuple[tuple[int, ...], ...]  # m x m exact matrix mod p
+    discovery_method: str  # "observed_unique_fit" | "declared_polynomial"
+    holdout_verified: int
+
+    @property
+    def carleman_dim(self) -> int:
+        return len(self.basis_polys)
+
+    def step_state(self, state: Sequence[int]) -> tuple[int, ...]:
+        s = tuple(int(v) % self.modulus_p for v in state)
+        return tuple(_fp_poly_eval(poly, s, self.modulus_p) for poly in self.transition_polys)
+
+    def evaluate_direct(self, x0: Sequence[int], steps: int) -> tuple[int, ...]:
+        if steps < 0:
+            raise NonlinearLiftRefused("steps must be >= 0.")
+        cur = tuple(int(v) % self.modulus_p for v in x0)
+        seen: dict[tuple[int, ...], int] = {cur: 0}
+        hist: list[tuple[int, ...]] = [cur]
+        for s in range(1, steps + 1):
+            cur = self.step_state(cur)
+            if cur in seen:
+                c0 = seen[cur]
+                clen = s - c0
+                return hist[c0 + ((steps - c0) % clen)]
+            seen[cur] = s
+            hist.append(cur)
+        return cur
+
+    def eval_basis(self, state: Sequence[int]) -> list[int]:
+        s = tuple(int(v) % self.modulus_p for v in state)
+        return [_fp_poly_eval(bp, s, self.modulus_p) for bp in self.basis_polys]
+
+    @classmethod
+    def from_polynomials(
+        cls,
+        modulus_p: int,
+        transition_polys: Sequence[Mapping[tuple[int, ...], int]],
+        *,
+        max_carleman_dim: int = 64,
+        discovery_method: str = "declared_polynomial",
+        holdout_verified: int = 0,
+    ) -> "FpCarlemanRecurrenceLift":
+        if not BRIDGE._is_prime_u32(modulus_p) or modulus_p < 3:
+            raise NonlinearLiftRefused(f"Requires odd prime modulus p in [3, 2^31-1], got {modulus_p!r}.")
+        k = len(transition_polys)
+        if not (1 <= k <= 16) or not (1 <= max_carleman_dim <= 64):
+            raise NonlinearLiftRefused("Require 1 <= state_dim <= 16 and 1 <= max_carleman_dim <= 64.")
+
+        norm_trans: list[FpPoly] = []
+        max_deg = 0
+        for poly in transition_polys:
+            cleaned: FpPoly = {}
+            for exp, coeff in poly.items():
+                if len(exp) != k or any(type(e) is not int or e < 0 for e in exp):
+                    raise NonlinearLiftRefused("Invalid exponent tuple in F_p transition polynomial.")
+                rexp = _fp_reduce_exp(tuple(exp), modulus_p)
+                nv = (cleaned.get(rexp, 0) + int(coeff)) % modulus_p
+                if nv:
+                    cleaned[rexp] = nv
+                else:
+                    cleaned.pop(rexp, None)
+            for exp in cleaned:
+                max_deg = max(max_deg, sum(exp))
+            norm_trans.append(cleaned)
+
+        # Exact row-echelon Carleman closure over F_p[x]/(x_i^p - x_i)
+        basis_list: list[FpPoly] = []
+        pivots: dict[tuple[int, ...], tuple[FpPoly, dict[int, int]]] = {}
+
+        def _lead_key(poly: FpPoly) -> tuple[int, ...]:
+            return max(poly.keys(), key=lambda e: (sum(e), e))
+
+        def _reduce(poly: FpPoly) -> tuple[FpPoly, dict[int, int]]:
+            rem = dict(poly)
+            coords: dict[int, int] = {}
+            while rem:
+                lk = _lead_key(rem)
+                if lk not in pivots:
+                    break
+                p_poly, p_coords = pivots[lk]
+                fac = rem[lk]  # p_poly is monic at lk
+                # rem -= fac * p_poly
+                for e, cv in p_poly.items():
+                    nv = (rem.get(e, 0) - fac * cv) % modulus_p
+                    if nv:
+                        rem[e] = nv
+                    else:
+                        rem.pop(e, None)
+                # coords += fac * p_coords
+                for b_idx, bv in p_coords.items():
+                    nc = (coords.get(b_idx, 0) + fac * bv) % modulus_p
+                    if nc:
+                        coords[b_idx] = nc
+                    else:
+                        coords.pop(b_idx, None)
+            return rem, coords
+
+        def _insert(poly: FpPoly) -> None:
+            rem, coords = _reduce(poly)
+            if not rem:
+                return
+            if len(basis_list) >= max_carleman_dim:
+                raise NonlinearLiftRefused(
+                    f"REFUSED_CARLEMAN_DIMENSION_WALL: F_p Carleman closure exceeded max_carleman_dim={max_carleman_dim}."
+                )
+            idx = len(basis_list)
+            basis_list.append(poly)
+            lk = _lead_key(rem)
+            inv = pow(rem[lk], -1, modulus_p)
+            monic = _fp_poly_scale(rem, inv, modulus_p)
+            # monic = inv * (poly - sum_{j} coords[j] * basis[j])
+            piv_coords: dict[int, int] = {idx: inv}
+            for b_idx, bv in coords.items():
+                nv = (-inv * bv) % modulus_p
+                if nv:
+                    piv_coords[b_idx] = nv
+            pivots[lk] = (monic, piv_coords)
+
+        # Seed basis with constant 1 followed by coordinates x_0..x_{k-1}
+        _insert({(0,) * k: 1})
+        for i in range(k):
+            unit = tuple(1 if j == i else 0 for j in range(k))
+            _insert({unit: 1})
+
+        cursor = 0
+        while cursor < len(basis_list):
+            pb = _fp_poly_pullback(basis_list[cursor], norm_trans, modulus_p)
+            _insert(pb)
+            cursor += 1
+
+        m = len(basis_list)
+        mat_rows: list[tuple[int, ...]] = []
+        for i in range(m):
+            pb = _fp_poly_pullback(basis_list[i], norm_trans, modulus_p)
+            rem, coords = _reduce(pb)
+            if rem:
+                raise NonlinearLiftRefused("F_p Carleman pullback failed exact span decomposition.")
+            mat_rows.append(tuple(coords.get(j, 0) % modulus_p for j in range(m)))
+
+        return cls(
+            modulus_p=modulus_p,
+            state_dim=k,
+            degree=max(1, max_deg),
+            transition_polys=tuple(norm_trans),
+            basis_polys=tuple(basis_list),
+            carleman_matrix=tuple(mat_rows),
+            discovery_method=discovery_method,
+            holdout_verified=holdout_verified,
+        )
+
+    @classmethod
+    def discover_from_transitions(
+        cls,
+        modulus_p: int,
+        transitions: Sequence[tuple[Sequence[int], Sequence[int]]],
+        *,
+        max_degree: int = 3,
+        holdout: int = 6,
+        max_carleman_dim: int = 64,
+    ) -> "FpCarlemanRecurrenceLift":
+        """Discover unique degree-d polynomial dynamics over F_p from observed `(s_t, s_{t+1})` pairs,
+        verify 100% holdout exactness, and lift to exact modular Carleman matrix M_p (VLKC Kind 5).
+        """
+        if not BRIDGE._is_prime_u32(modulus_p) or modulus_p < 3:
+            raise NonlinearLiftRefused("Requires odd prime modulus p in [3, 2^31-1].")
+        if not (2 <= max_degree <= 3):
+            raise NonlinearLiftRefused("Require max_degree in {2, 3}.")
+        if len(transitions) <= holdout + 2:
+            raise NonlinearLiftRefused("Insufficient transition observations for unique discovery + holdout.")
+        k = len(transitions[0][0])
+        if not (1 <= k <= 6):
+            raise NonlinearLiftRefused("Require 1 <= state_dim <= 6 for F_p polynomial discovery.")
+
+        norm_pairs = [
+            (tuple(int(v) % modulus_p for v in s), tuple(int(v) % modulus_p for v in ns))
+            for s, ns in transitions
+        ]
+        if any(len(s) != k or len(ns) != k for s, ns in norm_pairs):
+            raise NonlinearLiftRefused("Inconsistent state tuple width in transitions.")
+
+        train = norm_pairs[:-holdout]
+        held = norm_pairs[-holdout:]
+
+        discovered_polys: list[FpPoly] = []
+        max_found_deg = 0
+        for coord in range(k):
+            found: FpPoly | None = None
+            for deg in range(1, min(max_degree, modulus_p - 1) + 1):
+                mons = _fp_monomial_exponents(k, deg, modulus_p)
+                design = [
+                    [
+                        math.prod(pow(s[j], e[j], modulus_p) for j in range(k)) % modulus_p
+                        for e in mons
+                    ]
+                    for s, _ in train
+                ]
+                rhs = [ns[coord] for _, ns in train]
+                sol = _fp_solve_overdetermined_unique(design, rhs, len(mons), modulus_p)
+                if sol is None:
+                    continue
+                poly: FpPoly = {mons[idx]: sol[idx] for idx in range(len(mons)) if sol[idx] != 0}
+                if all(_fp_poly_eval(poly, s, modulus_p) == ns[coord] for s, ns in held):
+                    found = poly
+                    max_found_deg = max(max_found_deg, max((sum(e) for e in poly), default=0))
+                    break
+            if found is None:
+                raise NonlinearLiftRefused(
+                    f"REFUSED_UNIDENTIFIED_FP_LAW: coordinate {coord} has no unique degree<={max_degree} law mod {modulus_p}."
+                )
+            discovered_polys.append(found)
+
+        if max_found_deg < 2:
+            raise NonlinearLiftRefused(
+                "REFUSED_UNIDENTIFIED_FP_LAW: discovered law is purely affine (degree < 2)."
+            )
+
+        return cls.from_polynomials(
+            modulus_p=modulus_p,
+            transition_polys=discovered_polys,
+            max_carleman_dim=max_carleman_dim,
+            discovery_method="observed_unique_fit",
+            holdout_verified=len(held),
+        )
+
+    def to_vlkc_capsule(
+        self,
+        *,
+        capsule_id: str,
+        x0: Sequence[int],
+        clock_id: str = "stage21.carleman_fp",
+        intention_scope: str = "stage21:carleman_fp_lift",
+        external_anchors: Sequence[Any] = (),
+    ) -> Any:
+        from vl.capsule import KeyStateCapsule
+
+        phi0 = self.eval_basis(x0)
+        return KeyStateCapsule.from_carleman_fp(
+            capsule_id=capsule_id,
+            modulus_p=self.modulus_p,
+            values=phi0,
+            matrix=[list(r) for r in self.carleman_matrix],
+            clock_id=clock_id,
+            origin=0,
+            stride=1,
+            tick=0,
+            intention_scope=intention_scope,
+            external_anchors=external_anchors,
+            max_local_bytes=65536,
+        )
+
+    def jump_with_parity(
+        self,
+        x0: Sequence[int],
+        steps: int,
+        *,
+        include_wasm: bool = True,
+        capsule_id: str = "stage21-carleman-fp",
+    ) -> dict[str, Any]:
+        from vl.capsule import verify_cross_interpreter_parity
+
+        cap = self.to_vlkc_capsule(capsule_id=capsule_id, x0=x0)
+        parity = verify_cross_interpreter_parity(cap, steps, include_wasm=include_wasm)
+        jumped_vals = list(parity["next_capsule"]["state"]["values"])
+        predicted_state = tuple(int(jumped_vals[1 + i]) for i in range(self.state_dim))
+        # Runtime Veronese / algebraic variety check on ALL basis polynomials!
+        expected_basis = self.eval_basis(predicted_state)
+        if jumped_vals != expected_basis:
+            raise NonlinearLiftRefused("Carleman F_p jumped vector left the polynomial feature variety!")
+        return {
+            "carleman_dim": self.carleman_dim,
+            "degree": self.degree,
+            "initial_capsule_digest": cap.capsule_digest,
+            "interpreters_verified": list(parity["interpreters_verified"]),
+            "jumped_capsule_digest": parity["capsule_digest"],
+            "modulus_p": self.modulus_p,
+            "predicted_state": list(predicted_state),
+            "steps": int(steps),
+            "variety_verified": True,
+            "wire_sha256": parity["wire_sha256"],
+        }
+
