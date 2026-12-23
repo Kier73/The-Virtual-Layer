@@ -1358,7 +1358,7 @@ class FactoredBooleanKoopmanLift:
                     if not closure_ok:
                         break
 
-            if closure_ok and 1 <= len(factors) <= max_factors:
+            if closure_ok and 1 <= len(factors) <= max_factors and out_bit_cursor <= 52:
                 comb_set: set[int] = set()
                 if has_const_one:
                     comb_set.add(0)
@@ -1846,6 +1846,8 @@ class FpCarlemanRecurrenceLift:
             raise NonlinearLiftRefused("Requires odd prime modulus p in [3, 2^31-1].")
         if not (2 <= max_degree <= 3):
             raise NonlinearLiftRefused("Require max_degree in {2, 3}.")
+        if type(holdout) is not int or holdout < 1:
+            raise NonlinearLiftRefused("holdout must be a positive integer >= 1.")
         if len(transitions) <= holdout + 2:
             raise NonlinearLiftRefused("Insufficient transition observations for unique discovery + holdout.")
         k = len(transitions[0][0])
@@ -1866,7 +1868,8 @@ class FpCarlemanRecurrenceLift:
         max_found_deg = 0
         for coord in range(k):
             found: FpPoly | None = None
-            for deg in range(1, min(max_degree, modulus_p - 1) + 1):
+            max_eff_deg = min(max_degree, k * (modulus_p - 1))
+            for deg in range(1, max_eff_deg + 1):
                 mons = _fp_monomial_exponents(k, deg, modulus_p)
                 design = [
                     [

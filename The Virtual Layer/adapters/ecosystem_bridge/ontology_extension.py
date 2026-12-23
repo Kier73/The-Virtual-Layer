@@ -274,27 +274,73 @@ def extend_obstructed_linear_system(
         Fraction(rhs[i]) - sum(Fraction(coefficients[i][j]) * x0[j] for j in range(n))
         for i in range(m)
     ]
-    c_int = _fractions_to_primitive_ints(residuals_q)
 
-    # Check fiber-respecting invariant: if c_int works as a single latent column, adjoin it!
-    extended_rows = [list(coefficients[i]) + [c_int[i]] for i in range(m)]
+    # Check fiber-respecting invariant (Lean Theorem 1b): fiber(p) == fiber(q) => c(p) == c(q).
+    # Case 1 (pure fiber offset): residuals_q is constant within every fiber -> 1 latent column suffices!
+    # Case 2 (slope/rotation regime shift): residuals vary within a fiber -> NEVER leak `b_i` into
+    # features; instead synthesize minimal fiber-gated covering basis columns `1[fiber==f] * A[:, j]`
+    # constructed purely from `(A, fiber)`!
+    fiber_constant = all(
+        len({residuals_q[i] for i in idxs}) == 1 for idxs in by_fiber.values()
+    )
+
+    s0_set = set(s0_idxs)
+    if fiber_constant:
+        c_int = _fractions_to_primitive_ints(residuals_q)
+        added_columns: list[list[int]] = [c_int]
+        extension_mode = "fiber_constant_latent_column"
+    else:
+        added_columns = []
+        cur_rows = [list(coefficients[i]) for i in range(m)]
+        cur_rep = se.analyze_constraints(cur_rows, rhs)
+        # Deterministic fiber order excluding fibers fully inside S_0
+        for ftag in sorted(by_fiber.keys()):
+            f_idxs = [i for i in by_fiber[ftag] if i not in s0_set]
+            if not f_idxs:
+                continue
+            for col_j in range(n):
+                if cur_rep.consistent:
+                    break
+                cand_col = [
+                    int(coefficients[i][col_j]) if (str(fiber_tags[i]) == ftag and i not in s0_set) else 0
+                    for i in range(m)
+                ]
+                if not any(v != 0 for v in cand_col):
+                    continue
+                trial_rows = [cur_rows[i] + [cand_col[i]] for i in range(m)]
+                trial_rep = se.analyze_constraints(trial_rows, rhs)
+                if trial_rep.coefficient_rank > cur_rep.coefficient_rank:
+                    cur_rows = trial_rows
+                    cur_rep = trial_rep
+                    added_columns.append(cand_col)
+            if cur_rep.consistent:
+                break
+        c_int = added_columns[0]
+        extension_mode = "fiber_gated_covering_basis"
+
+    extended_rows = [
+        list(coefficients[i]) + [col[i] for col in added_columns]
+        for i in range(m)
+    ]
     lifted_rep = se.analyze_constraints(extended_rows, rhs)
     assert lifted_rep.consistent
     assert lifted_rep.coefficient_rank == lifted_rep.augmented_rank
 
-    # Verify Theorem 1c(1): lam^T c_[omega] != 0
-    lam_dot_c = sum(lam[i] * c_int[i] for i in range(m))
+    # Verify Theorem 1c(1): dual obstruction witness lam is strictly annihilated by the covering columns
+    lam_dots = [sum(lam[i] * col[i] for i in range(m)) for col in added_columns]
+    lam_dot_c = next((v for v in lam_dots if v != 0), 0)
     assert lam_dot_c != 0
 
-    # Verify Theorem 1c(3): 0-LSB preservation of S_0 under pullback (x0, 0)
+    # Verify Theorem 1c(3): 0-LSB preservation of S_0 under pullback (x0, 0, ..., 0)
     max_drift = 0
     for i in s0_idxs:
-        val_q = sum(Fraction(extended_rows[i][j]) * x0[j] for j in range(n)) + Fraction(c_int[i]) * 0
+        val_q = sum(Fraction(extended_rows[i][j]) * x0[j] for j in range(n))
         drift = abs((val_q - Fraction(rhs[i])).numerator)
         max_drift = max(max_drift, drift)
-        assert c_int[i] == 0
+        for col in added_columns:
+            assert col[i] == 0
 
-    # Exact lifted solution (x0, z) verified over Q
+    # Exact lifted solution verified over Q
     ok_ext, x_ext = _solve_exact_linear_system(extended_rows, rhs)
     assert ok_ext and x_ext is not None
 
@@ -304,11 +350,14 @@ def extend_obstructed_linear_system(
         "dual_witness": lam,
         "extended_coefficients": extended_rows,
         "extended_rank": int(lifted_rep.coefficient_rank),
-        "extension_dims_added": 1,
+        "extension_dims_added": len(added_columns),
+        "extension_mode": extension_mode,
+        "fiber_respecting": True,
         "flat_consistent": False,
         "lam_dot_b": int(lam_dot_b),
         "lam_dot_latent_col": int(lam_dot_c),
         "latent_column": c_int,
+        "latent_columns": added_columns,
         "lifted_consistent": True,
         "lifted_solution_num_den": [[int(q.numerator), int(q.denominator)] for q in x_ext],
         "prior_subsystem_indices": s0_idxs,

@@ -6305,6 +6305,9 @@ export function auditSiliconSkillReceipt(bundle) {
   ) {
     throw new AuditError(`SiliconSkillReceipt invalid yosys_status ${vrtl.yosys_status}`);
   }
+  if (vrtl.yosys_available === false && vrtl.yosys_status === "VERIFIED_ZERO_FP_CELLS") {
+    throw new AuditError("SiliconSkillReceipt yosys_status=VERIFIED_ZERO_FP_CELLS contradicts yosys_available=false");
+  }
   const zfa = vrtl.zero_float_audit;
   if (!hasExactKeysJs(zfa, ["contains_float", "fp_violation_count", "status"])) {
     throw new AuditError("SiliconSkillReceipt invalid zero_float_audit");
@@ -6354,6 +6357,7 @@ export function auditSiliconSkillReceipt(bundle) {
       mmRtl !== 0 ||
       wasmImports !== 0 ||
       vrtl.iverilog_compiled !== true ||
+      vrtl.iverilog_zero_warnings !== true ||
       zfa.status !== "PASS" ||
       lean.zero_sorry_verified !== true
     ) {
@@ -6436,7 +6440,7 @@ export function auditOnlineCompoundingReceipt(bundle) {
   const extB = reqInt(hv.external_total_bytes, "external_total_bytes", 1);
   const locB = reqInt(hv.local_bytes_transferred, "local_bytes_transferred", 1);
   const vratio = reqInt(hv.virtualization_ratio_x, "virtualization_ratio_x", 0);
-  if (vratio !== Math.floor(extB / locB)) {
+  if (BigInt(vratio) !== BigInt(extB) / BigInt(locB)) {
     throw new AuditError("OnlineCompoundingReceipt virtualization_ratio_x mismatch");
   }
   reqInt(hv.http_206_requests, "http_206_requests", 1);
@@ -6604,12 +6608,20 @@ export function auditOntologyExtensionReceipt(bundle) {
     throw new AuditError("OntologyExtensionReceipt zero_sorry_verified must be bool");
   }
 
+  const validOntStatuses = new Set([
+    "COVERING_EXTENSION_SYNTHESIZED",
+    "IRREDUCIBLE_CONTRADICTION",
+    "ALREADY_FLAT_CONSISTENT",
+  ]);
   const ic = bundle.irreducible_control;
   if (!hasExactKeysJs(ic, ["contradiction_refused", "lifted_consistent", "status"])) {
     throw new AuditError("OntologyExtensionReceipt invalid irreducible_control");
   }
   if (typeof ic.contradiction_refused !== "boolean" || typeof ic.lifted_consistent !== "boolean") {
     throw new AuditError("OntologyExtensionReceipt irreducible_control flags must be bool");
+  }
+  if (typeof ic.status !== "string" || !validOntStatuses.has(ic.status)) {
+    throw new AuditError("OntologyExtensionReceipt invalid irreducible_control.status");
   }
 
   const lc = bundle.linear_covering_extension;
@@ -6644,6 +6656,9 @@ export function auditOntologyExtensionReceipt(bundle) {
       throw new AuditError(`OntologyExtensionReceipt linear_covering_extension.${bf} must be bool`);
     }
   }
+  if (typeof lc.status !== "string" || !validOntStatuses.has(lc.status)) {
+    throw new AuditError("OntologyExtensionReceipt invalid linear_covering_extension.status");
+  }
 
   const sce = bundle.sheaf_covering_extensions;
   if (!hasExactKeysJs(sce, ["additive_cycle_p5", "mobius_cycle_p7"])) {
@@ -6669,10 +6684,13 @@ export function auditOntologyExtensionReceipt(bundle) {
     }
     const sheets = reqInt(sc.cover_sheets, `${kname}.cover_sheets`, 1);
     const bpDrift = reqInt(sc.base_patch_max_drift, `${kname}.base_patch_max_drift`, 0);
-    reqInt(sc.monodromy_flat, `${kname}.monodromy_flat`, 0);
+    const mflat = reqInt(sc.monodromy_flat, `${kname}.monodromy_flat`, 0);
     const mlift = reqInt(sc.monodromy_lifted, `${kname}.monodromy_lifted`, 0);
     if (typeof sc.flat_h1_nonzero !== "boolean" || typeof sc.lifted_h1_zero !== "boolean") {
       throw new AuditError(`OntologyExtensionReceipt ${kname} h1 flags must be bool`);
+    }
+    if (typeof sc.status !== "string" || !validOntStatuses.has(sc.status)) {
+      throw new AuditError(`OntologyExtensionReceipt invalid ${kname}.status`);
     }
     if (verdict === "COVERING_EXTENSION_SYNTHESIZED") {
       if (
@@ -6680,6 +6698,7 @@ export function auditOntologyExtensionReceipt(bundle) {
         sc.lifted_h1_zero !== true ||
         sheets < 2 ||
         bpDrift !== 0 ||
+        mflat === expectedTriv ||
         mlift !== expectedTriv ||
         sc.status !== "COVERING_EXTENSION_SYNTHESIZED"
       ) {
@@ -6705,6 +6724,10 @@ export function auditOntologyExtensionReceipt(bundle) {
       lc.status !== "COVERING_EXTENSION_SYNTHESIZED"
     ) {
       throw new AuditError("COVERING_EXTENSION_SYNTHESIZED contradicts Stage 24 invariants");
+    }
+  } else if (verdict === "IRREDUCIBLE_CONTRADICTION") {
+    if (lc.lifted_consistent !== false) {
+      throw new AuditError("IRREDUCIBLE_CONTRADICTION must have linear_covering_extension.lifted_consistent=false");
     }
   }
 
@@ -6794,39 +6817,130 @@ export function auditIntentionNavigationReceipt(bundle) {
     throw new AuditError("IntentionNavigationReceipt zero_sorry_verified must be bool");
   }
 
+  const validNavStatuses = new Set(["ADMITTED_ACTION_SUFFICIENT_REFRAMING", "REFUSED_LOSSY_REFRAMING"]);
   const f1 = bundle.family1_entangled_nfsr;
-  if (!f1 || typeof f1 !== "object" || Array.isArray(f1)) {
-    throw new AuditError("IntentionNavigationReceipt family1 must be object");
+  if (
+    !hasExactKeysJs(f1, [
+      "anf_monomials_after",
+      "anf_monomials_before",
+      "core_subspace_dim",
+      "external_checker_verified",
+      "horizon_predicted_bit",
+      "horizon_steps",
+      "koopman_dim_after",
+      "koopman_dim_before_cap",
+      "naive_hit_koopman_wall",
+      "state_width",
+      "status",
+      "transform",
+    ])
+  ) {
+    throw new AuditError("IntentionNavigationReceipt invalid family1_entangled_nfsr");
   }
   const kAfter = reqInt(f1.koopman_dim_after, "koopman_dim_after", 1, 512);
   const kBefore = reqInt(f1.koopman_dim_before_cap, "koopman_dim_before_cap", 1);
+  reqInt(f1.anf_monomials_after, "anf_monomials_after", 0);
+  reqInt(f1.anf_monomials_before, "anf_monomials_before", 0);
+  reqInt(f1.core_subspace_dim, "core_subspace_dim", 1);
+  reqInt(f1.horizon_predicted_bit, "horizon_predicted_bit", 0, 1);
+  reqInt(f1.horizon_steps, "horizon_steps", 0);
+  reqInt(f1.state_width, "state_width", 1);
   if (typeof f1.external_checker_verified !== "boolean" || typeof f1.naive_hit_koopman_wall !== "boolean") {
     throw new AuditError("IntentionNavigationReceipt family1 bool flags invalid");
   }
+  if (typeof f1.status !== "string" || !validNavStatuses.has(f1.status)) {
+    throw new AuditError("IntentionNavigationReceipt family1 invalid status");
+  }
+  if (typeof f1.transform !== "string" || !validTransforms.has(f1.transform)) {
+    throw new AuditError("IntentionNavigationReceipt family1 invalid transform");
+  }
 
   const f2 = bundle.family2_xor_sat_krawtchouk;
-  if (!f2 || typeof f2 !== "object" || Array.isArray(f2)) {
-    throw new AuditError("IntentionNavigationReceipt family2 must be object");
+  if (
+    !hasExactKeysJs(f2, [
+      "dual_polar_external_verified",
+      "dual_polar_naive_nodes",
+      "dual_polar_naive_status",
+      "dual_polar_pivot_steps",
+      "dual_polar_vars",
+      "krawtchouk_naive_states",
+      "krawtchouk_orbits_checked",
+      "krawtchouk_unsat_certified",
+      "status",
+      "transforms",
+    ])
+  ) {
+    throw new AuditError("IntentionNavigationReceipt invalid family2_xor_sat_krawtchouk");
   }
   const pivots = reqInt(f2.dual_polar_pivot_steps, "dual_polar_pivot_steps", 1);
   const naiveNodes = reqInt(f2.dual_polar_naive_nodes, "dual_polar_naive_nodes", 1);
+  reqInt(f2.dual_polar_vars, "dual_polar_vars", 1);
   const orbits = reqInt(f2.krawtchouk_orbits_checked, "krawtchouk_orbits_checked", 1);
   const naiveStates = reqInt(f2.krawtchouk_naive_states, "krawtchouk_naive_states", 2);
   if (typeof f2.dual_polar_external_verified !== "boolean" || typeof f2.krawtchouk_unsat_certified !== "boolean") {
     throw new AuditError("IntentionNavigationReceipt family2 bool flags invalid");
   }
+  if (typeof f2.dual_polar_naive_status !== "string" || !f2.dual_polar_naive_status.trim()) {
+    throw new AuditError("IntentionNavigationReceipt family2 invalid dual_polar_naive_status");
+  }
+  if (typeof f2.status !== "string" || !validNavStatuses.has(f2.status)) {
+    throw new AuditError("IntentionNavigationReceipt family2 invalid status");
+  }
+  if (!Array.isArray(f2.transforms) || !f2.transforms.every((t) => typeof t === "string" && validTransforms.has(t))) {
+    throw new AuditError("IntentionNavigationReceipt family2 invalid transforms");
+  }
 
   const f3 = bundle.family3_temp_cofactor_quotient;
-  if (!f3 || typeof f3 !== "object" || Array.isArray(f3)) {
-    throw new AuditError("IntentionNavigationReceipt family3 must be object");
+  if (
+    !hasExactKeysJs(f3, [
+      "cofactor_slice_cardinality",
+      "dropped_irrelevant_dims",
+      "external_checker_verified",
+      "lifted_mismatches",
+      "lossy_collision_witness",
+      "lossy_reframing_refused",
+      "naive_best_correct_of_16",
+      "naive_monolithic_solved",
+      "navigable_compute_fibre_states",
+      "original_domain_cardinality",
+      "q16_network_digest",
+      "quotient_cardinality",
+      "status",
+      "transforms",
+    ])
+  ) {
+    throw new AuditError("IntentionNavigationReceipt invalid family3_temp_cofactor_quotient");
   }
   const origCard = reqInt(f3.original_domain_cardinality, "original_domain_cardinality", 2);
   const quotCard = reqInt(f3.quotient_cardinality, "quotient_cardinality", 1);
   const cofCard = reqInt(f3.cofactor_slice_cardinality, "cofactor_slice_cardinality", 1);
   const liftedMm = reqInt(f3.lifted_mismatches, "lifted_mismatches", 0);
+  reqInt(f3.naive_best_correct_of_16, "naive_best_correct_of_16", 0, 16);
+  reqInt(f3.navigable_compute_fibre_states, "navigable_compute_fibre_states", 1);
   requireSha256HexJs(f3.q16_network_digest, "q16_network_digest");
-  if (typeof f3.external_checker_verified !== "boolean" || typeof f3.lossy_reframing_refused !== "boolean") {
+  if (
+    typeof f3.external_checker_verified !== "boolean" ||
+    typeof f3.lossy_reframing_refused !== "boolean" ||
+    typeof f3.naive_monolithic_solved !== "boolean"
+  ) {
     throw new AuditError("IntentionNavigationReceipt family3 bool flags invalid");
+  }
+  if (!Array.isArray(f3.dropped_irrelevant_dims) || !f3.dropped_irrelevant_dims.every((d) => Number.isSafeInteger(d) && d >= 0)) {
+    throw new AuditError("IntentionNavigationReceipt family3 dropped_irrelevant_dims invalid");
+  }
+  if (
+    f3.lossy_collision_witness !== null &&
+    (!Array.isArray(f3.lossy_collision_witness) ||
+      f3.lossy_collision_witness.length !== 2 ||
+      !f3.lossy_collision_witness.every((x) => Number.isSafeInteger(x) && x >= 0))
+  ) {
+    throw new AuditError("IntentionNavigationReceipt family3 lossy_collision_witness invalid");
+  }
+  if (typeof f3.status !== "string" || !validNavStatuses.has(f3.status)) {
+    throw new AuditError("IntentionNavigationReceipt family3 invalid status");
+  }
+  if (!Array.isArray(f3.transforms) || !f3.transforms.every((t) => typeof t === "string" && validTransforms.has(t))) {
+    throw new AuditError("IntentionNavigationReceipt family3 invalid transforms");
   }
 
   if (verdict === "ADMITTED_ACTION_SUFFICIENT_REFRAMING") {
@@ -6847,6 +6961,8 @@ export function auditIntentionNavigationReceipt(bundle) {
     ) {
       throw new AuditError("ADMITTED_ACTION_SUFFICIENT_REFRAMING contradicts Stage 25 invariants");
     }
+  } else if (bundle.lossy_reframing_refused !== true) {
+    throw new AuditError("REFUSED_LOSSY_REFRAMING must have lossy_reframing_refused=true");
   }
 
   const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
@@ -6970,8 +7086,31 @@ export function auditPolyphonicBridgeReceipt(bundle) {
     throw new AuditError("PolyphonicBridgeReceipt commons_gtnd_uncorrupted must be bool");
   }
   const k5 = bd.k5_conflict_receipt;
-  if (!k5 || typeof k5 !== "object" || k5.schema !== "savce.k5-conflict-receipt.v1") {
+  if (
+    !hasExactKeysJs(k5, [
+      "accused_mind_id",
+      "conflict_digest",
+      "contradiction_refused",
+      "gtnd_collision_refused",
+      "gtnd_h1_obstruction_ppm",
+      "k5_2i_class",
+      "k5_2i_monodromy_elem",
+      "k5_twist_refused",
+      "schema",
+    ]) ||
+    k5.schema !== "savce.k5-conflict-receipt.v1"
+  ) {
     throw new AuditError("PolyphonicBridgeReceipt invalid k5_conflict_receipt");
+  }
+  if (typeof k5.accused_mind_id !== "string" || !k5.accused_mind_id.trim()) {
+    throw new AuditError("PolyphonicBridgeReceipt invalid k5 accused_mind_id");
+  }
+  const k5H1Ppm = reqInt(k5.gtnd_h1_obstruction_ppm, "gtnd_h1_obstruction_ppm", 0);
+  const k5Elem = reqInt(k5.k5_2i_monodromy_elem, "k5_2i_monodromy_elem", 0, 119);
+  for (const k5bf of ["contradiction_refused", "gtnd_collision_refused", "k5_twist_refused"]) {
+    if (typeof k5[k5bf] !== "boolean") {
+      throw new AuditError(`PolyphonicBridgeReceipt k5_conflict_receipt.${k5bf} must be bool`);
+    }
   }
   const validK5 = new Set([
     "CLASS_0_FLAT_TRIVIAL",
@@ -7004,7 +7143,12 @@ export function auditPolyphonicBridgeReceipt(bundle) {
       bg <= 0 ||
       attRef !== attIn ||
       bd.commons_gtnd_uncorrupted !== true ||
-      k5.k5_2i_class === "CLASS_0_FLAT_TRIVIAL"
+      k5.k5_2i_class === "CLASS_0_FLAT_TRIVIAL" ||
+      k5Elem === 0 ||
+      k5H1Ppm <= 0 ||
+      k5.contradiction_refused !== true ||
+      k5.gtnd_collision_refused !== true ||
+      k5.k5_twist_refused !== true
     ) {
       throw new AuditError("VERIFIED_POLYPHONIC_COMMONS contradicts Stage 26 invariants");
     }
@@ -7084,10 +7228,16 @@ export function auditEpistemicPhysicsReceipt(bundle) {
     throw new AuditError("EpistemicPhysicsReceipt invalid obstruction_and_u2_lift");
   }
   requireSha256HexJs(ob.q16_compensator_digest, "q16_compensator_digest");
-  reqInt(ob.flat_gate_naive_admitted, "flat_gate_naive_admitted", 0);
+  const naiveAdm = reqInt(ob.flat_gate_naive_admitted, "flat_gate_naive_admitted", 0);
   const s24Drift = reqInt(ob.stage24_prior_drift, "stage24_prior_drift", 0);
   if (typeof ob.flat_gate_obstructed !== "boolean" || typeof ob.compensated_q16_decoded_exact !== "boolean") {
     throw new AuditError("EpistemicPhysicsReceipt obstruction flags invalid");
+  }
+  if (typeof ob.stage24_covering_status !== "string" || !ob.stage24_covering_status.trim()) {
+    throw new AuditError("EpistemicPhysicsReceipt stage24_covering_status must be non-empty string");
+  }
+  if (typeof ob.stage25_reframing_status !== "string" || !ob.stage25_reframing_status.trim()) {
+    throw new AuditError("EpistemicPhysicsReceipt stage25_reframing_status must be non-empty string");
   }
 
   const s1 = bundle.substrate1_lean4_spine;
@@ -7204,7 +7354,10 @@ export function auditEpistemicPhysicsReceipt(bundle) {
     if (
       subCnt !== 5 ||
       ob.flat_gate_obstructed !== true ||
+      naiveAdm !== 0 ||
       ob.compensated_q16_decoded_exact !== true ||
+      ob.stage24_covering_status !== "COVERING_EXTENSION_SYNTHESIZED" ||
+      ob.stage25_reframing_status !== "ADMITTED_ACTION_SUFFICIENT_REFRAMING" ||
       s24Drift !== 0 ||
       s1.all_four_modules_zero_sorry_zero_axiom !== true ||
       vdnaImp !== 0 ||
@@ -7212,6 +7365,7 @@ export function auditEpistemicPhysicsReceipt(bundle) {
       vlImp !== 0 ||
       s2.vl_wasm0_verified !== true ||
       s3.iverilog_compiled !== true ||
+      s3.iverilog_zero_warnings !== true ||
       s3.zero_float_audit_pass !== true ||
       rtlMm !== 0 ||
       s4.synthetic_qpsk_wav_decoded_4_of_4 !== true ||
@@ -7222,6 +7376,8 @@ export function auditEpistemicPhysicsReceipt(bundle) {
     ) {
       throw new AuditError("VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS contradicts Stage 27 invariants");
     }
+  } else if (subCnt === 5) {
+    throw new AuditError("REFUSED_EPISTEMIC_PHYSICS must have substrates_verified_count < 5");
   }
 
   const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");

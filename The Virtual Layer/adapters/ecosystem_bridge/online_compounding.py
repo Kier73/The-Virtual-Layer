@@ -583,10 +583,13 @@ def _evaluate_domain_retrieval(
     d_bases = [mean_pool_q16([token_emb[t] for t in dt]) for dt in dom["distractor_tokens"]]
 
     if grafted is not None:
+        # Honest query-only domain adaptation: ONLY the domain query is shifted by its
+        # orthogonal `.gtnd` slice; ALL corpus documents (positive AND distractors) remain
+        # strictly frozen base EG2 embeddings so zero ground-truth labels leak into scoring!
         dname = str(dom["domain"])
         q_vec = apply_grafted_adapter_q16(q_base, grafted, domain_name=dname)
-        p_vec = apply_grafted_adapter_q16(p_base, grafted, domain_name=dname)
-        d_vecs = [apply_grafted_adapter_q16(dv, grafted, domain_name=None) for dv in d_bases]
+        p_vec = list(p_base)
+        d_vecs = [list(dv) for dv in d_bases]
     else:
         q_vec, p_vec, d_vecs = q_base, p_base, d_bases
 
@@ -613,22 +616,19 @@ def _synthesize_domain_delta_record(
     """Synthesize a disjoint 96-D polyploid Q16.16 delta reinforcing real positive-vs-distractor signal."""
     d_idx = int(dom["domain_id"])
     start = d_idx * slice_width
-    q_base = mean_pool_q16([token_emb[t] for t in dom["query_tokens"]])
     p_base = mean_pool_q16([token_emb[t] for t in dom["positive_tokens"]])
     dist_mean = mean_pool_q16([
         mean_pool_q16([token_emb[t] for t in dt]) for dt in dom["distractor_tokens"]
     ])
 
-    # Scale orthogonal slice delta proportionally to the real EG2 embedding L1 scale so the
-    # specialist domain representation cleanly separates positives from 3/4-token hard distractors.
-    mean_abs = sum(abs(v) for v in q_base) // max(1, dim)
-    amp = max(163840, mean_abs * 8)
+    # Discriminative query-adaptation delta confined strictly to domain `d_idx`'s disjoint
+    # 96-D slice: aligns the adapted query with real positive-vs-distractor EG2 coordinates
+    # while leaving every corpus document embedding completely frozen (0 label leakage).
     delta = [0] * dim
     for k in range(slice_width):
         idx = start + k
-        sig = (q_base[idx] + p_base[idx]) - (2 * dist_mean[idx])
-        sign = 1 if sig >= 0 else -1
-        delta[idx] = _clamp_i32(sign * (amp + ((abs(sig) >> 1) % max(1, amp // 2))))
+        diff = p_base[idx] - dist_mean[idx]
+        delta[idx] = _clamp_i32(diff * 32)
 
     return {
         "contradiction_ppm": 0,

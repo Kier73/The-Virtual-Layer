@@ -406,7 +406,13 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "description": "Run Stage 20 cross-wave ecosystem bridge composition emitting vl.cross-wave-evidence.v1.",
-        "inputSchema": {"properties": {}, "type": "object"},
+        "inputSchema": {
+            "properties": {
+                "horizon": {"default": 1000000, "type": "integer"},
+                "obstruct": {"default": False, "type": "boolean"},
+            },
+            "type": "object",
+        },
         "name": "compose_wave",
     },
     {
@@ -549,10 +555,31 @@ class VLMcpServer:
             return json.loads(proc.stdout)
         if name == "compose_wave":
             from adapters.ecosystem_bridge.cross_wave_bridge import (
-                run_cross_wave_bridge,
+                compose_dec21_to_vl_receipt,
+                verify_cross_wave_receipt,
             )
 
-            return run_cross_wave_bridge()
+            horizon = int(args.get("horizon", 1_000_000))
+            obstruct = bool(args.get("obstruct", False))
+            bits = [1, 0, 0, 1]
+            for _ in range(22):
+                bits.append(bits[-1] ^ bits[-4])
+            if obstruct:
+                coeffs = [[1, 1, 0], [0, 1, 1], [1, 0, 1], [1, 1, 1]]
+                rhs = [1, 1, 1, 0]
+            else:
+                coeffs = [[1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1]]
+                rhs = [3, 5, 8, 7]
+            rec = compose_dec21_to_vl_receipt(
+                observations=bits,
+                constraint_coefficients=coeffs,
+                constraint_rhs=rhs,
+                holdout=6,
+                horizon_index=horizon,
+                include_wasm=True,
+            )
+            verify_cross_wave_receipt(rec)
+            return rec
         if name == "compounding_loop":
             from adapters.ecosystem_bridge.compounding_loop import (
                 run_compounding_capability_benchmark,

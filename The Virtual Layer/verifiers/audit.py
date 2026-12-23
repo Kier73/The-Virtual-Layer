@@ -4109,6 +4109,8 @@ def audit_silicon_skill_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         raise AuditError("SiliconSkillReceipt yosys_available must be bool.")
     if type(vrtl["yosys_status"]) is not str or vrtl["yosys_status"] not in _SILICON_YOSYS_STATUSES:
         raise AuditError(f"SiliconSkillReceipt invalid yosys_status: {vrtl['yosys_status']!r}.")
+    if vrtl["yosys_available"] is False and vrtl["yosys_status"] == "VERIFIED_ZERO_FP_CELLS":
+        raise AuditError("SiliconSkillReceipt yosys_status=VERIFIED_ZERO_FP_CELLS contradicts yosys_available=false.")
     zfa = vrtl["zero_float_audit"]
     if not isinstance(zfa, Mapping) or set(zfa.keys()) != {
         "contains_float",
@@ -4151,6 +4153,7 @@ def audit_silicon_skill_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
             or mm_rtl != 0
             or wasm_imports != 0
             or vrtl["iverilog_compiled"] is not True
+            or vrtl["iverilog_zero_warnings"] is not True
             or zfa["status"] != "PASS"
             or lean["zero_sorry_verified"] is not True
         ):
@@ -4389,6 +4392,8 @@ def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
         raise AuditError("OntologyExtensionReceipt invalid irreducible_control object.")
     if type(ic["contradiction_refused"]) is not bool or type(ic["lifted_consistent"]) is not bool:
         raise AuditError("OntologyExtensionReceipt irreducible_control flags must be bool.")
+    if type(ic["status"]) is not str or ic["status"] not in _ONTOLOGY_EXTENSION_STATUSES:
+        raise AuditError("OntologyExtensionReceipt invalid irreducible_control.status.")
 
     lc = bundle["linear_covering_extension"]
     if not isinstance(lc, Mapping) or set(lc.keys()) != {
@@ -4417,6 +4422,8 @@ def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
     for bf in ("flat_consistent", "lam_dot_latent_col_nonzero", "lifted_consistent"):
         if type(lc[bf]) is not bool:
             raise AuditError(f"OntologyExtensionReceipt linear_covering_extension.{bf} must be bool.")
+    if type(lc["status"]) is not str or lc["status"] not in _ONTOLOGY_EXTENSION_STATUSES:
+        raise AuditError("OntologyExtensionReceipt invalid linear_covering_extension.status.")
 
     sce = bundle["sheaf_covering_extensions"]
     if not isinstance(sce, Mapping) or set(sce.keys()) != {"additive_cycle_p5", "mobius_cycle_p7"}:
@@ -4435,16 +4442,19 @@ def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
             raise AuditError(f"OntologyExtensionReceipt invalid sheaf_covering_extensions.{kname}.")
         sheets = _req_stage11_int(sc["cover_sheets"], f"{kname}.cover_sheets", lo=1)
         bp_drift = _req_stage11_int(sc["base_patch_max_drift"], f"{kname}.base_patch_max_drift", lo=0)
-        _req_stage11_int(sc["monodromy_flat"], f"{kname}.monodromy_flat", lo=0)
+        mflat = _req_stage11_int(sc["monodromy_flat"], f"{kname}.monodromy_flat", lo=0)
         mlift = _req_stage11_int(sc["monodromy_lifted"], f"{kname}.monodromy_lifted", lo=0)
         if type(sc["flat_h1_nonzero"]) is not bool or type(sc["lifted_h1_zero"]) is not bool:
             raise AuditError(f"OntologyExtensionReceipt {kname} h1 flags must be bool.")
+        if type(sc["status"]) is not str or sc["status"] not in _ONTOLOGY_EXTENSION_STATUSES:
+            raise AuditError(f"OntologyExtensionReceipt invalid {kname}.status.")
         if verdict == "COVERING_EXTENSION_SYNTHESIZED":
             if (
                 sc["flat_h1_nonzero"] is not True
                 or sc["lifted_h1_zero"] is not True
                 or sheets < 2
                 or bp_drift != 0
+                or mflat == expected_triv
                 or mlift != expected_triv
                 or sc["status"] != "COVERING_EXTENSION_SYNTHESIZED"
             ):
@@ -4467,6 +4477,9 @@ def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
             or lc["status"] != "COVERING_EXTENSION_SYNTHESIZED"
         ):
             raise AuditError("COVERING_EXTENSION_SYNTHESIZED contradicts Stage 24 invariants.")
+    elif verdict == "IRREDUCIBLE_CONTRADICTION":
+        if lc["lifted_consistent"] is not False:
+            raise AuditError("IRREDUCIBLE_CONTRADICTION must have linear_covering_extension.lifted_consistent=false.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
@@ -4549,33 +4562,113 @@ def audit_intention_navigation_receipt(bundle: Mapping[str, Any]) -> dict[str, A
         raise AuditError("IntentionNavigationReceipt zero_sorry_verified must be bool.")
 
     f1 = bundle["family1_entangled_nfsr"]
-    if not isinstance(f1, Mapping):
-        raise AuditError("IntentionNavigationReceipt family1_entangled_nfsr must be object.")
-    k_after = _req_stage11_int(f1.get("koopman_dim_after"), "koopman_dim_after", lo=1, hi=512)
-    k_before = _req_stage11_int(f1.get("koopman_dim_before_cap"), "koopman_dim_before_cap", lo=1)
-    if type(f1.get("external_checker_verified")) is not bool or type(f1.get("naive_hit_koopman_wall")) is not bool:
+    if not isinstance(f1, Mapping) or set(f1.keys()) != {
+        "anf_monomials_after",
+        "anf_monomials_before",
+        "core_subspace_dim",
+        "external_checker_verified",
+        "horizon_predicted_bit",
+        "horizon_steps",
+        "koopman_dim_after",
+        "koopman_dim_before_cap",
+        "naive_hit_koopman_wall",
+        "state_width",
+        "status",
+        "transform",
+    }:
+        raise AuditError("IntentionNavigationReceipt invalid family1_entangled_nfsr object.")
+    k_after = _req_stage11_int(f1["koopman_dim_after"], "koopman_dim_after", lo=1, hi=512)
+    k_before = _req_stage11_int(f1["koopman_dim_before_cap"], "koopman_dim_before_cap", lo=1)
+    _req_stage11_int(f1["anf_monomials_after"], "anf_monomials_after", lo=0)
+    _req_stage11_int(f1["anf_monomials_before"], "anf_monomials_before", lo=0)
+    _req_stage11_int(f1["core_subspace_dim"], "core_subspace_dim", lo=1)
+    _req_stage11_int(f1["horizon_predicted_bit"], "horizon_predicted_bit", lo=0, hi=1)
+    _req_stage11_int(f1["horizon_steps"], "horizon_steps", lo=0)
+    _req_stage11_int(f1["state_width"], "state_width", lo=1)
+    if type(f1["external_checker_verified"]) is not bool or type(f1["naive_hit_koopman_wall"]) is not bool:
         raise AuditError("IntentionNavigationReceipt family1 bool flags invalid.")
+    if type(f1["status"]) is not str or f1["status"] not in _INTENTION_NAV_STATUSES:
+        raise AuditError("IntentionNavigationReceipt family1 invalid status.")
+    if type(f1["transform"]) is not str or f1["transform"] not in _INTENTION_NAV_TRANSFORMS:
+        raise AuditError("IntentionNavigationReceipt family1 invalid transform.")
 
     f2 = bundle["family2_xor_sat_krawtchouk"]
-    if not isinstance(f2, Mapping):
-        raise AuditError("IntentionNavigationReceipt family2_xor_sat_krawtchouk must be object.")
-    pivots = _req_stage11_int(f2.get("dual_polar_pivot_steps"), "dual_polar_pivot_steps", lo=1)
-    naive_nodes = _req_stage11_int(f2.get("dual_polar_naive_nodes"), "dual_polar_naive_nodes", lo=1)
-    orbits = _req_stage11_int(f2.get("krawtchouk_orbits_checked"), "krawtchouk_orbits_checked", lo=1)
-    naive_states = _req_stage11_int(f2.get("krawtchouk_naive_states"), "krawtchouk_naive_states", lo=2)
-    if type(f2.get("dual_polar_external_verified")) is not bool or type(f2.get("krawtchouk_unsat_certified")) is not bool:
+    if not isinstance(f2, Mapping) or set(f2.keys()) != {
+        "dual_polar_external_verified",
+        "dual_polar_naive_nodes",
+        "dual_polar_naive_status",
+        "dual_polar_pivot_steps",
+        "dual_polar_vars",
+        "krawtchouk_naive_states",
+        "krawtchouk_orbits_checked",
+        "krawtchouk_unsat_certified",
+        "status",
+        "transforms",
+    }:
+        raise AuditError("IntentionNavigationReceipt invalid family2_xor_sat_krawtchouk object.")
+    pivots = _req_stage11_int(f2["dual_polar_pivot_steps"], "dual_polar_pivot_steps", lo=1)
+    naive_nodes = _req_stage11_int(f2["dual_polar_naive_nodes"], "dual_polar_naive_nodes", lo=1)
+    _req_stage11_int(f2["dual_polar_vars"], "dual_polar_vars", lo=1)
+    orbits = _req_stage11_int(f2["krawtchouk_orbits_checked"], "krawtchouk_orbits_checked", lo=1)
+    naive_states = _req_stage11_int(f2["krawtchouk_naive_states"], "krawtchouk_naive_states", lo=2)
+    if type(f2["dual_polar_external_verified"]) is not bool or type(f2["krawtchouk_unsat_certified"]) is not bool:
         raise AuditError("IntentionNavigationReceipt family2 bool flags invalid.")
+    if type(f2["dual_polar_naive_status"]) is not str or not f2["dual_polar_naive_status"].strip():
+        raise AuditError("IntentionNavigationReceipt family2 invalid dual_polar_naive_status.")
+    if type(f2["status"]) is not str or f2["status"] not in _INTENTION_NAV_STATUSES:
+        raise AuditError("IntentionNavigationReceipt family2 invalid status.")
+    if not isinstance(f2["transforms"], list) or not all(
+        type(t) is str and t in _INTENTION_NAV_TRANSFORMS for t in f2["transforms"]
+    ):
+        raise AuditError("IntentionNavigationReceipt family2 invalid transforms.")
 
     f3 = bundle["family3_temp_cofactor_quotient"]
-    if not isinstance(f3, Mapping):
-        raise AuditError("IntentionNavigationReceipt family3_temp_cofactor_quotient must be object.")
-    orig_card = _req_stage11_int(f3.get("original_domain_cardinality"), "original_domain_cardinality", lo=2)
-    quot_card = _req_stage11_int(f3.get("quotient_cardinality"), "quotient_cardinality", lo=1)
-    cof_card = _req_stage11_int(f3.get("cofactor_slice_cardinality"), "cofactor_slice_cardinality", lo=1)
-    lifted_mm = _req_stage11_int(f3.get("lifted_mismatches"), "lifted_mismatches", lo=0)
-    _require_sha256_hex(f3.get("q16_network_digest"), "q16_network_digest")
-    if type(f3.get("external_checker_verified")) is not bool or type(f3.get("lossy_reframing_refused")) is not bool:
+    if not isinstance(f3, Mapping) or set(f3.keys()) != {
+        "cofactor_slice_cardinality",
+        "dropped_irrelevant_dims",
+        "external_checker_verified",
+        "lifted_mismatches",
+        "lossy_collision_witness",
+        "lossy_reframing_refused",
+        "naive_best_correct_of_16",
+        "naive_monolithic_solved",
+        "navigable_compute_fibre_states",
+        "original_domain_cardinality",
+        "q16_network_digest",
+        "quotient_cardinality",
+        "status",
+        "transforms",
+    }:
+        raise AuditError("IntentionNavigationReceipt invalid family3_temp_cofactor_quotient object.")
+    orig_card = _req_stage11_int(f3["original_domain_cardinality"], "original_domain_cardinality", lo=2)
+    quot_card = _req_stage11_int(f3["quotient_cardinality"], "quotient_cardinality", lo=1)
+    cof_card = _req_stage11_int(f3["cofactor_slice_cardinality"], "cofactor_slice_cardinality", lo=1)
+    lifted_mm = _req_stage11_int(f3["lifted_mismatches"], "lifted_mismatches", lo=0)
+    _req_stage11_int(f3["naive_best_correct_of_16"], "naive_best_correct_of_16", lo=0, hi=16)
+    _req_stage11_int(f3["navigable_compute_fibre_states"], "navigable_compute_fibre_states", lo=1)
+    _require_sha256_hex(f3["q16_network_digest"], "q16_network_digest")
+    if (
+        type(f3["external_checker_verified"]) is not bool
+        or type(f3["lossy_reframing_refused"]) is not bool
+        or type(f3["naive_monolithic_solved"]) is not bool
+    ):
         raise AuditError("IntentionNavigationReceipt family3 bool flags invalid.")
+    if not isinstance(f3["dropped_irrelevant_dims"], list) or not all(
+        type(d) is int and d >= 0 for d in f3["dropped_irrelevant_dims"]
+    ):
+        raise AuditError("IntentionNavigationReceipt family3 dropped_irrelevant_dims invalid.")
+    if f3["lossy_collision_witness"] is not None and (
+        not isinstance(f3["lossy_collision_witness"], list)
+        or len(f3["lossy_collision_witness"]) != 2
+        or not all(type(x) is int and x >= 0 for x in f3["lossy_collision_witness"])
+    ):
+        raise AuditError("IntentionNavigationReceipt family3 lossy_collision_witness invalid.")
+    if type(f3["status"]) is not str or f3["status"] not in _INTENTION_NAV_STATUSES:
+        raise AuditError("IntentionNavigationReceipt family3 invalid status.")
+    if not isinstance(f3["transforms"], list) or not all(
+        type(t) is str and t in _INTENTION_NAV_TRANSFORMS for t in f3["transforms"]
+    ):
+        raise AuditError("IntentionNavigationReceipt family3 invalid transforms.")
 
     if verdict == "ADMITTED_ACTION_SUFFICIENT_REFRAMING":
         if (
@@ -4594,6 +4687,8 @@ def audit_intention_navigation_receipt(bundle: Mapping[str, Any]) -> dict[str, A
             or not (cof_card < quot_card < orig_card)
         ):
             raise AuditError("ADMITTED_ACTION_SUFFICIENT_REFRAMING contradicts Stage 25 invariants.")
+    elif bundle["lossy_reframing_refused"] is not True:
+        raise AuditError("REFUSED_LOSSY_REFRAMING must have lossy_reframing_refused=true.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
@@ -4718,12 +4813,29 @@ def audit_polyphonic_bridge_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
     if type(bd["commons_gtnd_uncorrupted"]) is not bool:
         raise AuditError("PolyphonicBridgeReceipt commons_gtnd_uncorrupted must be bool.")
     k5 = bd["k5_conflict_receipt"]
-    if not isinstance(k5, Mapping) or k5.get("schema") != "savce.k5-conflict-receipt.v1":
+    if not isinstance(k5, Mapping) or set(k5.keys()) != {
+        "accused_mind_id",
+        "conflict_digest",
+        "contradiction_refused",
+        "gtnd_collision_refused",
+        "gtnd_h1_obstruction_ppm",
+        "k5_2i_class",
+        "k5_2i_monodromy_elem",
+        "k5_twist_refused",
+        "schema",
+    } or k5["schema"] != "savce.k5-conflict-receipt.v1":
         raise AuditError("PolyphonicBridgeReceipt invalid k5_conflict_receipt.")
-    k5_cls = k5.get("k5_2i_class")
+    if type(k5["accused_mind_id"]) is not str or not k5["accused_mind_id"].strip():
+        raise AuditError("PolyphonicBridgeReceipt invalid k5 accused_mind_id.")
+    k5_h1_ppm = _req_stage11_int(k5["gtnd_h1_obstruction_ppm"], "gtnd_h1_obstruction_ppm", lo=0)
+    k5_elem = _req_stage11_int(k5["k5_2i_monodromy_elem"], "k5_2i_monodromy_elem", lo=0, hi=119)
+    for k5bf in ("contradiction_refused", "gtnd_collision_refused", "k5_twist_refused"):
+        if type(k5[k5bf]) is not bool:
+            raise AuditError(f"PolyphonicBridgeReceipt k5_conflict_receipt.{k5bf} must be bool.")
+    k5_cls = k5["k5_2i_class"]
     if type(k5_cls) is not str or k5_cls not in _K5_2I_CLASSES:
         raise AuditError(f"PolyphonicBridgeReceipt invalid k5_2i_class: {k5_cls!r}.")
-    k5_decl = _require_sha256_hex(k5.get("conflict_digest"), "conflict_digest")
+    k5_decl = _require_sha256_hex(k5["conflict_digest"], "conflict_digest")
     k5_body = {k: v for k, v in k5.items() if k != "conflict_digest"}
     if k5_decl != domain_digest("savce.k5-conflict-receipt.v1", k5_body):
         raise AuditError("PolyphonicBridgeReceipt k5_conflict_receipt digest mismatch.")
@@ -4743,6 +4855,11 @@ def audit_polyphonic_bridge_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
             or att_ref != att_in
             or bd["commons_gtnd_uncorrupted"] is not True
             or k5_cls == "CLASS_0_FLAT_TRIVIAL"
+            or k5_elem == 0
+            or k5_h1_ppm <= 0
+            or k5["contradiction_refused"] is not True
+            or k5["gtnd_collision_refused"] is not True
+            or k5["k5_twist_refused"] is not True
         ):
             raise AuditError("VERIFIED_POLYPHONIC_COMMONS contradicts Stage 26 invariants.")
 
@@ -4813,10 +4930,14 @@ def audit_epistemic_physics_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
     }:
         raise AuditError("EpistemicPhysicsReceipt invalid obstruction_and_u2_lift.")
     _require_sha256_hex(ob["q16_compensator_digest"], "q16_compensator_digest")
-    _req_stage11_int(ob["flat_gate_naive_admitted"], "flat_gate_naive_admitted", lo=0)
+    naive_adm = _req_stage11_int(ob["flat_gate_naive_admitted"], "flat_gate_naive_admitted", lo=0)
     s24_drift = _req_stage11_int(ob["stage24_prior_drift"], "stage24_prior_drift", lo=0)
     if type(ob["flat_gate_obstructed"]) is not bool or type(ob["compensated_q16_decoded_exact"]) is not bool:
         raise AuditError("EpistemicPhysicsReceipt obstruction bool flags invalid.")
+    if type(ob["stage24_covering_status"]) is not str or not ob["stage24_covering_status"].strip():
+        raise AuditError("EpistemicPhysicsReceipt stage24_covering_status must be non-empty string.")
+    if type(ob["stage25_reframing_status"]) is not str or not ob["stage25_reframing_status"].strip():
+        raise AuditError("EpistemicPhysicsReceipt stage25_reframing_status must be non-empty string.")
 
     s1 = bundle["substrate1_lean4_spine"]
     if not isinstance(s1, Mapping) or set(s1.keys()) != {"all_four_modules_zero_sorry_zero_axiom", "modules_sha256"}:
@@ -4908,7 +5029,10 @@ def audit_epistemic_physics_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
         if (
             sub_cnt != 5
             or ob["flat_gate_obstructed"] is not True
+            or naive_adm != 0
             or ob["compensated_q16_decoded_exact"] is not True
+            or ob["stage24_covering_status"] != "COVERING_EXTENSION_SYNTHESIZED"
+            or ob["stage25_reframing_status"] != "ADMITTED_ACTION_SUFFICIENT_REFRAMING"
             or s24_drift != 0
             or s1["all_four_modules_zero_sorry_zero_axiom"] is not True
             or vdna_imp != 0
@@ -4916,6 +5040,7 @@ def audit_epistemic_physics_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
             or vl_imp != 0
             or s2["vl_wasm0_verified"] is not True
             or s3["iverilog_compiled"] is not True
+            or s3["iverilog_zero_warnings"] is not True
             or s3["zero_float_audit_pass"] is not True
             or rtl_mm != 0
             or s4["synthetic_qpsk_wav_decoded_4_of_4"] is not True
@@ -4925,6 +5050,8 @@ def audit_epistemic_physics_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
             or s5["wgsl_zero_float"] is not True
         ):
             raise AuditError("VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS contradicts Stage 27 invariants.")
+    elif sub_cnt == 5:
+        raise AuditError("REFUSED_EPISTEMIC_PHYSICS must have substrates_verified_count < 5.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}

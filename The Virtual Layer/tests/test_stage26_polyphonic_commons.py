@@ -127,15 +127,48 @@ def test_stage26_live_mcp_server_exposes_and_executes_u2_tools() -> None:
         assert poly_resp is not None and poly_resp["result"]["isError"] is False
         assert poly_resp["result"]["structuredContent"]["status"] == STATUS_VERIFIED
 
+        # Live JSON-RPC 2.0 calls to compose_wave & intention_navigate (regression guard against dead imports!)
+        cw_resp = srv.handle_message({
+            "id": 4,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "compose_wave", "arguments": {}},
+        })
+        assert cw_resp is not None and "result" in cw_resp and cw_resp["result"]["isError"] is False
+        assert cw_resp["result"]["structuredContent"]["schema"] == "vl.cross-wave-evidence.v1"
+        assert cw_resp["result"]["structuredContent"]["admitted"] is True
+
+        nav_resp = srv.handle_message({
+            "id": 5,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "intention_navigate", "arguments": {}},
+        })
+        assert nav_resp is not None and "result" in nav_resp and nav_resp["result"]["isError"] is False
+        assert nav_resp["result"]["structuredContent"]["schema"] == "vl.intention-navigation.v1"
+
 
 def test_stage26_forged_polyphonic_receipts_refused() -> None:
     """Both zero-import auditors refuse semantically forged Stage 26 receipts even with recomputed digests."""
     base = run_polyphonic_commons_benchmark()["receipt"]
     body = {k: v for k, v in base.items() if k != "receipt_digest"}
+    k5_bad_body = {
+        k: v
+        for k, v in body["byzantine_defense"]["k5_conflict_receipt"].items()
+        if k != "conflict_digest"
+    }
+    k5_bad_body.update({
+        "contradiction_refused": False,
+        "gtnd_collision_refused": False,
+        "k5_twist_refused": False,
+        "k5_2i_monodromy_elem": 0,
+    })
+    k5_bad = {**k5_bad_body, "conflict_digest": domain_digest("savce.k5-conflict-receipt.v1", k5_bad_body)}
     forged_variants = [
         {**body, "commons_merge": {**body["commons_merge"], "max_honest_local_forgetting_lsb": 1}},
         {**body, "holonomy_sealing": {**body["holonomy_sealing"], "holonomy_reorder_refused": False}},
         {**body, "byzantine_defense": {**body["byzantine_defense"], "attacks_refused": 2}},
+        {**body, "byzantine_defense": {**body["byzantine_defense"], "k5_conflict_receipt": k5_bad}},
     ]
     with tempfile.TemporaryDirectory(prefix="vl_s26_forge_") as td:
         for idx, fb in enumerate(forged_variants):

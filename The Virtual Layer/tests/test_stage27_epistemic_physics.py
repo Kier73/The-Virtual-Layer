@@ -74,6 +74,9 @@ def test_stage27_end_to_end_five_substrate_epistemic_physics() -> None:
     assert r["substrate4_acoustic_wav_qpsk"]["high_noise_rayleigh_refused_4_of_4"] is True
     assert r["substrate4_acoustic_wav_qpsk"]["high_noise_low_snr_admitted"] == 0
     assert r["substrate5_vdna_crn_wgsl"]["wgsl_zero_float"] is True
+    assert "q16_mul_tie_even_i32(" in out["wgsl_source"]
+    assert "q16_add_sat_i32(" in out["wgsl_source"]
+    assert ">> 16u" not in out["wgsl_source"]
 
     py_a, js_a = _dual_audit_cli(r)
     assert py_a["status"] == "PASS" and js_a["status"] == "PASS"
@@ -86,7 +89,10 @@ def test_stage27_forged_epistemic_physics_receipts_refused() -> None:
     forged_variants = [
         {**body, "substrate2_wasm0_nuclei": {**body["substrate2_wasm0_nuclei"], "vl_wasm0_imports": 1}},
         {**body, "substrate3_verilog_rtl": {**body["substrate3_verilog_rtl"], "mismatches_py_vs_verilog_rtl": 1}},
+        {**body, "substrate3_verilog_rtl": {**body["substrate3_verilog_rtl"], "iverilog_zero_warnings": False}},
         {**body, "substrate4_acoustic_wav_qpsk": {**body["substrate4_acoustic_wav_qpsk"], "high_noise_low_snr_admitted": 1}},
+        {**body, "obstruction_and_u2_lift": {**body["obstruction_and_u2_lift"], "flat_gate_naive_admitted": 4}},
+        {**body, "obstruction_and_u2_lift": {**body["obstruction_and_u2_lift"], "stage24_covering_status": 12345}},
     ]
     with tempfile.TemporaryDirectory(prefix="vl_s27_forge_") as td:
         for idx, fb in enumerate(forged_variants):

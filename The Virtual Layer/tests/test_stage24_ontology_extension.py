@@ -104,6 +104,17 @@ def test_stage24_edge_cases_higher_order_cover_and_indirect_contradictions() -> 
     assert ok_sys["status"] == STATUS_ALREADY_CONSISTENT
     assert ok_sys["extension_dims_added"] == 0
 
+    # Slope-change regime shift uses pure fiber-gated covering basis (zero target leakage, fiber_respecting=True)
+    slope_ext = extend_obstructed_linear_system(
+        [[1, 0], [0, 1], [1, 0], [0, 1]],
+        [1, 2, 5, 2],
+        ["m0", "m0", "m1", "m1"],
+    )
+    assert slope_ext["status"] == STATUS_COVERING_SYNTHESIZED
+    assert slope_ext["extension_mode"] == "fiber_gated_covering_basis"
+    assert slope_ext["fiber_respecting"] is True
+    assert slope_ext["prior_subsystem_max_drift"] == 0
+
 
 def test_stage24_forged_ontology_extension_receipts_refused() -> None:
     """Both zero-import auditors refuse semantically forged Stage 24 receipts even with recomputed digests."""
@@ -113,6 +124,13 @@ def test_stage24_forged_ontology_extension_receipts_refused() -> None:
         {**body, "irreducible_control": {**body["irreducible_control"], "contradiction_refused": False}},
         {**body, "linear_covering_extension": {**body["linear_covering_extension"], "prior_subsystem_max_drift": 1}},
         {**body, "lean_proof": {**body["lean_proof"], "zero_sorry_verified": False}},
+        {
+            **body,
+            "sheaf_covering_extensions": {
+                **body["sheaf_covering_extensions"],
+                "additive_cycle_p5": {**body["sheaf_covering_extensions"]["additive_cycle_p5"], "monodromy_flat": 0},
+            },
+        },
     ]
     with tempfile.TemporaryDirectory(prefix="vl_s24_forge_") as td:
         for idx, fb in enumerate(forged_variants):

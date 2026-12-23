@@ -318,3 +318,23 @@ def test_stage21_carleman_fp_non_triangular_fermat_closure_and_refusals() -> Non
             values=[1, 0],
             matrix=[[1, 0], [0, 1]],
         )
+
+    # Edge case 4: Total degree-3 polynomial over F_3 (x0^2 * x1 + 1 mod 3) where p - 1 = 2 < 3
+    trans_f3 = [((a, b), ((a * a * b + 1) % 3, (b + 1) % 3)) for a in range(3) for b in range(3)]
+    lift_f3 = FpCarlemanRecurrenceLift.discover_from_transitions(
+        modulus_p=3,
+        transitions=trans_f3 * 3,
+        max_degree=3,
+        holdout=3,
+    )
+    assert lift_f3.degree == 3
+    assert lift_f3.step_state((2, 1)) == ((4 * 1 + 1) % 3, 2)
+
+    # Edge case 5: holdout <= 0 must refuse fail-closed (never silently slice [:-0] == [])
+    with pytest.raises(ValueError):
+        FpCarlemanRecurrenceLift.discover_from_transitions(
+            modulus_p=5,
+            transitions=[((0,), (1,))] * 10,
+            max_degree=2,
+            holdout=0,
+        )

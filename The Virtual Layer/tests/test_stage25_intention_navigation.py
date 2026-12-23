@@ -90,6 +90,7 @@ def test_stage25_forged_intention_navigation_receipts_refused() -> None:
     forged_variants = [
         {**body, "lossy_reframing_refused": False},
         {**body, "family1_entangled_nfsr": {**body["family1_entangled_nfsr"], "koopman_dim_after": 33}},
+        {**body, "family1_entangled_nfsr": {**body["family1_entangled_nfsr"], "injected_extra_key": 1}},
         {**body, "family3_temp_cofactor_quotient": {**body["family3_temp_cofactor_quotient"], "lifted_mismatches": 1}},
     ]
     with tempfile.TemporaryDirectory(prefix="vl_s25_forge_") as td:

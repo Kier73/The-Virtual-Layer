@@ -165,6 +165,8 @@ def test_stage22_forged_receipt_and_float_verilog_refusals() -> None:
         {**body, "vdna_wasm": {**body["vdna_wasm"], "wasm_imports": 1}},
         {**body, "four_way_parity": {**body["four_way_parity"], "mismatches_py_vs_verilog_rtl": 1}},
         {**body, "lean_soundness": {**body["lean_soundness"], "zero_sorry_verified": False}},
+        {**body, "verilog_rtl": {**body["verilog_rtl"], "yosys_available": False, "yosys_status": "VERIFIED_ZERO_FP_CELLS"}},
+        {**body, "verilog_rtl": {**body["verilog_rtl"], "iverilog_zero_warnings": False}},
     ]
     with tempfile.TemporaryDirectory(prefix="vl_s22_forge_") as td:
         for idx, fb in enumerate(forged_variants):
@@ -182,7 +184,20 @@ def test_stage22_forged_receipt_and_float_verilog_refusals() -> None:
             assert py.returncode != 0, f"audit.py failed to reject forged variant {idx}"
             assert js.returncode != 0, f"audit.mjs failed to reject forged variant {idx}"
 
-    # Verify static zero-float Verilog auditor refuses floating-point injection
-    bad_audit = audit_verilog_zero_float("module bad; real leak = 1.25; endmodule")
+    # Verify all-zero-weight constant Q16Network simulates cleanly in iverilog (no empty always@(*) x-state)
+    const_net = Q16Network(
+        input_size=1,
+        layers=(Q16Layer(weights=((0,),), biases=(Q16_SCALE,), activation="linear"),),
+        name="const_zero_weight",
+    )
+    const_res = compile_and_verify_q16_skill_to_silicon(
+        const_net, skill_name="const_zero_weight", include_extreme_i32=False, extra_vectors=[[0], [Q16_SCALE]]
+    )
+    assert const_res["receipt"]["status"] == STATUS_VERIFIED
+    assert const_res["outputs"]["verilog_rtl"] == [[Q16_SCALE], [Q16_SCALE]]
+    _dual_audit_cli(const_res["receipt"])
+
+    # Verify static zero-float Verilog auditor refuses floating-point injection (including exponent-only real literals)
+    bad_audit = audit_verilog_zero_float("module bad; real leak = 1.25; localparam E = 1e5; endmodule")
     assert bad_audit["status"] == "FAIL_FLOAT_LEAK"
-    assert bad_audit["fp_violation_count"] >= 2
+    assert bad_audit["fp_violation_count"] >= 3
