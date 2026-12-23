@@ -2150,6 +2150,98 @@ export function runSelftest(vectorsPath = null) {
     stage21Checks++;
   }
 
+  // Stage 22 selftest: `vl.silicon-skill-receipt.v1` (#32)
+  let stage22Checks = 0;
+  const ssBody = {
+    activations: ["pwl_tanh", "hard_tanh", "relu", "step", "linear"],
+    contains_float: false,
+    four_way_parity: {
+      all_four_substrates_bit_identical: true,
+      extreme_i32_vectors_included: true,
+      mismatches_py_vs_vdna_py: 0,
+      mismatches_py_vs_verilog_rtl: 0,
+      mismatches_py_vs_wasm0: 0,
+      output_trace_digest: zero64s19,
+      vectors_tested: 24,
+    },
+    input_size: 3,
+    layer_count: 5,
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VDNA.Q16LoweringSoundness",
+      theorem: "VDNA.Q16LoweringSoundness.emitNetwork_sound",
+      zero_sorry_verified: true,
+    },
+    module_name: "vl_q16_skill_tile",
+    network_digest: zero64s19,
+    output_size: 1,
+    schema: "vl.silicon-skill-receipt.v1",
+    skill_name: "five_act_stress",
+    status: "VERIFIED_FOUR_WAY_SILICON_PARITY",
+    total_macs: 19,
+    vdna_wasm: {
+      vdna_strand_sha256: zero64s19,
+      wasm_imports: 0,
+      wasm_sha256: zero64s19,
+    },
+    verilog_rtl: {
+      iverilog_compiled: true,
+      iverilog_zero_warnings: true,
+      verilog_bytes: 4096,
+      verilog_sha256: zero64s19,
+      yosys_available: false,
+      yosys_status: "NOT_INSTALLED_STATIC_AST_AUDITED",
+      zero_float_audit: {
+        contains_float: false,
+        fp_violation_count: 0,
+        status: "PASS",
+      },
+    },
+  };
+  const ssOk = { ...ssBody, receipt_digest: domainDigest("vl.silicon-skill-receipt.v1", ssBody) };
+  if (auditSiliconSkillReceipt(ssOk).status !== "PASS") {
+    throw new AuditError("Valid vl.silicon-skill-receipt.v1 failed selftest");
+  }
+  stage22Checks++;
+  const ssRefBody = {
+    ...ssBody,
+    status: "REFUSED_PARITY_MISMATCH",
+    four_way_parity: {
+      ...ssBody.four_way_parity,
+      all_four_substrates_bit_identical: false,
+      mismatches_py_vs_verilog_rtl: 1,
+    },
+  };
+  const ssRefOk = { ...ssRefBody, receipt_digest: domainDigest("vl.silicon-skill-receipt.v1", ssRefBody) };
+  if (auditSiliconSkillReceipt(ssRefOk).status !== "PASS") {
+    throw new AuditError("Valid refused vl.silicon-skill-receipt.v1 failed selftest");
+  }
+  stage22Checks++;
+  for (const badSsBody of [
+    { ...ssBody, contains_float: true },
+    { ...ssBody, vdna_wasm: { ...ssBody.vdna_wasm, wasm_imports: 1 } },
+    { ...ssBody, lean_soundness: { ...ssBody.lean_soundness, zero_sorry_verified: false } },
+    { ...ssBody, four_way_parity: { ...ssBody.four_way_parity, mismatches_py_vs_verilog_rtl: 1 } },
+    { ...ssBody, verilog_rtl: { ...ssBody.verilog_rtl, iverilog_compiled: false } },
+    {
+      ...ssBody,
+      verilog_rtl: {
+        ...ssBody.verilog_rtl,
+        zero_float_audit: { contains_float: true, fp_violation_count: 1, status: "FAIL_FLOAT_LEAK" },
+      },
+    },
+  ]) {
+    const badSs = { ...badSsBody, receipt_digest: domainDigest("vl.silicon-skill-receipt.v1", badSsBody) };
+    let rejected = false;
+    try {
+      auditSiliconSkillReceipt(badSs);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.silicon-skill-receipt.v1 unexpectedly accepted");
+    stage22Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2164,6 +2256,7 @@ export function runSelftest(vectorsPath = null) {
     stage19_checks: stage19Checks,
     stage20_checks: stage20Checks,
     stage21_checks: stage21Checks,
+    stage22_checks: stage22Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -5699,6 +5792,206 @@ export function auditCarlemanFpCapsuleReceipt(bundle) {
   };
 }
 
+export function auditSiliconSkillReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("SiliconSkillReceipt must be a JSON object");
+  }
+  const expectedKeys = new Set([
+    "activations",
+    "contains_float",
+    "four_way_parity",
+    "input_size",
+    "layer_count",
+    "lean_soundness",
+    "module_name",
+    "network_digest",
+    "output_size",
+    "receipt_digest",
+    "schema",
+    "skill_name",
+    "status",
+    "total_macs",
+    "vdna_wasm",
+    "verilog_rtl",
+  ]);
+  const keys = Object.keys(bundle);
+  if (keys.length !== expectedKeys.size || !keys.every((k) => expectedKeys.has(k))) {
+    throw new AuditError("SiliconSkillReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.silicon-skill-receipt.v1") {
+    throw new AuditError("SiliconSkillReceipt schema must be vl.silicon-skill-receipt.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("SiliconSkillReceipt must declare contains_float=false");
+  }
+  if (typeof bundle.skill_name !== "string" || !bundle.skill_name.trim()) {
+    throw new AuditError("SiliconSkillReceipt skill_name must be non-empty string");
+  }
+  if (typeof bundle.module_name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(bundle.module_name)) {
+    throw new AuditError("SiliconSkillReceipt module_name must be valid Verilog identifier");
+  }
+  const validStatuses = new Set([
+    "VERIFIED_FOUR_WAY_SILICON_PARITY",
+    "REFUSED_PARITY_MISMATCH",
+    "REFUSED_FLOAT_CONTAMINATION",
+    "REFUSED_SIMULATOR_UNAVAILABLE",
+  ]);
+  const verdict = bundle.status;
+  if (!validStatuses.has(verdict)) {
+    throw new AuditError(`SiliconSkillReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`SiliconSkillReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const inputSize = reqInt(bundle.input_size, "input_size", 1, 16);
+  const outputSize = reqInt(bundle.output_size, "output_size", 1, 16);
+  const layerCount = reqInt(bundle.layer_count, "layer_count", 1, 64);
+  reqInt(bundle.total_macs, "total_macs", 0);
+
+  const validActs = new Set(["linear", "relu", "step", "hard_tanh", "pwl_tanh"]);
+  if (!Array.isArray(bundle.activations) || bundle.activations.length !== layerCount) {
+    throw new AuditError("SiliconSkillReceipt activations length must equal layer_count");
+  }
+  for (const a of bundle.activations) {
+    if (typeof a !== "string" || !validActs.has(a)) {
+      throw new AuditError(`SiliconSkillReceipt invalid activation ${a}`);
+    }
+  }
+  requireSha256HexJs(bundle.network_digest, "network_digest");
+
+  const lean = bundle.lean_soundness;
+  if (!hasExactKeysJs(lean, ["lean_file_sha256", "module", "theorem", "zero_sorry_verified"])) {
+    throw new AuditError("SiliconSkillReceipt invalid lean_soundness");
+  }
+  requireSha256HexJs(lean.lean_file_sha256, "lean_file_sha256");
+  if (lean.module !== "VDNA.Q16LoweringSoundness") {
+    throw new AuditError("SiliconSkillReceipt invalid lean_soundness.module");
+  }
+  if (typeof lean.theorem !== "string" || !lean.theorem.startsWith("VDNA.Q16LoweringSoundness.")) {
+    throw new AuditError("SiliconSkillReceipt invalid lean_soundness.theorem");
+  }
+  if (typeof lean.zero_sorry_verified !== "boolean") {
+    throw new AuditError("SiliconSkillReceipt zero_sorry_verified must be bool");
+  }
+
+  const vw = bundle.vdna_wasm;
+  if (!hasExactKeysJs(vw, ["vdna_strand_sha256", "wasm_imports", "wasm_sha256"])) {
+    throw new AuditError("SiliconSkillReceipt invalid vdna_wasm");
+  }
+  requireSha256HexJs(vw.vdna_strand_sha256, "vdna_strand_sha256");
+  requireSha256HexJs(vw.wasm_sha256, "wasm_sha256");
+  const wasmImports = reqInt(vw.wasm_imports, "wasm_imports", 0);
+
+  const vrtl = bundle.verilog_rtl;
+  if (
+    !hasExactKeysJs(vrtl, [
+      "iverilog_compiled",
+      "iverilog_zero_warnings",
+      "verilog_bytes",
+      "verilog_sha256",
+      "yosys_available",
+      "yosys_status",
+      "zero_float_audit",
+    ])
+  ) {
+    throw new AuditError("SiliconSkillReceipt invalid verilog_rtl");
+  }
+  requireSha256HexJs(vrtl.verilog_sha256, "verilog_sha256");
+  reqInt(vrtl.verilog_bytes, "verilog_bytes", 1);
+  if (
+    typeof vrtl.iverilog_compiled !== "boolean" ||
+    typeof vrtl.iverilog_zero_warnings !== "boolean" ||
+    typeof vrtl.yosys_available !== "boolean"
+  ) {
+    throw new AuditError("SiliconSkillReceipt verilog_rtl flags must be bool");
+  }
+  if (
+    vrtl.yosys_status !== "VERIFIED_ZERO_FP_CELLS" &&
+    vrtl.yosys_status !== "NOT_INSTALLED_STATIC_AST_AUDITED"
+  ) {
+    throw new AuditError(`SiliconSkillReceipt invalid yosys_status ${vrtl.yosys_status}`);
+  }
+  const zfa = vrtl.zero_float_audit;
+  if (!hasExactKeysJs(zfa, ["contains_float", "fp_violation_count", "status"])) {
+    throw new AuditError("SiliconSkillReceipt invalid zero_float_audit");
+  }
+  if (typeof zfa.contains_float !== "boolean") {
+    throw new AuditError("SiliconSkillReceipt zero_float_audit.contains_float must be bool");
+  }
+  const fpVc = reqInt(zfa.fp_violation_count, "fp_violation_count", 0);
+  if (zfa.status !== "PASS" && zfa.status !== "FAIL_FLOAT_LEAK") {
+    throw new AuditError("SiliconSkillReceipt invalid zero_float_audit.status");
+  }
+  if ((zfa.status === "PASS") !== (fpVc === 0 && zfa.contains_float === false)) {
+    throw new AuditError("SiliconSkillReceipt zero_float_audit internal contradiction");
+  }
+
+  const fwp = bundle.four_way_parity;
+  if (
+    !hasExactKeysJs(fwp, [
+      "all_four_substrates_bit_identical",
+      "extreme_i32_vectors_included",
+      "mismatches_py_vs_vdna_py",
+      "mismatches_py_vs_verilog_rtl",
+      "mismatches_py_vs_wasm0",
+      "output_trace_digest",
+      "vectors_tested",
+    ])
+  ) {
+    throw new AuditError("SiliconSkillReceipt invalid four_way_parity");
+  }
+  const vecs = reqInt(fwp.vectors_tested, "vectors_tested", 1);
+  const mmVp = reqInt(fwp.mismatches_py_vs_vdna_py, "mismatches_py_vs_vdna_py", 0, vecs);
+  const mmW0 = reqInt(fwp.mismatches_py_vs_wasm0, "mismatches_py_vs_wasm0", 0, vecs);
+  const mmRtl = reqInt(fwp.mismatches_py_vs_verilog_rtl, "mismatches_py_vs_verilog_rtl", 0, vecs);
+  if (
+    typeof fwp.extreme_i32_vectors_included !== "boolean" ||
+    typeof fwp.all_four_substrates_bit_identical !== "boolean"
+  ) {
+    throw new AuditError("SiliconSkillReceipt parity flags must be bool");
+  }
+  requireSha256HexJs(fwp.output_trace_digest, "output_trace_digest");
+
+  if (verdict === "VERIFIED_FOUR_WAY_SILICON_PARITY") {
+    if (
+      fwp.all_four_substrates_bit_identical !== true ||
+      mmVp !== 0 ||
+      mmW0 !== 0 ||
+      mmRtl !== 0 ||
+      wasmImports !== 0 ||
+      vrtl.iverilog_compiled !== true ||
+      zfa.status !== "PASS" ||
+      lean.zero_sorry_verified !== true
+    ) {
+      throw new AuditError("VERIFIED_FOUR_WAY_SILICON_PARITY contradicts parity/WASM0/RTL/Lean invariants");
+    }
+  } else if (fwp.all_four_substrates_bit_identical !== false) {
+    throw new AuditError("Refused SiliconSkillReceipt must have all_four_substrates_bit_identical=false");
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.silicon-skill-receipt.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("SiliconSkillReceipt receipt_digest mismatch");
+  }
+  return {
+    all_four_substrates_bit_identical: fwp.all_four_substrates_bit_identical,
+    input_size: inputSize,
+    layer_count: layerCount,
+    output_size: outputSize,
+    receipt_digest: expRdg,
+    skill_name: bundle.skill_name,
+    status: "PASS",
+    vectors_tested: vecs,
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -5763,6 +6056,8 @@ export function auditAnyBundle(bundle) {
       return auditFactoredKoopmanReceipt(bundle);
     case "vl.carleman-fp-capsule.v1":
       return auditCarlemanFpCapsuleReceipt(bundle);
+    case "vl.silicon-skill-receipt.v1":
+      return auditSiliconSkillReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -5801,7 +6096,8 @@ if (isMain) {
         bundle.schema === "vl.cross-wave-evidence.v1" ||
         bundle.schema === "vl.compounding-loop.v1" ||
         bundle.schema === "vl.factored-koopman.v1" ||
-        bundle.schema === "vl.carleman-fp-capsule.v1")
+        bundle.schema === "vl.carleman-fp-capsule.v1" ||
+        bundle.schema === "vl.silicon-skill-receipt.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

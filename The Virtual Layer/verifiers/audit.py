@@ -3987,6 +3987,197 @@ def audit_carleman_fp_capsule_receipt(bundle: Mapping[str, Any]) -> dict[str, An
 
 
 # ============================================================================
+# 7M. Stage 22 Standalone Auditor (`vl.silicon-skill-receipt.v1`, #32)
+# ============================================================================
+
+_SILICON_SKILL_STATUSES: frozenset[str] = frozenset({
+    "VERIFIED_FOUR_WAY_SILICON_PARITY",
+    "REFUSED_PARITY_MISMATCH",
+    "REFUSED_FLOAT_CONTAMINATION",
+    "REFUSED_SIMULATOR_UNAVAILABLE",
+})
+_SILICON_SKILL_ACTIVATIONS: frozenset[str] = frozenset({
+    "linear",
+    "relu",
+    "step",
+    "hard_tanh",
+    "pwl_tanh",
+})
+_SILICON_YOSYS_STATUSES: frozenset[str] = frozenset({
+    "VERIFIED_ZERO_FP_CELLS",
+    "NOT_INSTALLED_STATIC_AST_AUDITED",
+})
+
+
+def audit_silicon_skill_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 22 `vl.silicon-skill-receipt.v1` (Q16->vDNA->WASM0->RTL)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("SiliconSkillReceipt must be a JSON object.")
+    expected_keys = {
+        "activations",
+        "contains_float",
+        "four_way_parity",
+        "input_size",
+        "layer_count",
+        "lean_soundness",
+        "module_name",
+        "network_digest",
+        "output_size",
+        "receipt_digest",
+        "schema",
+        "skill_name",
+        "status",
+        "total_macs",
+        "vdna_wasm",
+        "verilog_rtl",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("SiliconSkillReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.silicon-skill-receipt.v1":
+        raise AuditError("SiliconSkillReceipt schema must be vl.silicon-skill-receipt.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("SiliconSkillReceipt must declare contains_float == false.")
+
+    skill_name = bundle["skill_name"]
+    if type(skill_name) is not str or not skill_name.strip():
+        raise AuditError("SiliconSkillReceipt skill_name must be a non-empty string.")
+    module_name = bundle["module_name"]
+    if type(module_name) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module_name):
+        raise AuditError("SiliconSkillReceipt module_name must be a valid Verilog identifier.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _SILICON_SKILL_STATUSES:
+        raise AuditError(f"SiliconSkillReceipt invalid status: {verdict!r}.")
+
+    input_size = _req_stage11_int(bundle["input_size"], "input_size", lo=1, hi=16)
+    output_size = _req_stage11_int(bundle["output_size"], "output_size", lo=1, hi=16)
+    layer_count = _req_stage11_int(bundle["layer_count"], "layer_count", lo=1, hi=64)
+    total_macs = _req_stage11_int(bundle["total_macs"], "total_macs", lo=0)
+
+    acts = bundle["activations"]
+    if not isinstance(acts, list) or len(acts) != layer_count:
+        raise AuditError("SiliconSkillReceipt activations length must equal layer_count.")
+    for a in acts:
+        if type(a) is not str or a not in _SILICON_SKILL_ACTIVATIONS:
+            raise AuditError(f"SiliconSkillReceipt invalid activation: {a!r}.")
+
+    _require_sha256_hex(bundle["network_digest"], "network_digest")
+
+    lean = bundle["lean_soundness"]
+    if not isinstance(lean, Mapping) or set(lean.keys()) != {
+        "lean_file_sha256",
+        "module",
+        "theorem",
+        "zero_sorry_verified",
+    }:
+        raise AuditError("SiliconSkillReceipt invalid lean_soundness object.")
+    _require_sha256_hex(lean["lean_file_sha256"], "lean_file_sha256")
+    if lean["module"] != "VDNA.Q16LoweringSoundness":
+        raise AuditError("SiliconSkillReceipt lean_soundness.module must be VDNA.Q16LoweringSoundness.")
+    if type(lean["theorem"]) is not str or not lean["theorem"].startswith("VDNA.Q16LoweringSoundness."):
+        raise AuditError("SiliconSkillReceipt invalid lean_soundness.theorem.")
+    if type(lean["zero_sorry_verified"]) is not bool:
+        raise AuditError("SiliconSkillReceipt zero_sorry_verified must be bool.")
+
+    vw = bundle["vdna_wasm"]
+    if not isinstance(vw, Mapping) or set(vw.keys()) != {
+        "vdna_strand_sha256",
+        "wasm_imports",
+        "wasm_sha256",
+    }:
+        raise AuditError("SiliconSkillReceipt invalid vdna_wasm object.")
+    _require_sha256_hex(vw["vdna_strand_sha256"], "vdna_strand_sha256")
+    _require_sha256_hex(vw["wasm_sha256"], "wasm_sha256")
+    wasm_imports = _req_stage11_int(vw["wasm_imports"], "wasm_imports", lo=0)
+
+    vrtl = bundle["verilog_rtl"]
+    if not isinstance(vrtl, Mapping) or set(vrtl.keys()) != {
+        "iverilog_compiled",
+        "iverilog_zero_warnings",
+        "verilog_bytes",
+        "verilog_sha256",
+        "yosys_available",
+        "yosys_status",
+        "zero_float_audit",
+    }:
+        raise AuditError("SiliconSkillReceipt invalid verilog_rtl object.")
+    _require_sha256_hex(vrtl["verilog_sha256"], "verilog_sha256")
+    _req_stage11_int(vrtl["verilog_bytes"], "verilog_bytes", lo=1)
+    if type(vrtl["iverilog_compiled"]) is not bool or type(vrtl["iverilog_zero_warnings"]) is not bool:
+        raise AuditError("SiliconSkillReceipt iverilog flags must be bool.")
+    if type(vrtl["yosys_available"]) is not bool:
+        raise AuditError("SiliconSkillReceipt yosys_available must be bool.")
+    if type(vrtl["yosys_status"]) is not str or vrtl["yosys_status"] not in _SILICON_YOSYS_STATUSES:
+        raise AuditError(f"SiliconSkillReceipt invalid yosys_status: {vrtl['yosys_status']!r}.")
+    zfa = vrtl["zero_float_audit"]
+    if not isinstance(zfa, Mapping) or set(zfa.keys()) != {
+        "contains_float",
+        "fp_violation_count",
+        "status",
+    }:
+        raise AuditError("SiliconSkillReceipt invalid zero_float_audit object.")
+    if type(zfa["contains_float"]) is not bool:
+        raise AuditError("SiliconSkillReceipt zero_float_audit.contains_float must be bool.")
+    fp_vc = _req_stage11_int(zfa["fp_violation_count"], "fp_violation_count", lo=0)
+    if zfa["status"] not in ("PASS", "FAIL_FLOAT_LEAK"):
+        raise AuditError("SiliconSkillReceipt invalid zero_float_audit.status.")
+    if (zfa["status"] == "PASS") != (fp_vc == 0 and zfa["contains_float"] is False):
+        raise AuditError("SiliconSkillReceipt zero_float_audit internal contradiction.")
+
+    fwp = bundle["four_way_parity"]
+    if not isinstance(fwp, Mapping) or set(fwp.keys()) != {
+        "all_four_substrates_bit_identical",
+        "extreme_i32_vectors_included",
+        "mismatches_py_vs_vdna_py",
+        "mismatches_py_vs_verilog_rtl",
+        "mismatches_py_vs_wasm0",
+        "output_trace_digest",
+        "vectors_tested",
+    }:
+        raise AuditError("SiliconSkillReceipt invalid four_way_parity object.")
+    vectors_tested = _req_stage11_int(fwp["vectors_tested"], "vectors_tested", lo=1)
+    mm_vp = _req_stage11_int(fwp["mismatches_py_vs_vdna_py"], "mismatches_py_vs_vdna_py", lo=0, hi=vectors_tested)
+    mm_w0 = _req_stage11_int(fwp["mismatches_py_vs_wasm0"], "mismatches_py_vs_wasm0", lo=0, hi=vectors_tested)
+    mm_rtl = _req_stage11_int(fwp["mismatches_py_vs_verilog_rtl"], "mismatches_py_vs_verilog_rtl", lo=0, hi=vectors_tested)
+    if type(fwp["extreme_i32_vectors_included"]) is not bool or type(fwp["all_four_substrates_bit_identical"]) is not bool:
+        raise AuditError("SiliconSkillReceipt parity flags must be bool.")
+    _require_sha256_hex(fwp["output_trace_digest"], "output_trace_digest")
+
+    if verdict == "VERIFIED_FOUR_WAY_SILICON_PARITY":
+        if (
+            fwp["all_four_substrates_bit_identical"] is not True
+            or mm_vp != 0
+            or mm_w0 != 0
+            or mm_rtl != 0
+            or wasm_imports != 0
+            or vrtl["iverilog_compiled"] is not True
+            or zfa["status"] != "PASS"
+            or lean["zero_sorry_verified"] is not True
+        ):
+            raise AuditError("VERIFIED_FOUR_WAY_SILICON_PARITY contradicts parity/WASM0/RTL/Lean invariants.")
+    else:
+        if fwp["all_four_substrates_bit_identical"] is not False:
+            raise AuditError("Refused SiliconSkillReceipt must have all_four_substrates_bit_identical == false.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.silicon-skill-receipt.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("SiliconSkillReceipt receipt_digest mismatch.")
+    return {
+        "all_four_substrates_bit_identical": fwp["all_four_substrates_bit_identical"],
+        "input_size": input_size,
+        "layer_count": layer_count,
+        "output_size": output_size,
+        "receipt_digest": exp_rdg,
+        "skill_name": skill_name,
+        "status": "PASS",
+        "vectors_tested": vectors_tested,
+        "verdict": verdict,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -5185,6 +5376,91 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.carleman-fp-capsule.v1 unexpectedly accepted!")
 
+    # Stage 22 selftest: `vl.silicon-skill-receipt.v1` (#32)
+    stage22_checks = 0
+    ss_body: dict[str, Any] = {
+        "activations": ["pwl_tanh", "hard_tanh", "relu", "step", "linear"],
+        "contains_float": False,
+        "four_way_parity": {
+            "all_four_substrates_bit_identical": True,
+            "extreme_i32_vectors_included": True,
+            "mismatches_py_vs_vdna_py": 0,
+            "mismatches_py_vs_verilog_rtl": 0,
+            "mismatches_py_vs_wasm0": 0,
+            "output_trace_digest": zero64,
+            "vectors_tested": 24,
+        },
+        "input_size": 3,
+        "layer_count": 5,
+        "lean_soundness": {
+            "lean_file_sha256": zero64,
+            "module": "VDNA.Q16LoweringSoundness",
+            "theorem": "VDNA.Q16LoweringSoundness.emitNetwork_sound",
+            "zero_sorry_verified": True,
+        },
+        "module_name": "vl_q16_skill_tile",
+        "network_digest": zero64,
+        "output_size": 1,
+        "schema": "vl.silicon-skill-receipt.v1",
+        "skill_name": "five_act_stress",
+        "status": "VERIFIED_FOUR_WAY_SILICON_PARITY",
+        "total_macs": 19,
+        "vdna_wasm": {
+            "vdna_strand_sha256": zero64,
+            "wasm_imports": 0,
+            "wasm_sha256": zero64,
+        },
+        "verilog_rtl": {
+            "iverilog_compiled": True,
+            "iverilog_zero_warnings": True,
+            "verilog_bytes": 4096,
+            "verilog_sha256": zero64,
+            "yosys_available": False,
+            "yosys_status": "NOT_INSTALLED_STATIC_AST_AUDITED",
+            "zero_float_audit": {
+                "contains_float": False,
+                "fp_violation_count": 0,
+                "status": "PASS",
+            },
+        },
+    }
+    ss_ok = {**ss_body, "receipt_digest": domain_digest("vl.silicon-skill-receipt.v1", ss_body)}
+    assert audit_silicon_skill_receipt(ss_ok)["status"] == "PASS"
+    stage22_checks += 1
+    ss_ref_body = {
+        **ss_body,
+        "status": "REFUSED_PARITY_MISMATCH",
+        "four_way_parity": {
+            **ss_body["four_way_parity"],
+            "all_four_substrates_bit_identical": False,
+            "mismatches_py_vs_verilog_rtl": 1,
+        },
+    }
+    ss_ref_ok = {**ss_ref_body, "receipt_digest": domain_digest("vl.silicon-skill-receipt.v1", ss_ref_body)}
+    assert audit_silicon_skill_receipt(ss_ref_ok)["status"] == "PASS"
+    stage22_checks += 1
+    for bad_ss_body in (
+        {**ss_body, "contains_float": True},
+        {**ss_body, "vdna_wasm": {**ss_body["vdna_wasm"], "wasm_imports": 1}},
+        {**ss_body, "lean_soundness": {**ss_body["lean_soundness"], "zero_sorry_verified": False}},
+        {**ss_body, "four_way_parity": {**ss_body["four_way_parity"], "mismatches_py_vs_verilog_rtl": 1}},
+        {**ss_body, "verilog_rtl": {**ss_body["verilog_rtl"], "iverilog_compiled": False}},
+        {
+            **ss_body,
+            "verilog_rtl": {
+                **ss_body["verilog_rtl"],
+                "zero_float_audit": {"contains_float": True, "fp_violation_count": 1, "status": "FAIL_FLOAT_LEAK"},
+            },
+        },
+    ):
+        bad_ss = {**bad_ss_body, "receipt_digest": domain_digest("vl.silicon-skill-receipt.v1", bad_ss_body)}
+        try:
+            audit_silicon_skill_receipt(bad_ss)
+        except AuditError:
+            stage22_checks += 1
+        else:
+            raise AuditError("Forged vl.silicon-skill-receipt.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -5198,6 +5474,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage19_checks": stage19_checks,
         "stage20_checks": stage20_checks,
         "stage21_checks": stage21_checks,
+        "stage22_checks": stage22_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -5230,6 +5507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.compounding-loop.v1",
             "vl.factored-koopman.v1",
             "vl.carleman-fp-capsule.v1",
+            "vl.silicon-skill-receipt.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -5306,6 +5584,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_factored_koopman_receipt(bundle)
         elif schema == "vl.carleman-fp-capsule.v1":
             res = audit_carleman_fp_capsule_receipt(bundle)
+        elif schema == "vl.silicon-skill-receipt.v1":
+            res = audit_silicon_skill_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
