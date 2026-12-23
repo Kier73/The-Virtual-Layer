@@ -4611,6 +4611,158 @@ def audit_intention_navigation_receipt(bundle: Mapping[str, Any]) -> dict[str, A
 
 
 # ============================================================================
+# 7Q. Stage 26 Standalone Auditor (`vl.polyphonic-bridge.v1`, #36)
+# ============================================================================
+
+_POLYPHONIC_STATUSES: frozenset[str] = frozenset({
+    "VERIFIED_POLYPHONIC_COMMONS",
+    "REFUSED_POLYPHONIC_COMMONS",
+})
+_K5_2I_CLASSES: frozenset[str] = frozenset({
+    "CLASS_0_FLAT_TRIVIAL",
+    "CLASS_1_SPINOR_FLIP_Z2",
+    "CLASS_2_QUATERNION_ORDER4",
+    "CLASS_3_TRIADIC_TWIST_ORDER3_6",
+    "CLASS_4_ICOSAHEDRAL_PENTAGON_ORDER5_10",
+})
+
+
+def audit_polyphonic_bridge_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 26 `vl.polyphonic-bridge.v1` (Polyphonic Commons)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("PolyphonicBridgeReceipt must be a JSON object.")
+    expected_keys = {
+        "byzantine_defense",
+        "commons_merge",
+        "contains_float",
+        "holonomy_sealing",
+        "perspective_bridge",
+        "receipt_digest",
+        "schema",
+        "status",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("PolyphonicBridgeReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.polyphonic-bridge.v1":
+        raise AuditError("PolyphonicBridgeReceipt schema must be vl.polyphonic-bridge.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("PolyphonicBridgeReceipt must declare contains_float == false.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _POLYPHONIC_STATUSES:
+        raise AuditError(f"PolyphonicBridgeReceipt invalid status: {verdict!r}.")
+
+    cm = bundle["commons_merge"]
+    if not isinstance(cm, Mapping) or set(cm.keys()) != {
+        "base_lsb_drift",
+        "commons_gtnd_bytes",
+        "commons_gtnd_sha256",
+        "distinct_worker_pids",
+        "honest_minds_count",
+        "honest_sheaf_h1_ppm",
+        "max_honest_local_forgetting_lsb",
+    }:
+        raise AuditError("PolyphonicBridgeReceipt invalid commons_merge object.")
+    honest_n = _req_stage11_int(cm["honest_minds_count"], "honest_minds_count", lo=1)
+    _req_stage11_int(cm["commons_gtnd_bytes"], "commons_gtnd_bytes", lo=64)
+    _require_sha256_hex(cm["commons_gtnd_sha256"], "commons_gtnd_sha256")
+    h1_hon = _req_stage11_int(cm["honest_sheaf_h1_ppm"], "honest_sheaf_h1_ppm", lo=0)
+    max_forg = _req_stage11_int(cm["max_honest_local_forgetting_lsb"], "max_honest_local_forgetting_lsb", lo=0)
+    base_d = _req_stage11_int(cm["base_lsb_drift"], "base_lsb_drift", lo=0)
+    if type(cm["distinct_worker_pids"]) is not bool:
+        raise AuditError("PolyphonicBridgeReceipt distinct_worker_pids must be bool.")
+
+    hs = bundle["holonomy_sealing"]
+    if not isinstance(hs, Mapping) or set(hs.keys()) != {
+        "encounters_sealed",
+        "holonomy_reorder_refused",
+        "istar8_seal_digest",
+    }:
+        raise AuditError("PolyphonicBridgeReceipt invalid holonomy_sealing object.")
+    _req_stage11_int(hs["encounters_sealed"], "encounters_sealed", lo=2)
+    _require_sha256_hex(hs["istar8_seal_digest"], "istar8_seal_digest")
+    if type(hs["holonomy_reorder_refused"]) is not bool:
+        raise AuditError("PolyphonicBridgeReceipt holonomy_reorder_refused must be bool.")
+
+    pb = bundle["perspective_bridge"]
+    if not isinstance(pb, Mapping) or set(pb.keys()) != {
+        "best_single_mind_accuracy_ppm",
+        "bridge_accuracy_gain_ppm",
+        "bridge_joint_accuracy_ppm",
+        "extension_dims_added",
+        "flat_consistent",
+        "lifted_consistent",
+        "prior_projection_max_drift",
+    }:
+        raise AuditError("PolyphonicBridgeReceipt invalid perspective_bridge object.")
+    bsm = _req_stage11_int(pb["best_single_mind_accuracy_ppm"], "best_single_mind_accuracy_ppm", lo=0, hi=1_000_000)
+    bja = _req_stage11_int(pb["bridge_joint_accuracy_ppm"], "bridge_joint_accuracy_ppm", lo=0, hi=1_000_000)
+    bg = _req_stage11_int(pb["bridge_accuracy_gain_ppm"], "bridge_accuracy_gain_ppm", lo=-1_000_000, hi=1_000_000)
+    if bg != bja - bsm:
+        raise AuditError("PolyphonicBridgeReceipt bridge_accuracy_gain_ppm != joint - single.")
+    _req_stage11_int(pb["extension_dims_added"], "extension_dims_added", lo=1)
+    proj_drift = _req_stage11_int(pb["prior_projection_max_drift"], "prior_projection_max_drift", lo=0)
+    if type(pb["flat_consistent"]) is not bool or type(pb["lifted_consistent"]) is not bool:
+        raise AuditError("PolyphonicBridgeReceipt bridge consistency flags must be bool.")
+
+    bd = bundle["byzantine_defense"]
+    if not isinstance(bd, Mapping) or set(bd.keys()) != {
+        "attacks_injected",
+        "attacks_refused",
+        "commons_gtnd_uncorrupted",
+        "k5_conflict_receipt",
+    }:
+        raise AuditError("PolyphonicBridgeReceipt invalid byzantine_defense object.")
+    att_in = _req_stage11_int(bd["attacks_injected"], "attacks_injected", lo=1)
+    att_ref = _req_stage11_int(bd["attacks_refused"], "attacks_refused", lo=0, hi=att_in)
+    if type(bd["commons_gtnd_uncorrupted"]) is not bool:
+        raise AuditError("PolyphonicBridgeReceipt commons_gtnd_uncorrupted must be bool.")
+    k5 = bd["k5_conflict_receipt"]
+    if not isinstance(k5, Mapping) or k5.get("schema") != "savce.k5-conflict-receipt.v1":
+        raise AuditError("PolyphonicBridgeReceipt invalid k5_conflict_receipt.")
+    k5_cls = k5.get("k5_2i_class")
+    if type(k5_cls) is not str or k5_cls not in _K5_2I_CLASSES:
+        raise AuditError(f"PolyphonicBridgeReceipt invalid k5_2i_class: {k5_cls!r}.")
+    k5_decl = _require_sha256_hex(k5.get("conflict_digest"), "conflict_digest")
+    k5_body = {k: v for k, v in k5.items() if k != "conflict_digest"}
+    if k5_decl != domain_digest("savce.k5-conflict-receipt.v1", k5_body):
+        raise AuditError("PolyphonicBridgeReceipt k5_conflict_receipt digest mismatch.")
+
+    if verdict == "VERIFIED_POLYPHONIC_COMMONS":
+        if (
+            honest_n < 3
+            or cm["distinct_worker_pids"] is not True
+            or h1_hon != 0
+            or max_forg != 0
+            or base_d != 0
+            or hs["holonomy_reorder_refused"] is not True
+            or pb["flat_consistent"] is not False
+            or pb["lifted_consistent"] is not True
+            or proj_drift != 0
+            or bg <= 0
+            or att_ref != att_in
+            or bd["commons_gtnd_uncorrupted"] is not True
+            or k5_cls == "CLASS_0_FLAT_TRIVIAL"
+        ):
+            raise AuditError("VERIFIED_POLYPHONIC_COMMONS contradicts Stage 26 invariants.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.polyphonic-bridge.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("PolyphonicBridgeReceipt receipt_digest mismatch.")
+    return {
+        "attacks_refused": att_ref,
+        "bridge_accuracy_gain_ppm": bg,
+        "honest_minds_count": honest_n,
+        "max_honest_local_forgetting_lsb": max_forg,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "verdict": verdict,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -6114,6 +6266,72 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.intention-navigation.v1 unexpectedly accepted!")
 
+    # Stage 26 selftest: `vl.polyphonic-bridge.v1` (#36)
+    stage26_checks = 0
+    k5_body_st: dict[str, Any] = {
+        "accused_mind_id": "vi_byzantine_corruptor",
+        "contradiction_refused": True,
+        "gtnd_collision_refused": True,
+        "gtnd_h1_obstruction_ppm": 1_000_000,
+        "k5_2i_class": "CLASS_4_ICOSAHEDRAL_PENTAGON_ORDER5_10",
+        "k5_2i_monodromy_elem": 37,
+        "k5_twist_refused": True,
+        "schema": "savce.k5-conflict-receipt.v1",
+    }
+    k5_ok_st = {**k5_body_st, "conflict_digest": domain_digest("savce.k5-conflict-receipt.v1", k5_body_st)}
+    pb_body: dict[str, Any] = {
+        "byzantine_defense": {
+            "attacks_injected": 3,
+            "attacks_refused": 3,
+            "commons_gtnd_uncorrupted": True,
+            "k5_conflict_receipt": k5_ok_st,
+        },
+        "commons_merge": {
+            "base_lsb_drift": 0,
+            "commons_gtnd_bytes": 1472,
+            "commons_gtnd_sha256": zero64,
+            "distinct_worker_pids": True,
+            "honest_minds_count": 3,
+            "honest_sheaf_h1_ppm": 0,
+            "max_honest_local_forgetting_lsb": 0,
+        },
+        "contains_float": False,
+        "holonomy_sealing": {
+            "encounters_sealed": 3,
+            "holonomy_reorder_refused": True,
+            "istar8_seal_digest": zero64,
+        },
+        "perspective_bridge": {
+            "best_single_mind_accuracy_ppm": 500_000,
+            "bridge_accuracy_gain_ppm": 500_000,
+            "bridge_joint_accuracy_ppm": 1_000_000,
+            "extension_dims_added": 1,
+            "flat_consistent": False,
+            "lifted_consistent": True,
+            "prior_projection_max_drift": 0,
+        },
+        "schema": "vl.polyphonic-bridge.v1",
+        "status": "VERIFIED_POLYPHONIC_COMMONS",
+    }
+    pb_ok = {**pb_body, "receipt_digest": domain_digest("vl.polyphonic-bridge.v1", pb_body)}
+    assert audit_polyphonic_bridge_receipt(pb_ok)["status"] == "PASS"
+    stage26_checks += 1
+    for bad_pb_body in (
+        {**pb_body, "contains_float": True},
+        {**pb_body, "commons_merge": {**pb_body["commons_merge"], "max_honest_local_forgetting_lsb": 1}},
+        {**pb_body, "holonomy_sealing": {**pb_body["holonomy_sealing"], "holonomy_reorder_refused": False}},
+        {**pb_body, "byzantine_defense": {**pb_body["byzantine_defense"], "attacks_refused": 2}},
+        {**pb_body, "perspective_bridge": {**pb_body["perspective_bridge"], "bridge_accuracy_gain_ppm": 0, "bridge_joint_accuracy_ppm": 500_000}},
+        {**pb_body, "byzantine_defense": {**pb_body["byzantine_defense"], "commons_gtnd_uncorrupted": False}},
+    ):
+        bad_pb = {**bad_pb_body, "receipt_digest": domain_digest("vl.polyphonic-bridge.v1", bad_pb_body)}
+        try:
+            audit_polyphonic_bridge_receipt(bad_pb)
+        except AuditError:
+            stage26_checks += 1
+        else:
+            raise AuditError("Forged vl.polyphonic-bridge.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -6131,6 +6349,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage23_checks": stage23_checks,
         "stage24_checks": stage24_checks,
         "stage25_checks": stage25_checks,
+        "stage26_checks": stage26_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -6167,6 +6386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.online-compounding.v1",
             "vl.ontology-extension.v1",
             "vl.intention-navigation.v1",
+            "vl.polyphonic-bridge.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -6251,6 +6471,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_ontology_extension_receipt(bundle)
         elif schema == "vl.intention-navigation.v1":
             res = audit_intention_navigation_receipt(bundle)
+        elif schema == "vl.polyphonic-bridge.v1":
+            res = audit_polyphonic_bridge_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

@@ -8,9 +8,9 @@ to a shared live `VL-Daemon` via `--daemon-url`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import json
 import sys
+from collections.abc import Mapping
 from typing import Any, TextIO
 
 from vl.authority import AuthorityRefusedError
@@ -396,6 +396,46 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         },
         "name": "vl_vllang_run",
     },
+    {
+        "description": "Verify the live VL-E Ecosystem Atlas integrity, repo sync, and zero-float purity via vl_atlas.py.",
+        "inputSchema": {
+            "properties": {"fetch": {"default": False, "type": "boolean"}},
+            "type": "object",
+        },
+        "name": "vl_atlas_verify",
+    },
+    {
+        "description": "Run Stage 20 cross-wave ecosystem bridge composition emitting vl.cross-wave-evidence.v1.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "compose_wave",
+    },
+    {
+        "description": "Run Stage 20 autonomous 11-repo compounding capability loop emitting vl.compounding-loop.v1.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "compounding_loop",
+    },
+    {
+        "description": "Run Stage 24 (U2.1) Obstruction-Driven Ontology Creation (linear covering & frustrated sheaf sheets) emitting vl.ontology-extension.v1.",
+        "inputSchema": {
+            "properties": {
+                "coefficients": {"type": "array"},
+                "fiber_tags": {"type": "array"},
+                "rhs": {"type": "array"},
+            },
+            "type": "object",
+        },
+        "name": "ontology_extension",
+    },
+    {
+        "description": "Run Stage 25 (U2.2) Reflexive Intentional Geometry Navigator emitting vl.intention-navigation.v1.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "intention_navigate",
+    },
+    {
+        "description": "Run Stage 26 (U2.3) Polyphonic Multi-Intelligence Commons negotiation (3 honest VIs + Byzantine K5 defense) emitting vl.polyphonic-bridge.v1.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "polyphonic_negotiate",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -478,7 +518,71 @@ class VLMcpServer:
             return self.backend.session_checkpoint(args)
         if name == "vl_vllang_run":
             return self.backend.run_vllang(args)
+        if name in (
+            "vl_atlas_verify",
+            "compose_wave",
+            "compounding_loop",
+            "ontology_extension",
+            "intention_navigate",
+            "polyphonic_negotiate",
+        ):
+            return self._call_ecosystem_tool(name, args)
         raise KeyError(f"Unknown MCP tool {name!r}.")
+
+    @staticmethod
+    def _call_ecosystem_tool(name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        import subprocess
+        from pathlib import Path
+
+        vl_root = Path(__file__).resolve().parents[2]
+        ws_root = vl_root.parent
+        if str(vl_root) not in sys.path:
+            sys.path.insert(0, str(vl_root))
+        if name == "vl_atlas_verify":
+            atlas_cli = ws_root / "dev-docs" / "vl-ecosystem-atlas" / "vl_atlas.py"
+            cmd = [sys.executable, "-B", str(atlas_cli), "verify"]
+            if bool(args.get("fetch", False)):
+                cmd.append("--fetch")
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60.0)
+            if proc.returncode != 0:
+                raise VLRouterError(f"vl_atlas verify failed: {proc.stdout} {proc.stderr}")
+            return json.loads(proc.stdout)
+        if name == "compose_wave":
+            from adapters.ecosystem_bridge.cross_wave_bridge import (
+                run_cross_wave_bridge,
+            )
+
+            return run_cross_wave_bridge()
+        if name == "compounding_loop":
+            from adapters.ecosystem_bridge.compounding_loop import (
+                run_compounding_capability_benchmark,
+            )
+
+            return run_compounding_capability_benchmark()
+        if name == "ontology_extension":
+            from adapters.ecosystem_bridge.ontology_extension import (
+                extend_obstructed_linear_system,
+                run_stage24_ontology_extension_benchmark,
+            )
+
+            if "coefficients" in args and "rhs" in args and "fiber_tags" in args:
+                return extend_obstructed_linear_system(
+                    args["coefficients"], args["rhs"], args["fiber_tags"]
+                )
+            return run_stage24_ontology_extension_benchmark(ws_root)["receipt"]
+        if name == "intention_navigate":
+            from adapters.ecosystem_bridge.intention_navigator import (
+                run_stage25_intention_navigation_benchmark,
+            )
+
+            return run_stage25_intention_navigation_benchmark(ws_root)["receipt"]
+        if name == "polyphonic_negotiate":
+            from adapters.ecosystem_bridge.polyphonic_commons import (
+                run_polyphonic_commons_benchmark,
+            )
+
+            return run_polyphonic_commons_benchmark(ws_root)["receipt"]
+        raise KeyError(f"Unknown ecosystem MCP tool {name!r}.")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:
         if uri == "vl://status":

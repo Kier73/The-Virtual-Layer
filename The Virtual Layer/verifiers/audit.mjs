@@ -2477,6 +2477,77 @@ export function runSelftest(vectorsPath = null) {
     stage25Checks++;
   }
 
+  // Stage 26 selftest: `vl.polyphonic-bridge.v1` (#36)
+  let stage26Checks = 0;
+  const k5BodySt = {
+    accused_mind_id: "vi_byzantine_corruptor",
+    contradiction_refused: true,
+    gtnd_collision_refused: true,
+    gtnd_h1_obstruction_ppm: 1000000,
+    k5_2i_class: "CLASS_4_ICOSAHEDRAL_PENTAGON_ORDER5_10",
+    k5_2i_monodromy_elem: 37,
+    k5_twist_refused: true,
+    schema: "savce.k5-conflict-receipt.v1",
+  };
+  const k5OkSt = { ...k5BodySt, conflict_digest: domainDigest("savce.k5-conflict-receipt.v1", k5BodySt) };
+  const pbBody = {
+    byzantine_defense: {
+      attacks_injected: 3,
+      attacks_refused: 3,
+      commons_gtnd_uncorrupted: true,
+      k5_conflict_receipt: k5OkSt,
+    },
+    commons_merge: {
+      base_lsb_drift: 0,
+      commons_gtnd_bytes: 1472,
+      commons_gtnd_sha256: zero64s19,
+      distinct_worker_pids: true,
+      honest_minds_count: 3,
+      honest_sheaf_h1_ppm: 0,
+      max_honest_local_forgetting_lsb: 0,
+    },
+    contains_float: false,
+    holonomy_sealing: {
+      encounters_sealed: 3,
+      holonomy_reorder_refused: true,
+      istar8_seal_digest: zero64s19,
+    },
+    perspective_bridge: {
+      best_single_mind_accuracy_ppm: 500000,
+      bridge_accuracy_gain_ppm: 500000,
+      bridge_joint_accuracy_ppm: 1000000,
+      extension_dims_added: 1,
+      flat_consistent: false,
+      lifted_consistent: true,
+      prior_projection_max_drift: 0,
+    },
+    schema: "vl.polyphonic-bridge.v1",
+    status: "VERIFIED_POLYPHONIC_COMMONS",
+  };
+  const pbOk = { ...pbBody, receipt_digest: domainDigest("vl.polyphonic-bridge.v1", pbBody) };
+  if (auditPolyphonicBridgeReceipt(pbOk).status !== "PASS") {
+    throw new AuditError("Valid vl.polyphonic-bridge.v1 failed selftest");
+  }
+  stage26Checks++;
+  for (const badPbBody of [
+    { ...pbBody, contains_float: true },
+    { ...pbBody, commons_merge: { ...pbBody.commons_merge, max_honest_local_forgetting_lsb: 1 } },
+    { ...pbBody, holonomy_sealing: { ...pbBody.holonomy_sealing, holonomy_reorder_refused: false } },
+    { ...pbBody, byzantine_defense: { ...pbBody.byzantine_defense, attacks_refused: 2 } },
+    { ...pbBody, perspective_bridge: { ...pbBody.perspective_bridge, bridge_accuracy_gain_ppm: 0, bridge_joint_accuracy_ppm: 500000 } },
+    { ...pbBody, byzantine_defense: { ...pbBody.byzantine_defense, commons_gtnd_uncorrupted: false } },
+  ]) {
+    const badPb = { ...badPbBody, receipt_digest: domainDigest("vl.polyphonic-bridge.v1", badPbBody) };
+    let rejected = false;
+    try {
+      auditPolyphonicBridgeReceipt(badPb);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.polyphonic-bridge.v1 unexpectedly accepted");
+    stage26Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2495,6 +2566,7 @@ export function runSelftest(vectorsPath = null) {
     stage23_checks: stage23Checks,
     stage24_checks: stage24Checks,
     stage25_checks: stage25Checks,
+    stage26_checks: stage26Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -6713,6 +6785,168 @@ export function auditIntentionNavigationReceipt(bundle) {
   };
 }
 
+export function auditPolyphonicBridgeReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("PolyphonicBridgeReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "byzantine_defense",
+    "commons_merge",
+    "contains_float",
+    "holonomy_sealing",
+    "perspective_bridge",
+    "receipt_digest",
+    "schema",
+    "status",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("PolyphonicBridgeReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.polyphonic-bridge.v1") {
+    throw new AuditError("PolyphonicBridgeReceipt schema must be vl.polyphonic-bridge.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("PolyphonicBridgeReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (verdict !== "VERIFIED_POLYPHONIC_COMMONS" && verdict !== "REFUSED_POLYPHONIC_COMMONS") {
+    throw new AuditError(`PolyphonicBridgeReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`PolyphonicBridgeReceipt invalid ${label}`);
+    }
+    return val;
+  };
+
+  const cm = bundle.commons_merge;
+  if (
+    !hasExactKeysJs(cm, [
+      "base_lsb_drift",
+      "commons_gtnd_bytes",
+      "commons_gtnd_sha256",
+      "distinct_worker_pids",
+      "honest_minds_count",
+      "honest_sheaf_h1_ppm",
+      "max_honest_local_forgetting_lsb",
+    ])
+  ) {
+    throw new AuditError("PolyphonicBridgeReceipt invalid commons_merge");
+  }
+  const honestN = reqInt(cm.honest_minds_count, "honest_minds_count", 1);
+  reqInt(cm.commons_gtnd_bytes, "commons_gtnd_bytes", 64);
+  requireSha256HexJs(cm.commons_gtnd_sha256, "commons_gtnd_sha256");
+  const h1Hon = reqInt(cm.honest_sheaf_h1_ppm, "honest_sheaf_h1_ppm", 0);
+  const maxForg = reqInt(cm.max_honest_local_forgetting_lsb, "max_honest_local_forgetting_lsb", 0);
+  const baseD = reqInt(cm.base_lsb_drift, "base_lsb_drift", 0);
+  if (typeof cm.distinct_worker_pids !== "boolean") {
+    throw new AuditError("PolyphonicBridgeReceipt distinct_worker_pids must be bool");
+  }
+
+  const hs = bundle.holonomy_sealing;
+  if (!hasExactKeysJs(hs, ["encounters_sealed", "holonomy_reorder_refused", "istar8_seal_digest"])) {
+    throw new AuditError("PolyphonicBridgeReceipt invalid holonomy_sealing");
+  }
+  reqInt(hs.encounters_sealed, "encounters_sealed", 2);
+  requireSha256HexJs(hs.istar8_seal_digest, "istar8_seal_digest");
+  if (typeof hs.holonomy_reorder_refused !== "boolean") {
+    throw new AuditError("PolyphonicBridgeReceipt holonomy_reorder_refused must be bool");
+  }
+
+  const pb = bundle.perspective_bridge;
+  if (
+    !hasExactKeysJs(pb, [
+      "best_single_mind_accuracy_ppm",
+      "bridge_accuracy_gain_ppm",
+      "bridge_joint_accuracy_ppm",
+      "extension_dims_added",
+      "flat_consistent",
+      "lifted_consistent",
+      "prior_projection_max_drift",
+    ])
+  ) {
+    throw new AuditError("PolyphonicBridgeReceipt invalid perspective_bridge");
+  }
+  const bsm = reqInt(pb.best_single_mind_accuracy_ppm, "best_single_mind_accuracy_ppm", 0, 1000000);
+  const bja = reqInt(pb.bridge_joint_accuracy_ppm, "bridge_joint_accuracy_ppm", 0, 1000000);
+  const bg = reqInt(pb.bridge_accuracy_gain_ppm, "bridge_accuracy_gain_ppm", -1000000, 1000000);
+  if (bg !== bja - bsm) {
+    throw new AuditError("PolyphonicBridgeReceipt bridge_accuracy_gain_ppm mismatch");
+  }
+  reqInt(pb.extension_dims_added, "extension_dims_added", 1);
+  const projDrift = reqInt(pb.prior_projection_max_drift, "prior_projection_max_drift", 0);
+  if (typeof pb.flat_consistent !== "boolean" || typeof pb.lifted_consistent !== "boolean") {
+    throw new AuditError("PolyphonicBridgeReceipt bridge flags must be bool");
+  }
+
+  const bd = bundle.byzantine_defense;
+  if (!hasExactKeysJs(bd, ["attacks_injected", "attacks_refused", "commons_gtnd_uncorrupted", "k5_conflict_receipt"])) {
+    throw new AuditError("PolyphonicBridgeReceipt invalid byzantine_defense");
+  }
+  const attIn = reqInt(bd.attacks_injected, "attacks_injected", 1);
+  const attRef = reqInt(bd.attacks_refused, "attacks_refused", 0, attIn);
+  if (typeof bd.commons_gtnd_uncorrupted !== "boolean") {
+    throw new AuditError("PolyphonicBridgeReceipt commons_gtnd_uncorrupted must be bool");
+  }
+  const k5 = bd.k5_conflict_receipt;
+  if (!k5 || typeof k5 !== "object" || k5.schema !== "savce.k5-conflict-receipt.v1") {
+    throw new AuditError("PolyphonicBridgeReceipt invalid k5_conflict_receipt");
+  }
+  const validK5 = new Set([
+    "CLASS_0_FLAT_TRIVIAL",
+    "CLASS_1_SPINOR_FLIP_Z2",
+    "CLASS_2_QUATERNION_ORDER4",
+    "CLASS_3_TRIADIC_TWIST_ORDER3_6",
+    "CLASS_4_ICOSAHEDRAL_PENTAGON_ORDER5_10",
+  ]);
+  if (typeof k5.k5_2i_class !== "string" || !validK5.has(k5.k5_2i_class)) {
+    throw new AuditError(`PolyphonicBridgeReceipt invalid k5_2i_class ${k5.k5_2i_class}`);
+  }
+  const k5Decl = requireSha256HexJs(k5.conflict_digest, "conflict_digest");
+  const k5Body = { ...k5 };
+  delete k5Body.conflict_digest;
+  if (k5Decl !== domainDigest("savce.k5-conflict-receipt.v1", k5Body)) {
+    throw new AuditError("PolyphonicBridgeReceipt k5_conflict_receipt digest mismatch");
+  }
+
+  if (verdict === "VERIFIED_POLYPHONIC_COMMONS") {
+    if (
+      honestN < 3 ||
+      cm.distinct_worker_pids !== true ||
+      h1Hon !== 0 ||
+      maxForg !== 0 ||
+      baseD !== 0 ||
+      hs.holonomy_reorder_refused !== true ||
+      pb.flat_consistent !== false ||
+      pb.lifted_consistent !== true ||
+      projDrift !== 0 ||
+      bg <= 0 ||
+      attRef !== attIn ||
+      bd.commons_gtnd_uncorrupted !== true ||
+      k5.k5_2i_class === "CLASS_0_FLAT_TRIVIAL"
+    ) {
+      throw new AuditError("VERIFIED_POLYPHONIC_COMMONS contradicts Stage 26 invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.polyphonic-bridge.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("PolyphonicBridgeReceipt receipt_digest mismatch");
+  }
+  return {
+    attacks_refused: attRef,
+    bridge_accuracy_gain_ppm: bg,
+    honest_minds_count: honestN,
+    max_honest_local_forgetting_lsb: maxForg,
+    receipt_digest: expRdg,
+    status: "PASS",
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -6785,6 +7019,8 @@ export function auditAnyBundle(bundle) {
       return auditOntologyExtensionReceipt(bundle);
     case "vl.intention-navigation.v1":
       return auditIntentionNavigationReceipt(bundle);
+    case "vl.polyphonic-bridge.v1":
+      return auditPolyphonicBridgeReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -6827,7 +7063,8 @@ if (isMain) {
         bundle.schema === "vl.silicon-skill-receipt.v1" ||
         bundle.schema === "vl.online-compounding.v1" ||
         bundle.schema === "vl.ontology-extension.v1" ||
-        bundle.schema === "vl.intention-navigation.v1")
+        bundle.schema === "vl.intention-navigation.v1" ||
+        bundle.schema === "vl.polyphonic-bridge.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
