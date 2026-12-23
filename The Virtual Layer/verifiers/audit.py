@@ -4332,6 +4332,157 @@ def audit_online_compounding_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
 
 
 # ============================================================================
+# 7O. Stage 24 Standalone Auditor (`vl.ontology-extension.v1`, #34)
+# ============================================================================
+
+_ONTOLOGY_EXTENSION_STATUSES: frozenset[str] = frozenset({
+    "COVERING_EXTENSION_SYNTHESIZED",
+    "IRREDUCIBLE_CONTRADICTION",
+    "ALREADY_FLAT_CONSISTENT",
+})
+
+
+def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 24 `vl.ontology-extension.v1` (U2.1 Covering Extensions)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("OntologyExtensionReceipt must be a JSON object.")
+    expected_keys = {
+        "contains_float",
+        "irreducible_control",
+        "lean_proof",
+        "linear_covering_extension",
+        "receipt_digest",
+        "schema",
+        "sheaf_covering_extensions",
+        "status",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("OntologyExtensionReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.ontology-extension.v1":
+        raise AuditError("OntologyExtensionReceipt schema must be vl.ontology-extension.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("OntologyExtensionReceipt must declare contains_float == false.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _ONTOLOGY_EXTENSION_STATUSES:
+        raise AuditError(f"OntologyExtensionReceipt invalid status: {verdict!r}.")
+
+    lp = bundle["lean_proof"]
+    if not isinstance(lp, Mapping) or set(lp.keys()) != {
+        "lean_file_sha256",
+        "module",
+        "zero_sorry_verified",
+    }:
+        raise AuditError("OntologyExtensionReceipt invalid lean_proof object.")
+    _require_sha256_hex(lp["lean_file_sha256"], "lean_file_sha256")
+    if lp["module"] != "VLMath.Core.ObstructionCoveringExtension":
+        raise AuditError("OntologyExtensionReceipt invalid lean_proof.module.")
+    if type(lp["zero_sorry_verified"]) is not bool:
+        raise AuditError("OntologyExtensionReceipt zero_sorry_verified must be bool.")
+
+    ic = bundle["irreducible_control"]
+    if not isinstance(ic, Mapping) or set(ic.keys()) != {
+        "contradiction_refused",
+        "lifted_consistent",
+        "status",
+    }:
+        raise AuditError("OntologyExtensionReceipt invalid irreducible_control object.")
+    if type(ic["contradiction_refused"]) is not bool or type(ic["lifted_consistent"]) is not bool:
+        raise AuditError("OntologyExtensionReceipt irreducible_control flags must be bool.")
+
+    lc = bundle["linear_covering_extension"]
+    if not isinstance(lc, Mapping) or set(lc.keys()) != {
+        "base_augmented_rank",
+        "base_rank",
+        "extended_rank",
+        "extension_dims_added",
+        "flat_consistent",
+        "lam_dot_latent_col_nonzero",
+        "lifted_consistent",
+        "prior_subsystem_max_drift",
+        "q16_network_digest",
+        "q16_regime_mismatches",
+        "status",
+        "vlkc_capsule_digest",
+    }:
+        raise AuditError("OntologyExtensionReceipt invalid linear_covering_extension object.")
+    br = _req_stage11_int(lc["base_rank"], "base_rank", lo=0)
+    bar = _req_stage11_int(lc["base_augmented_rank"], "base_augmented_rank", lo=br)
+    er = _req_stage11_int(lc["extended_rank"], "extended_rank", lo=br)
+    dims_added = _req_stage11_int(lc["extension_dims_added"], "extension_dims_added", lo=0)
+    prior_drift = _req_stage11_int(lc["prior_subsystem_max_drift"], "prior_subsystem_max_drift", lo=0)
+    q16_mm = _req_stage11_int(lc["q16_regime_mismatches"], "q16_regime_mismatches", lo=0)
+    _require_sha256_hex(lc["q16_network_digest"], "q16_network_digest")
+    _require_sha256_hex(lc["vlkc_capsule_digest"], "vlkc_capsule_digest")
+    for bf in ("flat_consistent", "lam_dot_latent_col_nonzero", "lifted_consistent"):
+        if type(lc[bf]) is not bool:
+            raise AuditError(f"OntologyExtensionReceipt linear_covering_extension.{bf} must be bool.")
+
+    sce = bundle["sheaf_covering_extensions"]
+    if not isinstance(sce, Mapping) or set(sce.keys()) != {"additive_cycle_p5", "mobius_cycle_p7"}:
+        raise AuditError("OntologyExtensionReceipt invalid sheaf_covering_extensions object.")
+    for kname, expected_triv in (("additive_cycle_p5", 0), ("mobius_cycle_p7", 1)):
+        sc = sce[kname]
+        if not isinstance(sc, Mapping) or set(sc.keys()) != {
+            "base_patch_max_drift",
+            "cover_sheets",
+            "flat_h1_nonzero",
+            "lifted_h1_zero",
+            "monodromy_flat",
+            "monodromy_lifted",
+            "status",
+        }:
+            raise AuditError(f"OntologyExtensionReceipt invalid sheaf_covering_extensions.{kname}.")
+        sheets = _req_stage11_int(sc["cover_sheets"], f"{kname}.cover_sheets", lo=1)
+        bp_drift = _req_stage11_int(sc["base_patch_max_drift"], f"{kname}.base_patch_max_drift", lo=0)
+        _req_stage11_int(sc["monodromy_flat"], f"{kname}.monodromy_flat", lo=0)
+        mlift = _req_stage11_int(sc["monodromy_lifted"], f"{kname}.monodromy_lifted", lo=0)
+        if type(sc["flat_h1_nonzero"]) is not bool or type(sc["lifted_h1_zero"]) is not bool:
+            raise AuditError(f"OntologyExtensionReceipt {kname} h1 flags must be bool.")
+        if verdict == "COVERING_EXTENSION_SYNTHESIZED":
+            if (
+                sc["flat_h1_nonzero"] is not True
+                or sc["lifted_h1_zero"] is not True
+                or sheets < 2
+                or bp_drift != 0
+                or mlift != expected_triv
+                or sc["status"] != "COVERING_EXTENSION_SYNTHESIZED"
+            ):
+                raise AuditError(f"OntologyExtensionReceipt {kname} violates covering trivialization.")
+
+    if verdict == "COVERING_EXTENSION_SYNTHESIZED":
+        if (
+            lp["zero_sorry_verified"] is not True
+            or ic["contradiction_refused"] is not True
+            or ic["lifted_consistent"] is not False
+            or ic["status"] != "IRREDUCIBLE_CONTRADICTION"
+            or lc["flat_consistent"] is not False
+            or bar <= br
+            or dims_added < 1
+            or er < bar
+            or lc["lam_dot_latent_col_nonzero"] is not True
+            or lc["lifted_consistent"] is not True
+            or prior_drift != 0
+            or q16_mm != 0
+            or lc["status"] != "COVERING_EXTENSION_SYNTHESIZED"
+        ):
+            raise AuditError("COVERING_EXTENSION_SYNTHESIZED contradicts Stage 24 invariants.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.ontology-extension.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("OntologyExtensionReceipt receipt_digest mismatch.")
+    return {
+        "extension_dims_added": dims_added,
+        "irreducible_refused": ic["contradiction_refused"],
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "verdict": verdict,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -5678,6 +5829,82 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.online-compounding.v1 unexpectedly accepted!")
 
+    # Stage 24 selftest: `vl.ontology-extension.v1` (#34)
+    stage24_checks = 0
+    oe_body: dict[str, Any] = {
+        "contains_float": False,
+        "irreducible_control": {
+            "contradiction_refused": True,
+            "lifted_consistent": False,
+            "status": "IRREDUCIBLE_CONTRADICTION",
+        },
+        "lean_proof": {
+            "lean_file_sha256": zero64,
+            "module": "VLMath.Core.ObstructionCoveringExtension",
+            "zero_sorry_verified": True,
+        },
+        "linear_covering_extension": {
+            "base_augmented_rank": 4,
+            "base_rank": 3,
+            "extended_rank": 4,
+            "extension_dims_added": 1,
+            "flat_consistent": False,
+            "lam_dot_latent_col_nonzero": True,
+            "lifted_consistent": True,
+            "prior_subsystem_max_drift": 0,
+            "q16_network_digest": zero64,
+            "q16_regime_mismatches": 0,
+            "status": "COVERING_EXTENSION_SYNTHESIZED",
+            "vlkc_capsule_digest": zero64,
+        },
+        "schema": "vl.ontology-extension.v1",
+        "sheaf_covering_extensions": {
+            "additive_cycle_p5": {
+                "base_patch_max_drift": 0,
+                "cover_sheets": 5,
+                "flat_h1_nonzero": True,
+                "lifted_h1_zero": True,
+                "monodromy_flat": 3,
+                "monodromy_lifted": 0,
+                "status": "COVERING_EXTENSION_SYNTHESIZED",
+            },
+            "mobius_cycle_p7": {
+                "base_patch_max_drift": 0,
+                "cover_sheets": 2,
+                "flat_h1_nonzero": True,
+                "lifted_h1_zero": True,
+                "monodromy_flat": 6,
+                "monodromy_lifted": 1,
+                "status": "COVERING_EXTENSION_SYNTHESIZED",
+            },
+        },
+        "status": "COVERING_EXTENSION_SYNTHESIZED",
+    }
+    oe_ok = {**oe_body, "receipt_digest": domain_digest("vl.ontology-extension.v1", oe_body)}
+    assert audit_ontology_extension_receipt(oe_ok)["status"] == "PASS"
+    stage24_checks += 1
+    for bad_oe_body in (
+        {**oe_body, "contains_float": True},
+        {**oe_body, "irreducible_control": {**oe_body["irreducible_control"], "contradiction_refused": False}},
+        {**oe_body, "lean_proof": {**oe_body["lean_proof"], "zero_sorry_verified": False}},
+        {**oe_body, "linear_covering_extension": {**oe_body["linear_covering_extension"], "prior_subsystem_max_drift": 1}},
+        {**oe_body, "linear_covering_extension": {**oe_body["linear_covering_extension"], "lam_dot_latent_col_nonzero": False}},
+        {
+            **oe_body,
+            "sheaf_covering_extensions": {
+                **oe_body["sheaf_covering_extensions"],
+                "mobius_cycle_p7": {**oe_body["sheaf_covering_extensions"]["mobius_cycle_p7"], "monodromy_lifted": 6},
+            },
+        },
+    ):
+        bad_oe = {**bad_oe_body, "receipt_digest": domain_digest("vl.ontology-extension.v1", bad_oe_body)}
+        try:
+            audit_ontology_extension_receipt(bad_oe)
+        except AuditError:
+            stage24_checks += 1
+        else:
+            raise AuditError("Forged vl.ontology-extension.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -5693,6 +5920,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage21_checks": stage21_checks,
         "stage22_checks": stage22_checks,
         "stage23_checks": stage23_checks,
+        "stage24_checks": stage24_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -5727,6 +5955,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.carleman-fp-capsule.v1",
             "vl.silicon-skill-receipt.v1",
             "vl.online-compounding.v1",
+            "vl.ontology-extension.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -5807,6 +6036,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_silicon_skill_receipt(bundle)
         elif schema == "vl.online-compounding.v1":
             res = audit_online_compounding_receipt(bundle)
+        elif schema == "vl.ontology-extension.v1":
+            res = audit_ontology_extension_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

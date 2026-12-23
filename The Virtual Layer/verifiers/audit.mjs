@@ -2310,6 +2310,87 @@ export function runSelftest(vectorsPath = null) {
     stage23Checks++;
   }
 
+  // Stage 24 selftest: `vl.ontology-extension.v1` (#34)
+  let stage24Checks = 0;
+  const oeBody = {
+    contains_float: false,
+    irreducible_control: {
+      contradiction_refused: true,
+      lifted_consistent: false,
+      status: "IRREDUCIBLE_CONTRADICTION",
+    },
+    lean_proof: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.ObstructionCoveringExtension",
+      zero_sorry_verified: true,
+    },
+    linear_covering_extension: {
+      base_augmented_rank: 4,
+      base_rank: 3,
+      extended_rank: 4,
+      extension_dims_added: 1,
+      flat_consistent: false,
+      lam_dot_latent_col_nonzero: true,
+      lifted_consistent: true,
+      prior_subsystem_max_drift: 0,
+      q16_network_digest: zero64s19,
+      q16_regime_mismatches: 0,
+      status: "COVERING_EXTENSION_SYNTHESIZED",
+      vlkc_capsule_digest: zero64s19,
+    },
+    schema: "vl.ontology-extension.v1",
+    sheaf_covering_extensions: {
+      additive_cycle_p5: {
+        base_patch_max_drift: 0,
+        cover_sheets: 5,
+        flat_h1_nonzero: true,
+        lifted_h1_zero: true,
+        monodromy_flat: 3,
+        monodromy_lifted: 0,
+        status: "COVERING_EXTENSION_SYNTHESIZED",
+      },
+      mobius_cycle_p7: {
+        base_patch_max_drift: 0,
+        cover_sheets: 2,
+        flat_h1_nonzero: true,
+        lifted_h1_zero: true,
+        monodromy_flat: 6,
+        monodromy_lifted: 1,
+        status: "COVERING_EXTENSION_SYNTHESIZED",
+      },
+    },
+    status: "COVERING_EXTENSION_SYNTHESIZED",
+  };
+  const oeOk = { ...oeBody, receipt_digest: domainDigest("vl.ontology-extension.v1", oeBody) };
+  if (auditOntologyExtensionReceipt(oeOk).status !== "PASS") {
+    throw new AuditError("Valid vl.ontology-extension.v1 failed selftest");
+  }
+  stage24Checks++;
+  for (const badOeBody of [
+    { ...oeBody, contains_float: true },
+    { ...oeBody, irreducible_control: { ...oeBody.irreducible_control, contradiction_refused: false } },
+    { ...oeBody, lean_proof: { ...oeBody.lean_proof, zero_sorry_verified: false } },
+    { ...oeBody, linear_covering_extension: { ...oeBody.linear_covering_extension, prior_subsystem_max_drift: 1 } },
+    { ...oeBody, linear_covering_extension: { ...oeBody.linear_covering_extension, lam_dot_latent_col_nonzero: false } },
+    {
+      ...oeBody,
+      sheaf_covering_extensions: {
+        ...oeBody.sheaf_covering_extensions,
+        mobius_cycle_p7: { ...oeBody.sheaf_covering_extensions.mobius_cycle_p7, monodromy_lifted: 6 },
+      },
+    },
+  ]) {
+    const badOe = { ...badOeBody, receipt_digest: domainDigest("vl.ontology-extension.v1", badOeBody) };
+    let rejected = false;
+    try {
+      auditOntologyExtensionReceipt(badOe);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.ontology-extension.v1 unexpectedly accepted");
+    stage24Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2326,6 +2407,7 @@ export function runSelftest(vectorsPath = null) {
     stage21_checks: stage21Checks,
     stage22_checks: stage22Checks,
     stage23_checks: stage23Checks,
+    stage24_checks: stage24Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -6232,6 +6314,176 @@ export function auditOnlineCompoundingReceipt(bundle) {
   };
 }
 
+export function auditOntologyExtensionReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("OntologyExtensionReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "contains_float",
+    "irreducible_control",
+    "lean_proof",
+    "linear_covering_extension",
+    "receipt_digest",
+    "schema",
+    "sheaf_covering_extensions",
+    "status",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("OntologyExtensionReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.ontology-extension.v1") {
+    throw new AuditError("OntologyExtensionReceipt schema must be vl.ontology-extension.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("OntologyExtensionReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (
+    verdict !== "COVERING_EXTENSION_SYNTHESIZED" &&
+    verdict !== "IRREDUCIBLE_CONTRADICTION" &&
+    verdict !== "ALREADY_FLAT_CONSISTENT"
+  ) {
+    throw new AuditError(`OntologyExtensionReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`OntologyExtensionReceipt invalid ${label}`);
+    }
+    return val;
+  };
+
+  const lp = bundle.lean_proof;
+  if (!hasExactKeysJs(lp, ["lean_file_sha256", "module", "zero_sorry_verified"])) {
+    throw new AuditError("OntologyExtensionReceipt invalid lean_proof");
+  }
+  requireSha256HexJs(lp.lean_file_sha256, "lean_file_sha256");
+  if (lp.module !== "VLMath.Core.ObstructionCoveringExtension") {
+    throw new AuditError("OntologyExtensionReceipt invalid lean_proof.module");
+  }
+  if (typeof lp.zero_sorry_verified !== "boolean") {
+    throw new AuditError("OntologyExtensionReceipt zero_sorry_verified must be bool");
+  }
+
+  const ic = bundle.irreducible_control;
+  if (!hasExactKeysJs(ic, ["contradiction_refused", "lifted_consistent", "status"])) {
+    throw new AuditError("OntologyExtensionReceipt invalid irreducible_control");
+  }
+  if (typeof ic.contradiction_refused !== "boolean" || typeof ic.lifted_consistent !== "boolean") {
+    throw new AuditError("OntologyExtensionReceipt irreducible_control flags must be bool");
+  }
+
+  const lc = bundle.linear_covering_extension;
+  if (
+    !hasExactKeysJs(lc, [
+      "base_augmented_rank",
+      "base_rank",
+      "extended_rank",
+      "extension_dims_added",
+      "flat_consistent",
+      "lam_dot_latent_col_nonzero",
+      "lifted_consistent",
+      "prior_subsystem_max_drift",
+      "q16_network_digest",
+      "q16_regime_mismatches",
+      "status",
+      "vlkc_capsule_digest",
+    ])
+  ) {
+    throw new AuditError("OntologyExtensionReceipt invalid linear_covering_extension");
+  }
+  const br = reqInt(lc.base_rank, "base_rank", 0);
+  const bar = reqInt(lc.base_augmented_rank, "base_augmented_rank", br);
+  const er = reqInt(lc.extended_rank, "extended_rank", br);
+  const dimsAdded = reqInt(lc.extension_dims_added, "extension_dims_added", 0);
+  const priorDrift = reqInt(lc.prior_subsystem_max_drift, "prior_subsystem_max_drift", 0);
+  const q16Mm = reqInt(lc.q16_regime_mismatches, "q16_regime_mismatches", 0);
+  requireSha256HexJs(lc.q16_network_digest, "q16_network_digest");
+  requireSha256HexJs(lc.vlkc_capsule_digest, "vlkc_capsule_digest");
+  for (const bf of ["flat_consistent", "lam_dot_latent_col_nonzero", "lifted_consistent"]) {
+    if (typeof lc[bf] !== "boolean") {
+      throw new AuditError(`OntologyExtensionReceipt linear_covering_extension.${bf} must be bool`);
+    }
+  }
+
+  const sce = bundle.sheaf_covering_extensions;
+  if (!hasExactKeysJs(sce, ["additive_cycle_p5", "mobius_cycle_p7"])) {
+    throw new AuditError("OntologyExtensionReceipt invalid sheaf_covering_extensions");
+  }
+  for (const [kname, expectedTriv] of [
+    ["additive_cycle_p5", 0],
+    ["mobius_cycle_p7", 1],
+  ]) {
+    const sc = sce[kname];
+    if (
+      !hasExactKeysJs(sc, [
+        "base_patch_max_drift",
+        "cover_sheets",
+        "flat_h1_nonzero",
+        "lifted_h1_zero",
+        "monodromy_flat",
+        "monodromy_lifted",
+        "status",
+      ])
+    ) {
+      throw new AuditError(`OntologyExtensionReceipt invalid sheaf_covering_extensions.${kname}`);
+    }
+    const sheets = reqInt(sc.cover_sheets, `${kname}.cover_sheets`, 1);
+    const bpDrift = reqInt(sc.base_patch_max_drift, `${kname}.base_patch_max_drift`, 0);
+    reqInt(sc.monodromy_flat, `${kname}.monodromy_flat`, 0);
+    const mlift = reqInt(sc.monodromy_lifted, `${kname}.monodromy_lifted`, 0);
+    if (typeof sc.flat_h1_nonzero !== "boolean" || typeof sc.lifted_h1_zero !== "boolean") {
+      throw new AuditError(`OntologyExtensionReceipt ${kname} h1 flags must be bool`);
+    }
+    if (verdict === "COVERING_EXTENSION_SYNTHESIZED") {
+      if (
+        sc.flat_h1_nonzero !== true ||
+        sc.lifted_h1_zero !== true ||
+        sheets < 2 ||
+        bpDrift !== 0 ||
+        mlift !== expectedTriv ||
+        sc.status !== "COVERING_EXTENSION_SYNTHESIZED"
+      ) {
+        throw new AuditError(`OntologyExtensionReceipt ${kname} violates covering trivialization`);
+      }
+    }
+  }
+
+  if (verdict === "COVERING_EXTENSION_SYNTHESIZED") {
+    if (
+      lp.zero_sorry_verified !== true ||
+      ic.contradiction_refused !== true ||
+      ic.lifted_consistent !== false ||
+      ic.status !== "IRREDUCIBLE_CONTRADICTION" ||
+      lc.flat_consistent !== false ||
+      bar <= br ||
+      dimsAdded < 1 ||
+      er < bar ||
+      lc.lam_dot_latent_col_nonzero !== true ||
+      lc.lifted_consistent !== true ||
+      priorDrift !== 0 ||
+      q16Mm !== 0 ||
+      lc.status !== "COVERING_EXTENSION_SYNTHESIZED"
+    ) {
+      throw new AuditError("COVERING_EXTENSION_SYNTHESIZED contradicts Stage 24 invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.ontology-extension.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("OntologyExtensionReceipt receipt_digest mismatch");
+  }
+  return {
+    extension_dims_added: dimsAdded,
+    irreducible_refused: ic.contradiction_refused,
+    receipt_digest: expRdg,
+    status: "PASS",
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -6300,6 +6552,8 @@ export function auditAnyBundle(bundle) {
       return auditSiliconSkillReceipt(bundle);
     case "vl.online-compounding.v1":
       return auditOnlineCompoundingReceipt(bundle);
+    case "vl.ontology-extension.v1":
+      return auditOntologyExtensionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -6340,7 +6594,8 @@ if (isMain) {
         bundle.schema === "vl.factored-koopman.v1" ||
         bundle.schema === "vl.carleman-fp-capsule.v1" ||
         bundle.schema === "vl.silicon-skill-receipt.v1" ||
-        bundle.schema === "vl.online-compounding.v1")
+        bundle.schema === "vl.online-compounding.v1" ||
+        bundle.schema === "vl.ontology-extension.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
