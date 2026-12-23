@@ -4763,6 +4763,183 @@ def audit_polyphonic_bridge_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
 
 
 # ============================================================================
+# 7R. Stage 27 Standalone Auditor (`vl.epistemic-physics.v1`, #37)
+# ============================================================================
+
+_EPISTEMIC_PHYSICS_STATUSES: frozenset[str] = frozenset({
+    "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS",
+    "REFUSED_EPISTEMIC_PHYSICS",
+})
+
+
+def audit_epistemic_physics_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 27 `vl.epistemic-physics.v1` (5-Substrate Epistemic Physics)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("EpistemicPhysicsReceipt must be a JSON object.")
+    expected_keys = {
+        "contains_float",
+        "obstruction_and_u2_lift",
+        "receipt_digest",
+        "schema",
+        "status",
+        "substrate1_lean4_spine",
+        "substrate2_wasm0_nuclei",
+        "substrate3_verilog_rtl",
+        "substrate4_acoustic_wav_qpsk",
+        "substrate5_vdna_crn_wgsl",
+        "substrates_verified_count",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("EpistemicPhysicsReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.epistemic-physics.v1":
+        raise AuditError("EpistemicPhysicsReceipt schema must be vl.epistemic-physics.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("EpistemicPhysicsReceipt must declare contains_float == false.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _EPISTEMIC_PHYSICS_STATUSES:
+        raise AuditError(f"EpistemicPhysicsReceipt invalid status: {verdict!r}.")
+    sub_cnt = _req_stage11_int(bundle["substrates_verified_count"], "substrates_verified_count", lo=0, hi=5)
+
+    ob = bundle["obstruction_and_u2_lift"]
+    if not isinstance(ob, Mapping) or set(ob.keys()) != {
+        "compensated_q16_decoded_exact",
+        "flat_gate_naive_admitted",
+        "flat_gate_obstructed",
+        "q16_compensator_digest",
+        "stage24_covering_status",
+        "stage24_prior_drift",
+        "stage25_reframing_status",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt invalid obstruction_and_u2_lift.")
+    _require_sha256_hex(ob["q16_compensator_digest"], "q16_compensator_digest")
+    _req_stage11_int(ob["flat_gate_naive_admitted"], "flat_gate_naive_admitted", lo=0)
+    s24_drift = _req_stage11_int(ob["stage24_prior_drift"], "stage24_prior_drift", lo=0)
+    if type(ob["flat_gate_obstructed"]) is not bool or type(ob["compensated_q16_decoded_exact"]) is not bool:
+        raise AuditError("EpistemicPhysicsReceipt obstruction bool flags invalid.")
+
+    s1 = bundle["substrate1_lean4_spine"]
+    if not isinstance(s1, Mapping) or set(s1.keys()) != {"all_four_modules_zero_sorry_zero_axiom", "modules_sha256"}:
+        raise AuditError("EpistemicPhysicsReceipt invalid substrate1_lean4_spine.")
+    if type(s1["all_four_modules_zero_sorry_zero_axiom"]) is not bool:
+        raise AuditError("EpistemicPhysicsReceipt substrate1 bool flag invalid.")
+    mods = s1["modules_sha256"]
+    if not isinstance(mods, Mapping) or set(mods.keys()) != {
+        "CrossWaveCompanion",
+        "IntentionReframingSoundness",
+        "ObstructionCoveringExtension",
+        "Q16LoweringSoundness",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt substrate1 requires exact 4 Lean modules.")
+    for mname, msha in mods.items():
+        _require_sha256_hex(msha, f"modules_sha256.{mname}")
+
+    s2 = bundle["substrate2_wasm0_nuclei"]
+    if not isinstance(s2, Mapping) or set(s2.keys()) != {
+        "vdna_wasm0_imports",
+        "vdna_wasm0_mismatches",
+        "vdna_wasm0_sha256",
+        "vl_wasm0_imports",
+        "vl_wasm0_verified",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt invalid substrate2_wasm0_nuclei.")
+    vdna_imp = _req_stage11_int(s2["vdna_wasm0_imports"], "vdna_wasm0_imports", lo=0)
+    vdna_mm = _req_stage11_int(s2["vdna_wasm0_mismatches"], "vdna_wasm0_mismatches", lo=0)
+    vl_imp = _req_stage11_int(s2["vl_wasm0_imports"], "vl_wasm0_imports", lo=-1)
+    _require_sha256_hex(s2["vdna_wasm0_sha256"], "vdna_wasm0_sha256")
+    if type(s2["vl_wasm0_verified"]) is not bool:
+        raise AuditError("EpistemicPhysicsReceipt vl_wasm0_verified must be bool.")
+
+    s3 = bundle["substrate3_verilog_rtl"]
+    if not isinstance(s3, Mapping) or set(s3.keys()) != {
+        "iverilog_compiled",
+        "iverilog_zero_warnings",
+        "mismatches_py_vs_verilog_rtl",
+        "silicon_receipt_digest",
+        "vectors_tested",
+        "verilog_sha256",
+        "zero_float_audit_pass",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt invalid substrate3_verilog_rtl.")
+    rtl_mm = _req_stage11_int(s3["mismatches_py_vs_verilog_rtl"], "mismatches_py_vs_verilog_rtl", lo=0)
+    _req_stage11_int(s3["vectors_tested"], "vectors_tested", lo=1)
+    _require_sha256_hex(s3["silicon_receipt_digest"], "silicon_receipt_digest")
+    _require_sha256_hex(s3["verilog_sha256"], "verilog_sha256")
+    for bf in ("iverilog_compiled", "iverilog_zero_warnings", "zero_float_audit_pass"):
+        if type(s3[bf]) is not bool:
+            raise AuditError(f"EpistemicPhysicsReceipt substrate3.{bf} must be bool.")
+
+    s4 = bundle["substrate4_acoustic_wav_qpsk"]
+    if not isinstance(s4, Mapping) or set(s4.keys()) != {
+        "empirical_18khz_wav_decoded_4_of_4",
+        "high_noise_low_snr_admitted",
+        "high_noise_rayleigh_refused_4_of_4",
+        "synthetic_qpsk_wav_decoded_4_of_4",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt invalid substrate4_acoustic_wav_qpsk.")
+    low_adm = _req_stage11_int(s4["high_noise_low_snr_admitted"], "high_noise_low_snr_admitted", lo=0)
+    for bf in (
+        "empirical_18khz_wav_decoded_4_of_4",
+        "high_noise_rayleigh_refused_4_of_4",
+        "synthetic_qpsk_wav_decoded_4_of_4",
+    ):
+        if type(s4[bf]) is not bool:
+            raise AuditError(f"EpistemicPhysicsReceipt substrate4.{bf} must be bool.")
+
+    s5 = bundle["substrate5_vdna_crn_wgsl"]
+    if not isinstance(s5, Mapping) or set(s5.keys()) != {
+        "base_wgsl_sha256",
+        "emitted_wgsl_bytes",
+        "emitted_wgsl_sha256",
+        "vdnat_length_chars",
+        "vdnat_sha256",
+        "wgsl_zero_float",
+    }:
+        raise AuditError("EpistemicPhysicsReceipt invalid substrate5_vdna_crn_wgsl.")
+    _require_sha256_hex(s5["base_wgsl_sha256"], "base_wgsl_sha256")
+    _require_sha256_hex(s5["emitted_wgsl_sha256"], "emitted_wgsl_sha256")
+    _require_sha256_hex(s5["vdnat_sha256"], "vdnat_sha256")
+    _req_stage11_int(s5["emitted_wgsl_bytes"], "emitted_wgsl_bytes", lo=1)
+    _req_stage11_int(s5["vdnat_length_chars"], "vdnat_length_chars", lo=1)
+    if type(s5["wgsl_zero_float"]) is not bool:
+        raise AuditError("EpistemicPhysicsReceipt wgsl_zero_float must be bool.")
+
+    if verdict == "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS":
+        if (
+            sub_cnt != 5
+            or ob["flat_gate_obstructed"] is not True
+            or ob["compensated_q16_decoded_exact"] is not True
+            or s24_drift != 0
+            or s1["all_four_modules_zero_sorry_zero_axiom"] is not True
+            or vdna_imp != 0
+            or vdna_mm != 0
+            or vl_imp != 0
+            or s2["vl_wasm0_verified"] is not True
+            or s3["iverilog_compiled"] is not True
+            or s3["zero_float_audit_pass"] is not True
+            or rtl_mm != 0
+            or s4["synthetic_qpsk_wav_decoded_4_of_4"] is not True
+            or s4["empirical_18khz_wav_decoded_4_of_4"] is not True
+            or s4["high_noise_rayleigh_refused_4_of_4"] is not True
+            or low_adm != 0
+            or s5["wgsl_zero_float"] is not True
+        ):
+            raise AuditError("VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS contradicts Stage 27 invariants.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.epistemic-physics.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("EpistemicPhysicsReceipt receipt_digest mismatch.")
+    return {
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "substrates_verified_count": sub_cnt,
+        "verdict": verdict,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -6332,6 +6509,81 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.polyphonic-bridge.v1 unexpectedly accepted!")
 
+    # Stage 27 selftest: `vl.epistemic-physics.v1` (#37)
+    stage27_checks = 0
+    ep_body: dict[str, Any] = {
+        "contains_float": False,
+        "obstruction_and_u2_lift": {
+            "compensated_q16_decoded_exact": True,
+            "flat_gate_naive_admitted": 0,
+            "flat_gate_obstructed": True,
+            "q16_compensator_digest": zero64,
+            "stage24_covering_status": "COVERING_EXTENSION_SYNTHESIZED",
+            "stage24_prior_drift": 0,
+            "stage25_reframing_status": "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+        },
+        "schema": "vl.epistemic-physics.v1",
+        "status": "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS",
+        "substrate1_lean4_spine": {
+            "all_four_modules_zero_sorry_zero_axiom": True,
+            "modules_sha256": {
+                "CrossWaveCompanion": zero64,
+                "IntentionReframingSoundness": zero64,
+                "ObstructionCoveringExtension": zero64,
+                "Q16LoweringSoundness": zero64,
+            },
+        },
+        "substrate2_wasm0_nuclei": {
+            "vdna_wasm0_imports": 0,
+            "vdna_wasm0_mismatches": 0,
+            "vdna_wasm0_sha256": zero64,
+            "vl_wasm0_imports": 0,
+            "vl_wasm0_verified": True,
+        },
+        "substrate3_verilog_rtl": {
+            "iverilog_compiled": True,
+            "iverilog_zero_warnings": True,
+            "mismatches_py_vs_verilog_rtl": 0,
+            "silicon_receipt_digest": zero64,
+            "vectors_tested": 28,
+            "verilog_sha256": zero64,
+            "zero_float_audit_pass": True,
+        },
+        "substrate4_acoustic_wav_qpsk": {
+            "empirical_18khz_wav_decoded_4_of_4": True,
+            "high_noise_low_snr_admitted": 0,
+            "high_noise_rayleigh_refused_4_of_4": True,
+            "synthetic_qpsk_wav_decoded_4_of_4": True,
+        },
+        "substrate5_vdna_crn_wgsl": {
+            "base_wgsl_sha256": zero64,
+            "emitted_wgsl_bytes": 768,
+            "emitted_wgsl_sha256": zero64,
+            "vdnat_length_chars": 1279,
+            "vdnat_sha256": zero64,
+            "wgsl_zero_float": True,
+        },
+        "substrates_verified_count": 5,
+    }
+    ep_ok = {**ep_body, "receipt_digest": domain_digest("vl.epistemic-physics.v1", ep_body)}
+    assert audit_epistemic_physics_receipt(ep_ok)["status"] == "PASS"
+    stage27_checks += 1
+    for bad_ep_body in (
+        {**ep_body, "contains_float": True},
+        {**ep_body, "substrate1_lean4_spine": {**ep_body["substrate1_lean4_spine"], "all_four_modules_zero_sorry_zero_axiom": False}},
+        {**ep_body, "substrate2_wasm0_nuclei": {**ep_body["substrate2_wasm0_nuclei"], "vl_wasm0_imports": 1}},
+        {**ep_body, "substrate3_verilog_rtl": {**ep_body["substrate3_verilog_rtl"], "mismatches_py_vs_verilog_rtl": 1}},
+        {**ep_body, "substrate4_acoustic_wav_qpsk": {**ep_body["substrate4_acoustic_wav_qpsk"], "high_noise_low_snr_admitted": 1}},
+        {**ep_body, "substrate5_vdna_crn_wgsl": {**ep_body["substrate5_vdna_crn_wgsl"], "wgsl_zero_float": False}},
+    ):
+        bad_ep = {**bad_ep_body, "receipt_digest": domain_digest("vl.epistemic-physics.v1", bad_ep_body)}
+        try:
+            audit_epistemic_physics_receipt(bad_ep)
+        except AuditError:
+            stage27_checks += 1
+        else:
+            raise AuditError("Forged vl.epistemic-physics.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -6350,6 +6602,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage24_checks": stage24_checks,
         "stage25_checks": stage25_checks,
         "stage26_checks": stage26_checks,
+        "stage27_checks": stage27_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -6387,6 +6640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.ontology-extension.v1",
             "vl.intention-navigation.v1",
             "vl.polyphonic-bridge.v1",
+            "vl.epistemic-physics.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -6473,6 +6727,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_intention_navigation_receipt(bundle)
         elif schema == "vl.polyphonic-bridge.v1":
             res = audit_polyphonic_bridge_receipt(bundle)
+        elif schema == "vl.epistemic-physics.v1":
+            res = audit_epistemic_physics_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

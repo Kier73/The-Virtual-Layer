@@ -2548,6 +2548,86 @@ export function runSelftest(vectorsPath = null) {
     stage26Checks++;
   }
 
+  // Stage 27 selftest: `vl.epistemic-physics.v1` (#37)
+  let stage27Checks = 0;
+  const epBody = {
+    contains_float: false,
+    obstruction_and_u2_lift: {
+      compensated_q16_decoded_exact: true,
+      flat_gate_naive_admitted: 0,
+      flat_gate_obstructed: true,
+      q16_compensator_digest: zero64s19,
+      stage24_covering_status: "COVERING_EXTENSION_SYNTHESIZED",
+      stage24_prior_drift: 0,
+      stage25_reframing_status: "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+    },
+    schema: "vl.epistemic-physics.v1",
+    status: "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS",
+    substrate1_lean4_spine: {
+      all_four_modules_zero_sorry_zero_axiom: true,
+      modules_sha256: {
+        CrossWaveCompanion: zero64s19,
+        IntentionReframingSoundness: zero64s19,
+        ObstructionCoveringExtension: zero64s19,
+        Q16LoweringSoundness: zero64s19,
+      },
+    },
+    substrate2_wasm0_nuclei: {
+      vdna_wasm0_imports: 0,
+      vdna_wasm0_mismatches: 0,
+      vdna_wasm0_sha256: zero64s19,
+      vl_wasm0_imports: 0,
+      vl_wasm0_verified: true,
+    },
+    substrate3_verilog_rtl: {
+      iverilog_compiled: true,
+      iverilog_zero_warnings: true,
+      mismatches_py_vs_verilog_rtl: 0,
+      silicon_receipt_digest: zero64s19,
+      vectors_tested: 28,
+      verilog_sha256: zero64s19,
+      zero_float_audit_pass: true,
+    },
+    substrate4_acoustic_wav_qpsk: {
+      empirical_18khz_wav_decoded_4_of_4: true,
+      high_noise_low_snr_admitted: 0,
+      high_noise_rayleigh_refused_4_of_4: true,
+      synthetic_qpsk_wav_decoded_4_of_4: true,
+    },
+    substrate5_vdna_crn_wgsl: {
+      base_wgsl_sha256: zero64s19,
+      emitted_wgsl_bytes: 768,
+      emitted_wgsl_sha256: zero64s19,
+      vdnat_length_chars: 1279,
+      vdnat_sha256: zero64s19,
+      wgsl_zero_float: true,
+    },
+    substrates_verified_count: 5,
+  };
+  const epOk = { ...epBody, receipt_digest: domainDigest("vl.epistemic-physics.v1", epBody) };
+  if (auditEpistemicPhysicsReceipt(epOk).status !== "PASS") {
+    throw new AuditError("Valid vl.epistemic-physics.v1 failed selftest");
+  }
+  stage27Checks++;
+  for (const badEpBody of [
+    { ...epBody, contains_float: true },
+    { ...epBody, substrate1_lean4_spine: { ...epBody.substrate1_lean4_spine, all_four_modules_zero_sorry_zero_axiom: false } },
+    { ...epBody, substrate2_wasm0_nuclei: { ...epBody.substrate2_wasm0_nuclei, vl_wasm0_imports: 1 } },
+    { ...epBody, substrate3_verilog_rtl: { ...epBody.substrate3_verilog_rtl, mismatches_py_vs_verilog_rtl: 1 } },
+    { ...epBody, substrate4_acoustic_wav_qpsk: { ...epBody.substrate4_acoustic_wav_qpsk, high_noise_low_snr_admitted: 1 } },
+    { ...epBody, substrate5_vdna_crn_wgsl: { ...epBody.substrate5_vdna_crn_wgsl, wgsl_zero_float: false } },
+  ]) {
+    const badEp = { ...badEpBody, receipt_digest: domainDigest("vl.epistemic-physics.v1", badEpBody) };
+    let rejected = false;
+    try {
+      auditEpistemicPhysicsReceipt(badEp);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.epistemic-physics.v1 unexpectedly accepted");
+    stage27Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2567,6 +2647,7 @@ export function runSelftest(vectorsPath = null) {
     stage24_checks: stage24Checks,
     stage25_checks: stage25Checks,
     stage26_checks: stage26Checks,
+    stage27_checks: stage27Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -6947,6 +7028,217 @@ export function auditPolyphonicBridgeReceipt(bundle) {
   };
 }
 
+export function auditEpistemicPhysicsReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("EpistemicPhysicsReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "contains_float",
+    "obstruction_and_u2_lift",
+    "receipt_digest",
+    "schema",
+    "status",
+    "substrate1_lean4_spine",
+    "substrate2_wasm0_nuclei",
+    "substrate3_verilog_rtl",
+    "substrate4_acoustic_wav_qpsk",
+    "substrate5_vdna_crn_wgsl",
+    "substrates_verified_count",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("EpistemicPhysicsReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.epistemic-physics.v1") {
+    throw new AuditError("EpistemicPhysicsReceipt schema must be vl.epistemic-physics.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("EpistemicPhysicsReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (
+    verdict !== "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS" &&
+    verdict !== "REFUSED_EPISTEMIC_PHYSICS"
+  ) {
+    throw new AuditError(`EpistemicPhysicsReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`EpistemicPhysicsReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const subCnt = reqInt(bundle.substrates_verified_count, "substrates_verified_count", 0, 5);
+
+  const ob = bundle.obstruction_and_u2_lift;
+  if (
+    !hasExactKeysJs(ob, [
+      "compensated_q16_decoded_exact",
+      "flat_gate_naive_admitted",
+      "flat_gate_obstructed",
+      "q16_compensator_digest",
+      "stage24_covering_status",
+      "stage24_prior_drift",
+      "stage25_reframing_status",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid obstruction_and_u2_lift");
+  }
+  requireSha256HexJs(ob.q16_compensator_digest, "q16_compensator_digest");
+  reqInt(ob.flat_gate_naive_admitted, "flat_gate_naive_admitted", 0);
+  const s24Drift = reqInt(ob.stage24_prior_drift, "stage24_prior_drift", 0);
+  if (typeof ob.flat_gate_obstructed !== "boolean" || typeof ob.compensated_q16_decoded_exact !== "boolean") {
+    throw new AuditError("EpistemicPhysicsReceipt obstruction flags invalid");
+  }
+
+  const s1 = bundle.substrate1_lean4_spine;
+  if (!hasExactKeysJs(s1, ["all_four_modules_zero_sorry_zero_axiom", "modules_sha256"])) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid substrate1_lean4_spine");
+  }
+  if (typeof s1.all_four_modules_zero_sorry_zero_axiom !== "boolean") {
+    throw new AuditError("EpistemicPhysicsReceipt substrate1 bool invalid");
+  }
+  const mods = s1.modules_sha256;
+  if (
+    !hasExactKeysJs(mods, [
+      "CrossWaveCompanion",
+      "IntentionReframingSoundness",
+      "ObstructionCoveringExtension",
+      "Q16LoweringSoundness",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt substrate1 requires exact 4 Lean modules");
+  }
+  for (const k of Object.keys(mods)) {
+    requireSha256HexJs(mods[k], `modules_sha256.${k}`);
+  }
+
+  const s2 = bundle.substrate2_wasm0_nuclei;
+  if (
+    !hasExactKeysJs(s2, [
+      "vdna_wasm0_imports",
+      "vdna_wasm0_mismatches",
+      "vdna_wasm0_sha256",
+      "vl_wasm0_imports",
+      "vl_wasm0_verified",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid substrate2_wasm0_nuclei");
+  }
+  const vdnaImp = reqInt(s2.vdna_wasm0_imports, "vdna_wasm0_imports", 0);
+  const vdnaMm = reqInt(s2.vdna_wasm0_mismatches, "vdna_wasm0_mismatches", 0);
+  const vlImp = reqInt(s2.vl_wasm0_imports, "vl_wasm0_imports", -1);
+  requireSha256HexJs(s2.vdna_wasm0_sha256, "vdna_wasm0_sha256");
+  if (typeof s2.vl_wasm0_verified !== "boolean") {
+    throw new AuditError("EpistemicPhysicsReceipt vl_wasm0_verified must be bool");
+  }
+
+  const s3 = bundle.substrate3_verilog_rtl;
+  if (
+    !hasExactKeysJs(s3, [
+      "iverilog_compiled",
+      "iverilog_zero_warnings",
+      "mismatches_py_vs_verilog_rtl",
+      "silicon_receipt_digest",
+      "vectors_tested",
+      "verilog_sha256",
+      "zero_float_audit_pass",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid substrate3_verilog_rtl");
+  }
+  const rtlMm = reqInt(s3.mismatches_py_vs_verilog_rtl, "mismatches_py_vs_verilog_rtl", 0);
+  reqInt(s3.vectors_tested, "vectors_tested", 1);
+  requireSha256HexJs(s3.silicon_receipt_digest, "silicon_receipt_digest");
+  requireSha256HexJs(s3.verilog_sha256, "verilog_sha256");
+  for (const bf of ["iverilog_compiled", "iverilog_zero_warnings", "zero_float_audit_pass"]) {
+    if (typeof s3[bf] !== "boolean") {
+      throw new AuditError(`EpistemicPhysicsReceipt substrate3.${bf} must be bool`);
+    }
+  }
+
+  const s4 = bundle.substrate4_acoustic_wav_qpsk;
+  if (
+    !hasExactKeysJs(s4, [
+      "empirical_18khz_wav_decoded_4_of_4",
+      "high_noise_low_snr_admitted",
+      "high_noise_rayleigh_refused_4_of_4",
+      "synthetic_qpsk_wav_decoded_4_of_4",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid substrate4_acoustic_wav_qpsk");
+  }
+  const lowAdm = reqInt(s4.high_noise_low_snr_admitted, "high_noise_low_snr_admitted", 0);
+  for (const bf of [
+    "empirical_18khz_wav_decoded_4_of_4",
+    "high_noise_rayleigh_refused_4_of_4",
+    "synthetic_qpsk_wav_decoded_4_of_4",
+  ]) {
+    if (typeof s4[bf] !== "boolean") {
+      throw new AuditError(`EpistemicPhysicsReceipt substrate4.${bf} must be bool`);
+    }
+  }
+
+  const s5 = bundle.substrate5_vdna_crn_wgsl;
+  if (
+    !hasExactKeysJs(s5, [
+      "base_wgsl_sha256",
+      "emitted_wgsl_bytes",
+      "emitted_wgsl_sha256",
+      "vdnat_length_chars",
+      "vdnat_sha256",
+      "wgsl_zero_float",
+    ])
+  ) {
+    throw new AuditError("EpistemicPhysicsReceipt invalid substrate5_vdna_crn_wgsl");
+  }
+  requireSha256HexJs(s5.base_wgsl_sha256, "base_wgsl_sha256");
+  requireSha256HexJs(s5.emitted_wgsl_sha256, "emitted_wgsl_sha256");
+  requireSha256HexJs(s5.vdnat_sha256, "vdnat_sha256");
+  reqInt(s5.emitted_wgsl_bytes, "emitted_wgsl_bytes", 1);
+  reqInt(s5.vdnat_length_chars, "vdnat_length_chars", 1);
+  if (typeof s5.wgsl_zero_float !== "boolean") {
+    throw new AuditError("EpistemicPhysicsReceipt wgsl_zero_float must be bool");
+  }
+
+  if (verdict === "VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS") {
+    if (
+      subCnt !== 5 ||
+      ob.flat_gate_obstructed !== true ||
+      ob.compensated_q16_decoded_exact !== true ||
+      s24Drift !== 0 ||
+      s1.all_four_modules_zero_sorry_zero_axiom !== true ||
+      vdnaImp !== 0 ||
+      vdnaMm !== 0 ||
+      vlImp !== 0 ||
+      s2.vl_wasm0_verified !== true ||
+      s3.iverilog_compiled !== true ||
+      s3.zero_float_audit_pass !== true ||
+      rtlMm !== 0 ||
+      s4.synthetic_qpsk_wav_decoded_4_of_4 !== true ||
+      s4.empirical_18khz_wav_decoded_4_of_4 !== true ||
+      s4.high_noise_rayleigh_refused_4_of_4 !== true ||
+      lowAdm !== 0 ||
+      s5.wgsl_zero_float !== true
+    ) {
+      throw new AuditError("VERIFIED_FIVE_SUBSTRATE_EPISTEMIC_PHYSICS contradicts Stage 27 invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.epistemic-physics.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("EpistemicPhysicsReceipt receipt_digest mismatch");
+  }
+  return {
+    receipt_digest: expRdg,
+    status: "PASS",
+    substrates_verified_count: subCnt,
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -7021,6 +7313,8 @@ export function auditAnyBundle(bundle) {
       return auditIntentionNavigationReceipt(bundle);
     case "vl.polyphonic-bridge.v1":
       return auditPolyphonicBridgeReceipt(bundle);
+    case "vl.epistemic-physics.v1":
+      return auditEpistemicPhysicsReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -7064,7 +7358,8 @@ if (isMain) {
         bundle.schema === "vl.online-compounding.v1" ||
         bundle.schema === "vl.ontology-extension.v1" ||
         bundle.schema === "vl.intention-navigation.v1" ||
-        bundle.schema === "vl.polyphonic-bridge.v1")
+        bundle.schema === "vl.polyphonic-bridge.v1" ||
+        bundle.schema === "vl.epistemic-physics.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
