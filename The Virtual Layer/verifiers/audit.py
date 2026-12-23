@@ -4483,6 +4483,134 @@ def audit_ontology_extension_receipt(bundle: Mapping[str, Any]) -> dict[str, Any
 
 
 # ============================================================================
+# 7P. Stage 25 Standalone Auditor (`vl.intention-navigation.v1`, #35)
+# ============================================================================
+
+_INTENTION_NAV_STATUSES: frozenset[str] = frozenset({
+    "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+    "REFUSED_LOSSY_REFRAMING",
+})
+_INTENTION_NAV_TRANSFORMS: frozenset[str] = frozenset({
+    "Krawtchouk_symmetrization",
+    "cofactor_split",
+    "dual_polar_reframe",
+    "fiber_quotient",
+    "invertible_GF2_basis",
+})
+
+
+def audit_intention_navigation_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 25 `vl.intention-navigation.v1` (U2.2 Intention Manifold)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("IntentionNavigationReceipt must be a JSON object.")
+    expected_keys = {
+        "contains_float",
+        "family1_entangled_nfsr",
+        "family2_xor_sat_krawtchouk",
+        "family3_temp_cofactor_quotient",
+        "lean_proof",
+        "lossy_reframing_refused",
+        "receipt_digest",
+        "schema",
+        "status",
+        "transforms_verified",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("IntentionNavigationReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.intention-navigation.v1":
+        raise AuditError("IntentionNavigationReceipt schema must be vl.intention-navigation.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("IntentionNavigationReceipt must declare contains_float == false.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _INTENTION_NAV_STATUSES:
+        raise AuditError(f"IntentionNavigationReceipt invalid status: {verdict!r}.")
+    if type(bundle["lossy_reframing_refused"]) is not bool:
+        raise AuditError("IntentionNavigationReceipt lossy_reframing_refused must be bool.")
+
+    tv = bundle["transforms_verified"]
+    if not isinstance(tv, list) or not tv or sorted(set(tv)) != tv:
+        raise AuditError("IntentionNavigationReceipt transforms_verified must be sorted unique non-empty list.")
+    for t in tv:
+        if type(t) is not str or t not in _INTENTION_NAV_TRANSFORMS:
+            raise AuditError(f"IntentionNavigationReceipt invalid transform: {t!r}.")
+
+    lp = bundle["lean_proof"]
+    if not isinstance(lp, Mapping) or set(lp.keys()) != {
+        "lean_file_sha256",
+        "module",
+        "zero_sorry_verified",
+    }:
+        raise AuditError("IntentionNavigationReceipt invalid lean_proof object.")
+    _require_sha256_hex(lp["lean_file_sha256"], "lean_file_sha256")
+    if lp["module"] != "VLMath.Core.IntentionReframingSoundness":
+        raise AuditError("IntentionNavigationReceipt invalid lean_proof.module.")
+    if type(lp["zero_sorry_verified"]) is not bool:
+        raise AuditError("IntentionNavigationReceipt zero_sorry_verified must be bool.")
+
+    f1 = bundle["family1_entangled_nfsr"]
+    if not isinstance(f1, Mapping):
+        raise AuditError("IntentionNavigationReceipt family1_entangled_nfsr must be object.")
+    k_after = _req_stage11_int(f1.get("koopman_dim_after"), "koopman_dim_after", lo=1, hi=512)
+    k_before = _req_stage11_int(f1.get("koopman_dim_before_cap"), "koopman_dim_before_cap", lo=1)
+    if type(f1.get("external_checker_verified")) is not bool or type(f1.get("naive_hit_koopman_wall")) is not bool:
+        raise AuditError("IntentionNavigationReceipt family1 bool flags invalid.")
+
+    f2 = bundle["family2_xor_sat_krawtchouk"]
+    if not isinstance(f2, Mapping):
+        raise AuditError("IntentionNavigationReceipt family2_xor_sat_krawtchouk must be object.")
+    pivots = _req_stage11_int(f2.get("dual_polar_pivot_steps"), "dual_polar_pivot_steps", lo=1)
+    naive_nodes = _req_stage11_int(f2.get("dual_polar_naive_nodes"), "dual_polar_naive_nodes", lo=1)
+    orbits = _req_stage11_int(f2.get("krawtchouk_orbits_checked"), "krawtchouk_orbits_checked", lo=1)
+    naive_states = _req_stage11_int(f2.get("krawtchouk_naive_states"), "krawtchouk_naive_states", lo=2)
+    if type(f2.get("dual_polar_external_verified")) is not bool or type(f2.get("krawtchouk_unsat_certified")) is not bool:
+        raise AuditError("IntentionNavigationReceipt family2 bool flags invalid.")
+
+    f3 = bundle["family3_temp_cofactor_quotient"]
+    if not isinstance(f3, Mapping):
+        raise AuditError("IntentionNavigationReceipt family3_temp_cofactor_quotient must be object.")
+    orig_card = _req_stage11_int(f3.get("original_domain_cardinality"), "original_domain_cardinality", lo=2)
+    quot_card = _req_stage11_int(f3.get("quotient_cardinality"), "quotient_cardinality", lo=1)
+    cof_card = _req_stage11_int(f3.get("cofactor_slice_cardinality"), "cofactor_slice_cardinality", lo=1)
+    lifted_mm = _req_stage11_int(f3.get("lifted_mismatches"), "lifted_mismatches", lo=0)
+    _require_sha256_hex(f3.get("q16_network_digest"), "q16_network_digest")
+    if type(f3.get("external_checker_verified")) is not bool or type(f3.get("lossy_reframing_refused")) is not bool:
+        raise AuditError("IntentionNavigationReceipt family3 bool flags invalid.")
+
+    if verdict == "ADMITTED_ACTION_SUFFICIENT_REFRAMING":
+        if (
+            lp["zero_sorry_verified"] is not True
+            or bundle["lossy_reframing_refused"] is not True
+            or f1["external_checker_verified"] is not True
+            or f1["naive_hit_koopman_wall"] is not True
+            or k_after >= k_before
+            or f2["dual_polar_external_verified"] is not True
+            or pivots >= naive_nodes
+            or f2["krawtchouk_unsat_certified"] is not True
+            or orbits >= naive_states
+            or f3["external_checker_verified"] is not True
+            or f3["lossy_reframing_refused"] is not True
+            or lifted_mm != 0
+            or not (cof_card < quot_card < orig_card)
+        ):
+            raise AuditError("ADMITTED_ACTION_SUFFICIENT_REFRAMING contradicts Stage 25 invariants.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.intention-navigation.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("IntentionNavigationReceipt receipt_digest mismatch.")
+    return {
+        "koopman_dim_after": k_after,
+        "lossy_reframing_refused": bundle["lossy_reframing_refused"],
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "transforms_count": len(tv),
+        "verdict": verdict,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -5905,6 +6033,87 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.ontology-extension.v1 unexpectedly accepted!")
 
+    # Stage 25 selftest: `vl.intention-navigation.v1` (#35)
+    stage25_checks = 0
+    in_body: dict[str, Any] = {
+        "contains_float": False,
+        "family1_entangled_nfsr": {
+            "anf_monomials_after": 11,
+            "anf_monomials_before": 58,
+            "core_subspace_dim": 3,
+            "external_checker_verified": True,
+            "horizon_predicted_bit": 1,
+            "horizon_steps": 1_000_000_000,
+            "koopman_dim_after": 6,
+            "koopman_dim_before_cap": 33,
+            "naive_hit_koopman_wall": True,
+            "state_width": 8,
+            "status": "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+            "transform": "invertible_GF2_basis",
+        },
+        "family2_xor_sat_krawtchouk": {
+            "dual_polar_external_verified": True,
+            "dual_polar_naive_nodes": 263,
+            "dual_polar_naive_status": "BUDGET_EXHAUSTED",
+            "dual_polar_pivot_steps": 15,
+            "dual_polar_vars": 16,
+            "krawtchouk_naive_states": 4096,
+            "krawtchouk_orbits_checked": 13,
+            "krawtchouk_unsat_certified": True,
+            "status": "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+            "transforms": ["dual_polar_reframe", "Krawtchouk_symmetrization"],
+        },
+        "family3_temp_cofactor_quotient": {
+            "cofactor_slice_cardinality": 4,
+            "dropped_irrelevant_dims": [3],
+            "external_checker_verified": True,
+            "lifted_mismatches": 0,
+            "lossy_collision_witness": [1, 3],
+            "lossy_reframing_refused": True,
+            "naive_best_correct_of_16": 14,
+            "naive_monolithic_solved": False,
+            "navigable_compute_fibre_states": 8,
+            "original_domain_cardinality": 16,
+            "q16_network_digest": zero64,
+            "quotient_cardinality": 8,
+            "status": "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+            "transforms": ["fiber_quotient", "cofactor_split"],
+        },
+        "lean_proof": {
+            "lean_file_sha256": zero64,
+            "module": "VLMath.Core.IntentionReframingSoundness",
+            "zero_sorry_verified": True,
+        },
+        "lossy_reframing_refused": True,
+        "schema": "vl.intention-navigation.v1",
+        "status": "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+        "transforms_verified": [
+            "Krawtchouk_symmetrization",
+            "cofactor_split",
+            "dual_polar_reframe",
+            "fiber_quotient",
+            "invertible_GF2_basis",
+        ],
+    }
+    in_ok = {**in_body, "receipt_digest": domain_digest("vl.intention-navigation.v1", in_body)}
+    assert audit_intention_navigation_receipt(in_ok)["status"] == "PASS"
+    stage25_checks += 1
+    for bad_in_body in (
+        {**in_body, "contains_float": True},
+        {**in_body, "lossy_reframing_refused": False},
+        {**in_body, "lean_proof": {**in_body["lean_proof"], "zero_sorry_verified": False}},
+        {**in_body, "family1_entangled_nfsr": {**in_body["family1_entangled_nfsr"], "koopman_dim_after": 33}},
+        {**in_body, "family2_xor_sat_krawtchouk": {**in_body["family2_xor_sat_krawtchouk"], "dual_polar_external_verified": False}},
+        {**in_body, "family3_temp_cofactor_quotient": {**in_body["family3_temp_cofactor_quotient"], "lifted_mismatches": 1}},
+    ):
+        bad_in = {**bad_in_body, "receipt_digest": domain_digest("vl.intention-navigation.v1", bad_in_body)}
+        try:
+            audit_intention_navigation_receipt(bad_in)
+        except AuditError:
+            stage25_checks += 1
+        else:
+            raise AuditError("Forged vl.intention-navigation.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -5921,6 +6130,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage22_checks": stage22_checks,
         "stage23_checks": stage23_checks,
         "stage24_checks": stage24_checks,
+        "stage25_checks": stage25_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -5956,6 +6166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.silicon-skill-receipt.v1",
             "vl.online-compounding.v1",
             "vl.ontology-extension.v1",
+            "vl.intention-navigation.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -6038,6 +6249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_online_compounding_receipt(bundle)
         elif schema == "vl.ontology-extension.v1":
             res = audit_ontology_extension_receipt(bundle)
+        elif schema == "vl.intention-navigation.v1":
+            res = audit_intention_navigation_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

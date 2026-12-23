@@ -2391,6 +2391,92 @@ export function runSelftest(vectorsPath = null) {
     stage24Checks++;
   }
 
+  // Stage 25 selftest: `vl.intention-navigation.v1` (#35)
+  let stage25Checks = 0;
+  const inBody = {
+    contains_float: false,
+    family1_entangled_nfsr: {
+      anf_monomials_after: 11,
+      anf_monomials_before: 58,
+      core_subspace_dim: 3,
+      external_checker_verified: true,
+      horizon_predicted_bit: 1,
+      horizon_steps: 1000000000,
+      koopman_dim_after: 6,
+      koopman_dim_before_cap: 33,
+      naive_hit_koopman_wall: true,
+      state_width: 8,
+      status: "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+      transform: "invertible_GF2_basis",
+    },
+    family2_xor_sat_krawtchouk: {
+      dual_polar_external_verified: true,
+      dual_polar_naive_nodes: 263,
+      dual_polar_naive_status: "BUDGET_EXHAUSTED",
+      dual_polar_pivot_steps: 15,
+      dual_polar_vars: 16,
+      krawtchouk_naive_states: 4096,
+      krawtchouk_orbits_checked: 13,
+      krawtchouk_unsat_certified: true,
+      status: "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+      transforms: ["dual_polar_reframe", "Krawtchouk_symmetrization"],
+    },
+    family3_temp_cofactor_quotient: {
+      cofactor_slice_cardinality: 4,
+      dropped_irrelevant_dims: [3],
+      external_checker_verified: true,
+      lifted_mismatches: 0,
+      lossy_collision_witness: [1, 3],
+      lossy_reframing_refused: true,
+      naive_best_correct_of_16: 14,
+      naive_monolithic_solved: false,
+      navigable_compute_fibre_states: 8,
+      original_domain_cardinality: 16,
+      q16_network_digest: zero64s19,
+      quotient_cardinality: 8,
+      status: "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+      transforms: ["fiber_quotient", "cofactor_split"],
+    },
+    lean_proof: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.IntentionReframingSoundness",
+      zero_sorry_verified: true,
+    },
+    lossy_reframing_refused: true,
+    schema: "vl.intention-navigation.v1",
+    status: "ADMITTED_ACTION_SUFFICIENT_REFRAMING",
+    transforms_verified: [
+      "Krawtchouk_symmetrization",
+      "cofactor_split",
+      "dual_polar_reframe",
+      "fiber_quotient",
+      "invertible_GF2_basis",
+    ],
+  };
+  const inOk = { ...inBody, receipt_digest: domainDigest("vl.intention-navigation.v1", inBody) };
+  if (auditIntentionNavigationReceipt(inOk).status !== "PASS") {
+    throw new AuditError("Valid vl.intention-navigation.v1 failed selftest");
+  }
+  stage25Checks++;
+  for (const badInBody of [
+    { ...inBody, contains_float: true },
+    { ...inBody, lossy_reframing_refused: false },
+    { ...inBody, lean_proof: { ...inBody.lean_proof, zero_sorry_verified: false } },
+    { ...inBody, family1_entangled_nfsr: { ...inBody.family1_entangled_nfsr, koopman_dim_after: 33 } },
+    { ...inBody, family2_xor_sat_krawtchouk: { ...inBody.family2_xor_sat_krawtchouk, dual_polar_external_verified: false } },
+    { ...inBody, family3_temp_cofactor_quotient: { ...inBody.family3_temp_cofactor_quotient, lifted_mismatches: 1 } },
+  ]) {
+    const badIn = { ...badInBody, receipt_digest: domainDigest("vl.intention-navigation.v1", badInBody) };
+    let rejected = false;
+    try {
+      auditIntentionNavigationReceipt(badIn);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.intention-navigation.v1 unexpectedly accepted");
+    stage25Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2408,6 +2494,7 @@ export function runSelftest(vectorsPath = null) {
     stage22_checks: stage22Checks,
     stage23_checks: stage23Checks,
     stage24_checks: stage24Checks,
+    stage25_checks: stage25Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -6484,6 +6571,148 @@ export function auditOntologyExtensionReceipt(bundle) {
   };
 }
 
+export function auditIntentionNavigationReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("IntentionNavigationReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "contains_float",
+    "family1_entangled_nfsr",
+    "family2_xor_sat_krawtchouk",
+    "family3_temp_cofactor_quotient",
+    "lean_proof",
+    "lossy_reframing_refused",
+    "receipt_digest",
+    "schema",
+    "status",
+    "transforms_verified",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("IntentionNavigationReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.intention-navigation.v1") {
+    throw new AuditError("IntentionNavigationReceipt schema must be vl.intention-navigation.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("IntentionNavigationReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (verdict !== "ADMITTED_ACTION_SUFFICIENT_REFRAMING" && verdict !== "REFUSED_LOSSY_REFRAMING") {
+    throw new AuditError(`IntentionNavigationReceipt invalid status ${verdict}`);
+  }
+  if (typeof bundle.lossy_reframing_refused !== "boolean") {
+    throw new AuditError("IntentionNavigationReceipt lossy_reframing_refused must be bool");
+  }
+  const validTransforms = new Set([
+    "Krawtchouk_symmetrization",
+    "cofactor_split",
+    "dual_polar_reframe",
+    "fiber_quotient",
+    "invertible_GF2_basis",
+  ]);
+  const tv = bundle.transforms_verified;
+  if (!Array.isArray(tv) || tv.length === 0) {
+    throw new AuditError("IntentionNavigationReceipt transforms_verified must be non-empty array");
+  }
+  const sortedTv = Array.from(new Set(tv)).sort(compareCodePoints);
+  if (sortedTv.length !== tv.length || tv.some((v, i) => v !== sortedTv[i])) {
+    throw new AuditError("IntentionNavigationReceipt transforms_verified must be sorted unique");
+  }
+  for (const t of tv) {
+    if (typeof t !== "string" || !validTransforms.has(t)) {
+      throw new AuditError(`IntentionNavigationReceipt invalid transform ${t}`);
+    }
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`IntentionNavigationReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const lp = bundle.lean_proof;
+  if (!hasExactKeysJs(lp, ["lean_file_sha256", "module", "zero_sorry_verified"])) {
+    throw new AuditError("IntentionNavigationReceipt invalid lean_proof");
+  }
+  requireSha256HexJs(lp.lean_file_sha256, "lean_file_sha256");
+  if (lp.module !== "VLMath.Core.IntentionReframingSoundness") {
+    throw new AuditError("IntentionNavigationReceipt invalid lean_proof.module");
+  }
+  if (typeof lp.zero_sorry_verified !== "boolean") {
+    throw new AuditError("IntentionNavigationReceipt zero_sorry_verified must be bool");
+  }
+
+  const f1 = bundle.family1_entangled_nfsr;
+  if (!f1 || typeof f1 !== "object" || Array.isArray(f1)) {
+    throw new AuditError("IntentionNavigationReceipt family1 must be object");
+  }
+  const kAfter = reqInt(f1.koopman_dim_after, "koopman_dim_after", 1, 512);
+  const kBefore = reqInt(f1.koopman_dim_before_cap, "koopman_dim_before_cap", 1);
+  if (typeof f1.external_checker_verified !== "boolean" || typeof f1.naive_hit_koopman_wall !== "boolean") {
+    throw new AuditError("IntentionNavigationReceipt family1 bool flags invalid");
+  }
+
+  const f2 = bundle.family2_xor_sat_krawtchouk;
+  if (!f2 || typeof f2 !== "object" || Array.isArray(f2)) {
+    throw new AuditError("IntentionNavigationReceipt family2 must be object");
+  }
+  const pivots = reqInt(f2.dual_polar_pivot_steps, "dual_polar_pivot_steps", 1);
+  const naiveNodes = reqInt(f2.dual_polar_naive_nodes, "dual_polar_naive_nodes", 1);
+  const orbits = reqInt(f2.krawtchouk_orbits_checked, "krawtchouk_orbits_checked", 1);
+  const naiveStates = reqInt(f2.krawtchouk_naive_states, "krawtchouk_naive_states", 2);
+  if (typeof f2.dual_polar_external_verified !== "boolean" || typeof f2.krawtchouk_unsat_certified !== "boolean") {
+    throw new AuditError("IntentionNavigationReceipt family2 bool flags invalid");
+  }
+
+  const f3 = bundle.family3_temp_cofactor_quotient;
+  if (!f3 || typeof f3 !== "object" || Array.isArray(f3)) {
+    throw new AuditError("IntentionNavigationReceipt family3 must be object");
+  }
+  const origCard = reqInt(f3.original_domain_cardinality, "original_domain_cardinality", 2);
+  const quotCard = reqInt(f3.quotient_cardinality, "quotient_cardinality", 1);
+  const cofCard = reqInt(f3.cofactor_slice_cardinality, "cofactor_slice_cardinality", 1);
+  const liftedMm = reqInt(f3.lifted_mismatches, "lifted_mismatches", 0);
+  requireSha256HexJs(f3.q16_network_digest, "q16_network_digest");
+  if (typeof f3.external_checker_verified !== "boolean" || typeof f3.lossy_reframing_refused !== "boolean") {
+    throw new AuditError("IntentionNavigationReceipt family3 bool flags invalid");
+  }
+
+  if (verdict === "ADMITTED_ACTION_SUFFICIENT_REFRAMING") {
+    if (
+      lp.zero_sorry_verified !== true ||
+      bundle.lossy_reframing_refused !== true ||
+      f1.external_checker_verified !== true ||
+      f1.naive_hit_koopman_wall !== true ||
+      kAfter >= kBefore ||
+      f2.dual_polar_external_verified !== true ||
+      pivots >= naiveNodes ||
+      f2.krawtchouk_unsat_certified !== true ||
+      orbits >= naiveStates ||
+      f3.external_checker_verified !== true ||
+      f3.lossy_reframing_refused !== true ||
+      liftedMm !== 0 ||
+      !(cofCard < quotCard && quotCard < origCard)
+    ) {
+      throw new AuditError("ADMITTED_ACTION_SUFFICIENT_REFRAMING contradicts Stage 25 invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.intention-navigation.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("IntentionNavigationReceipt receipt_digest mismatch");
+  }
+  return {
+    koopman_dim_after: kAfter,
+    lossy_reframing_refused: bundle.lossy_reframing_refused,
+    receipt_digest: expRdg,
+    status: "PASS",
+    transforms_count: tv.length,
+    verdict,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -6554,6 +6783,8 @@ export function auditAnyBundle(bundle) {
       return auditOnlineCompoundingReceipt(bundle);
     case "vl.ontology-extension.v1":
       return auditOntologyExtensionReceipt(bundle);
+    case "vl.intention-navigation.v1":
+      return auditIntentionNavigationReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -6595,7 +6826,8 @@ if (isMain) {
         bundle.schema === "vl.carleman-fp-capsule.v1" ||
         bundle.schema === "vl.silicon-skill-receipt.v1" ||
         bundle.schema === "vl.online-compounding.v1" ||
-        bundle.schema === "vl.ontology-extension.v1")
+        bundle.schema === "vl.ontology-extension.v1" ||
+        bundle.schema === "vl.intention-navigation.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
