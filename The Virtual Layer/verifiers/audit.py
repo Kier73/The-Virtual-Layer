@@ -4178,6 +4178,160 @@ def audit_silicon_skill_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7N. Stage 23 Standalone Auditor (`vl.online-compounding.v1`, #33)
+# ============================================================================
+
+_ONLINE_COMPOUNDING_STATUSES: frozenset[str] = frozenset({
+    "VERIFIED_ONLINE_COMPOUNDING",
+    "REFUSED_ONLINE_COMPOUNDING",
+})
+
+
+def audit_online_compounding_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed verifier for Stage 23 `vl.online-compounding.v1` (HTTP-206 + EG2 + Cold-Start)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("OnlineCompoundingReceipt must be a JSON object.")
+    expected_keys = {
+        "cell0_federation",
+        "cold_start_continuity",
+        "contains_float",
+        "eg2_gtnd_compounding",
+        "http206_virtualization",
+        "receipt_digest",
+        "schema",
+        "status",
+    }
+    if set(bundle.keys()) != expected_keys:
+        raise AuditError("OnlineCompoundingReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.online-compounding.v1":
+        raise AuditError("OnlineCompoundingReceipt schema must be vl.online-compounding.v1.")
+    if bundle["contains_float"] is not False:
+        raise AuditError("OnlineCompoundingReceipt must declare contains_float == false.")
+
+    verdict = bundle["status"]
+    if type(verdict) is not str or verdict not in _ONLINE_COMPOUNDING_STATUSES:
+        raise AuditError(f"OnlineCompoundingReceipt invalid status: {verdict!r}.")
+
+    hv = bundle["http206_virtualization"]
+    if not isinstance(hv, Mapping) or set(hv.keys()) != {
+        "external_total_bytes",
+        "http_206_requests",
+        "http_412_drift_refused",
+        "http_412_server_responses",
+        "library_uncorrupted_on_412",
+        "local_bytes_transferred",
+        "matroid_selected_sensor_count",
+        "matroid_total_cost",
+        "virtualization_ratio_x",
+    }:
+        raise AuditError("OnlineCompoundingReceipt invalid http206_virtualization object.")
+    ext_b = _req_stage11_int(hv["external_total_bytes"], "external_total_bytes", lo=1)
+    loc_b = _req_stage11_int(hv["local_bytes_transferred"], "local_bytes_transferred", lo=1)
+    vratio = _req_stage11_int(hv["virtualization_ratio_x"], "virtualization_ratio_x", lo=0)
+    if vratio != ext_b // loc_b:
+        raise AuditError("OnlineCompoundingReceipt virtualization_ratio_x must equal external // local.")
+    _req_stage11_int(hv["http_206_requests"], "http_206_requests", lo=1)
+    h412_n = _req_stage11_int(hv["http_412_server_responses"], "http_412_server_responses", lo=0)
+    _req_stage11_int(hv["matroid_selected_sensor_count"], "matroid_selected_sensor_count", lo=1)
+    _req_stage11_int(hv["matroid_total_cost"], "matroid_total_cost", lo=0)
+    if type(hv["http_412_drift_refused"]) is not bool or type(hv["library_uncorrupted_on_412"]) is not bool:
+        raise AuditError("OnlineCompoundingReceipt http_412 flags must be bool.")
+
+    eg = bundle["eg2_gtnd_compounding"]
+    if not isinstance(eg, Mapping) or set(eg.keys()) != {
+        "avg_margin_gain_ppm",
+        "domains_compounded",
+        "final_gtnd_bytes",
+        "final_gtnd_sha256",
+        "max_base_lsb_drift",
+        "max_prior_domain_lsb_drift",
+        "recall_after_ppm",
+        "recall_before_ppm",
+        "sheaf_h1_ppm",
+    }:
+        raise AuditError("OnlineCompoundingReceipt invalid eg2_gtnd_compounding object.")
+    doms = _req_stage11_int(eg["domains_compounded"], "domains_compounded", lo=1)
+    _req_stage11_int(eg["final_gtnd_bytes"], "final_gtnd_bytes", lo=64)
+    _require_sha256_hex(eg["final_gtnd_sha256"], "final_gtnd_sha256")
+    rb = _req_stage11_int(eg["recall_before_ppm"], "recall_before_ppm", lo=0, hi=1_000_000)
+    ra = _req_stage11_int(eg["recall_after_ppm"], "recall_after_ppm", lo=0, hi=1_000_000)
+    mg = _req_stage11_int(eg["avg_margin_gain_ppm"], "avg_margin_gain_ppm", lo=-2_000_000, hi=2_000_000)
+    base_drift = _req_stage11_int(eg["max_base_lsb_drift"], "max_base_lsb_drift", lo=0)
+    prior_drift = _req_stage11_int(eg["max_prior_domain_lsb_drift"], "max_prior_domain_lsb_drift", lo=0)
+    h1_ppm = _req_stage11_int(eg["sheaf_h1_ppm"], "sheaf_h1_ppm", lo=0)
+
+    cs = bundle["cold_start_continuity"]
+    if not isinstance(cs, Mapping) or set(cs.keys()) != {
+        "cold_start_distinct_pid",
+        "holonomy_chain_verified_on_resume",
+        "lineage_generation_after",
+        "reorder_tamper_refused",
+        "rollback_tamper_refused",
+        "torn_tail_detected_and_truncated",
+        "total_epochs_committed",
+    }:
+        raise AuditError("OnlineCompoundingReceipt invalid cold_start_continuity object.")
+    for bf in (
+        "cold_start_distinct_pid",
+        "holonomy_chain_verified_on_resume",
+        "reorder_tamper_refused",
+        "rollback_tamper_refused",
+        "torn_tail_detected_and_truncated",
+    ):
+        if type(cs[bf]) is not bool:
+            raise AuditError(f"OnlineCompoundingReceipt cold_start_continuity.{bf} must be bool.")
+    _req_stage11_int(cs["lineage_generation_after"], "lineage_generation_after", lo=1)
+    epochs = _req_stage11_int(cs["total_epochs_committed"], "total_epochs_committed", lo=1)
+
+    c0 = bundle["cell0_federation"]
+    if not isinstance(c0, Mapping) or set(c0.keys()) != {
+        "atlas_digest",
+        "capabilities_published",
+        "public_safe",
+    }:
+        raise AuditError("OnlineCompoundingReceipt invalid cell0_federation object.")
+    _require_sha256_hex(c0["atlas_digest"], "atlas_digest")
+    _req_stage11_int(c0["capabilities_published"], "capabilities_published", lo=1)
+    if type(c0["public_safe"]) is not bool:
+        raise AuditError("OnlineCompoundingReceipt cell0_federation.public_safe must be bool.")
+
+    if verdict == "VERIFIED_ONLINE_COMPOUNDING":
+        if (
+            vratio < 1000
+            or hv["http_412_drift_refused"] is not True
+            or h412_n < 1
+            or hv["library_uncorrupted_on_412"] is not True
+            or ra <= rb
+            or mg <= 0
+            or base_drift != 0
+            or prior_drift != 0
+            or h1_ppm != 0
+            or cs["cold_start_distinct_pid"] is not True
+            or cs["torn_tail_detected_and_truncated"] is not True
+            or cs["holonomy_chain_verified_on_resume"] is not True
+            or cs["reorder_tamper_refused"] is not True
+            or cs["rollback_tamper_refused"] is not True
+            or epochs != doms
+            or c0["public_safe"] is not True
+        ):
+            raise AuditError("VERIFIED_ONLINE_COMPOUNDING contradicts Stage 23 invariants.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.online-compounding.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("OnlineCompoundingReceipt receipt_digest mismatch.")
+    return {
+        "avg_margin_gain_ppm": mg,
+        "domains_compounded": doms,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+        "verdict": verdict,
+        "virtualization_ratio_x": vratio,
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -5461,6 +5615,69 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.silicon-skill-receipt.v1 unexpectedly accepted!")
 
+    # Stage 23 selftest: `vl.online-compounding.v1` (#33)
+    stage23_checks = 0
+    oc_body: dict[str, Any] = {
+        "cell0_federation": {
+            "atlas_digest": zero64,
+            "capabilities_published": 4,
+            "public_safe": True,
+        },
+        "cold_start_continuity": {
+            "cold_start_distinct_pid": True,
+            "holonomy_chain_verified_on_resume": True,
+            "lineage_generation_after": 2,
+            "reorder_tamper_refused": True,
+            "rollback_tamper_refused": True,
+            "torn_tail_detected_and_truncated": True,
+            "total_epochs_committed": 4,
+        },
+        "contains_float": False,
+        "eg2_gtnd_compounding": {
+            "avg_margin_gain_ppm": 350000,
+            "domains_compounded": 4,
+            "final_gtnd_bytes": 1856,
+            "final_gtnd_sha256": zero64,
+            "max_base_lsb_drift": 0,
+            "max_prior_domain_lsb_drift": 0,
+            "recall_after_ppm": 1000000,
+            "recall_before_ppm": 0,
+            "sheaf_h1_ppm": 0,
+        },
+        "http206_virtualization": {
+            "external_total_bytes": 1488915288,
+            "http_206_requests": 27,
+            "http_412_drift_refused": True,
+            "http_412_server_responses": 1,
+            "library_uncorrupted_on_412": True,
+            "local_bytes_transferred": 982312,
+            "matroid_selected_sensor_count": 3,
+            "matroid_total_cost": 8,
+            "virtualization_ratio_x": 1515,
+        },
+        "schema": "vl.online-compounding.v1",
+        "status": "VERIFIED_ONLINE_COMPOUNDING",
+    }
+    oc_ok = {**oc_body, "receipt_digest": domain_digest("vl.online-compounding.v1", oc_body)}
+    assert audit_online_compounding_receipt(oc_ok)["status"] == "PASS"
+    stage23_checks += 1
+    for bad_oc_body in (
+        {**oc_body, "contains_float": True},
+        {**oc_body, "http206_virtualization": {**oc_body["http206_virtualization"], "virtualization_ratio_x": 999}},
+        {**oc_body, "http206_virtualization": {**oc_body["http206_virtualization"], "http_412_drift_refused": False}},
+        {**oc_body, "eg2_gtnd_compounding": {**oc_body["eg2_gtnd_compounding"], "max_prior_domain_lsb_drift": 1}},
+        {**oc_body, "eg2_gtnd_compounding": {**oc_body["eg2_gtnd_compounding"], "recall_after_ppm": 0}},
+        {**oc_body, "cold_start_continuity": {**oc_body["cold_start_continuity"], "reorder_tamper_refused": False}},
+        {**oc_body, "cold_start_continuity": {**oc_body["cold_start_continuity"], "torn_tail_detected_and_truncated": False}},
+    ):
+        bad_oc = {**bad_oc_body, "receipt_digest": domain_digest("vl.online-compounding.v1", bad_oc_body)}
+        try:
+            audit_online_compounding_receipt(bad_oc)
+        except AuditError:
+            stage23_checks += 1
+        else:
+            raise AuditError("Forged vl.online-compounding.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -5475,6 +5692,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "stage20_checks": stage20_checks,
         "stage21_checks": stage21_checks,
         "stage22_checks": stage22_checks,
+        "stage23_checks": stage23_checks,
         "stage56_checks": stage56_checks,
         "stage7_checks": stage7_checks,
         "stage9_checks": stage9_checks,
@@ -5508,6 +5726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.factored-koopman.v1",
             "vl.carleman-fp-capsule.v1",
             "vl.silicon-skill-receipt.v1",
+            "vl.online-compounding.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -5586,6 +5805,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_carleman_fp_capsule_receipt(bundle)
         elif schema == "vl.silicon-skill-receipt.v1":
             res = audit_silicon_skill_receipt(bundle)
+        elif schema == "vl.online-compounding.v1":
+            res = audit_online_compounding_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

@@ -2242,6 +2242,74 @@ export function runSelftest(vectorsPath = null) {
     stage22Checks++;
   }
 
+  // Stage 23 selftest: `vl.online-compounding.v1` (#33)
+  let stage23Checks = 0;
+  const ocBody = {
+    cell0_federation: {
+      atlas_digest: zero64s19,
+      capabilities_published: 4,
+      public_safe: true,
+    },
+    cold_start_continuity: {
+      cold_start_distinct_pid: true,
+      holonomy_chain_verified_on_resume: true,
+      lineage_generation_after: 2,
+      reorder_tamper_refused: true,
+      rollback_tamper_refused: true,
+      torn_tail_detected_and_truncated: true,
+      total_epochs_committed: 4,
+    },
+    contains_float: false,
+    eg2_gtnd_compounding: {
+      avg_margin_gain_ppm: 350000,
+      domains_compounded: 4,
+      final_gtnd_bytes: 1856,
+      final_gtnd_sha256: zero64s19,
+      max_base_lsb_drift: 0,
+      max_prior_domain_lsb_drift: 0,
+      recall_after_ppm: 1000000,
+      recall_before_ppm: 0,
+      sheaf_h1_ppm: 0,
+    },
+    http206_virtualization: {
+      external_total_bytes: 1488915288,
+      http_206_requests: 27,
+      http_412_drift_refused: true,
+      http_412_server_responses: 1,
+      library_uncorrupted_on_412: true,
+      local_bytes_transferred: 982312,
+      matroid_selected_sensor_count: 3,
+      matroid_total_cost: 8,
+      virtualization_ratio_x: 1515,
+    },
+    schema: "vl.online-compounding.v1",
+    status: "VERIFIED_ONLINE_COMPOUNDING",
+  };
+  const ocOk = { ...ocBody, receipt_digest: domainDigest("vl.online-compounding.v1", ocBody) };
+  if (auditOnlineCompoundingReceipt(ocOk).status !== "PASS") {
+    throw new AuditError("Valid vl.online-compounding.v1 failed selftest");
+  }
+  stage23Checks++;
+  for (const badOcBody of [
+    { ...ocBody, contains_float: true },
+    { ...ocBody, http206_virtualization: { ...ocBody.http206_virtualization, virtualization_ratio_x: 999 } },
+    { ...ocBody, http206_virtualization: { ...ocBody.http206_virtualization, http_412_drift_refused: false } },
+    { ...ocBody, eg2_gtnd_compounding: { ...ocBody.eg2_gtnd_compounding, max_prior_domain_lsb_drift: 1 } },
+    { ...ocBody, eg2_gtnd_compounding: { ...ocBody.eg2_gtnd_compounding, recall_after_ppm: 0 } },
+    { ...ocBody, cold_start_continuity: { ...ocBody.cold_start_continuity, reorder_tamper_refused: false } },
+    { ...ocBody, cold_start_continuity: { ...ocBody.cold_start_continuity, torn_tail_detected_and_truncated: false } },
+  ]) {
+    const badOc = { ...badOcBody, receipt_digest: domainDigest("vl.online-compounding.v1", badOcBody) };
+    let rejected = false;
+    try {
+      auditOnlineCompoundingReceipt(badOc);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.online-compounding.v1 unexpectedly accepted");
+    stage23Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2257,6 +2325,7 @@ export function runSelftest(vectorsPath = null) {
     stage20_checks: stage20Checks,
     stage21_checks: stage21Checks,
     stage22_checks: stage22Checks,
+    stage23_checks: stage23Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -5992,6 +6061,177 @@ export function auditSiliconSkillReceipt(bundle) {
   };
 }
 
+export function auditOnlineCompoundingReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("OnlineCompoundingReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "cell0_federation",
+    "cold_start_continuity",
+    "contains_float",
+    "eg2_gtnd_compounding",
+    "http206_virtualization",
+    "receipt_digest",
+    "schema",
+    "status",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("OnlineCompoundingReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.online-compounding.v1") {
+    throw new AuditError("OnlineCompoundingReceipt schema must be vl.online-compounding.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("OnlineCompoundingReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (verdict !== "VERIFIED_ONLINE_COMPOUNDING" && verdict !== "REFUSED_ONLINE_COMPOUNDING") {
+    throw new AuditError(`OnlineCompoundingReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`OnlineCompoundingReceipt invalid ${label}`);
+    }
+    return val;
+  };
+
+  const hv = bundle.http206_virtualization;
+  if (
+    !hasExactKeysJs(hv, [
+      "external_total_bytes",
+      "http_206_requests",
+      "http_412_drift_refused",
+      "http_412_server_responses",
+      "library_uncorrupted_on_412",
+      "local_bytes_transferred",
+      "matroid_selected_sensor_count",
+      "matroid_total_cost",
+      "virtualization_ratio_x",
+    ])
+  ) {
+    throw new AuditError("OnlineCompoundingReceipt invalid http206_virtualization");
+  }
+  const extB = reqInt(hv.external_total_bytes, "external_total_bytes", 1);
+  const locB = reqInt(hv.local_bytes_transferred, "local_bytes_transferred", 1);
+  const vratio = reqInt(hv.virtualization_ratio_x, "virtualization_ratio_x", 0);
+  if (vratio !== Math.floor(extB / locB)) {
+    throw new AuditError("OnlineCompoundingReceipt virtualization_ratio_x mismatch");
+  }
+  reqInt(hv.http_206_requests, "http_206_requests", 1);
+  const h412N = reqInt(hv.http_412_server_responses, "http_412_server_responses", 0);
+  reqInt(hv.matroid_selected_sensor_count, "matroid_selected_sensor_count", 1);
+  reqInt(hv.matroid_total_cost, "matroid_total_cost", 0);
+  if (
+    typeof hv.http_412_drift_refused !== "boolean" ||
+    typeof hv.library_uncorrupted_on_412 !== "boolean"
+  ) {
+    throw new AuditError("OnlineCompoundingReceipt http_412 flags must be bool");
+  }
+
+  const eg = bundle.eg2_gtnd_compounding;
+  if (
+    !hasExactKeysJs(eg, [
+      "avg_margin_gain_ppm",
+      "domains_compounded",
+      "final_gtnd_bytes",
+      "final_gtnd_sha256",
+      "max_base_lsb_drift",
+      "max_prior_domain_lsb_drift",
+      "recall_after_ppm",
+      "recall_before_ppm",
+      "sheaf_h1_ppm",
+    ])
+  ) {
+    throw new AuditError("OnlineCompoundingReceipt invalid eg2_gtnd_compounding");
+  }
+  const doms = reqInt(eg.domains_compounded, "domains_compounded", 1);
+  reqInt(eg.final_gtnd_bytes, "final_gtnd_bytes", 64);
+  requireSha256HexJs(eg.final_gtnd_sha256, "final_gtnd_sha256");
+  const rb = reqInt(eg.recall_before_ppm, "recall_before_ppm", 0, 1000000);
+  const ra = reqInt(eg.recall_after_ppm, "recall_after_ppm", 0, 1000000);
+  const mg = reqInt(eg.avg_margin_gain_ppm, "avg_margin_gain_ppm", -2000000, 2000000);
+  const baseDrift = reqInt(eg.max_base_lsb_drift, "max_base_lsb_drift", 0);
+  const priorDrift = reqInt(eg.max_prior_domain_lsb_drift, "max_prior_domain_lsb_drift", 0);
+  const h1Ppm = reqInt(eg.sheaf_h1_ppm, "sheaf_h1_ppm", 0);
+
+  const cs = bundle.cold_start_continuity;
+  if (
+    !hasExactKeysJs(cs, [
+      "cold_start_distinct_pid",
+      "holonomy_chain_verified_on_resume",
+      "lineage_generation_after",
+      "reorder_tamper_refused",
+      "rollback_tamper_refused",
+      "torn_tail_detected_and_truncated",
+      "total_epochs_committed",
+    ])
+  ) {
+    throw new AuditError("OnlineCompoundingReceipt invalid cold_start_continuity");
+  }
+  for (const bf of [
+    "cold_start_distinct_pid",
+    "holonomy_chain_verified_on_resume",
+    "reorder_tamper_refused",
+    "rollback_tamper_refused",
+    "torn_tail_detected_and_truncated",
+  ]) {
+    if (typeof cs[bf] !== "boolean") {
+      throw new AuditError(`OnlineCompoundingReceipt cold_start_continuity.${bf} must be bool`);
+    }
+  }
+  reqInt(cs.lineage_generation_after, "lineage_generation_after", 1);
+  const epochs = reqInt(cs.total_epochs_committed, "total_epochs_committed", 1);
+
+  const c0 = bundle.cell0_federation;
+  if (!hasExactKeysJs(c0, ["atlas_digest", "capabilities_published", "public_safe"])) {
+    throw new AuditError("OnlineCompoundingReceipt invalid cell0_federation");
+  }
+  requireSha256HexJs(c0.atlas_digest, "atlas_digest");
+  reqInt(c0.capabilities_published, "capabilities_published", 1);
+  if (typeof c0.public_safe !== "boolean") {
+    throw new AuditError("OnlineCompoundingReceipt cell0_federation.public_safe must be bool");
+  }
+
+  if (verdict === "VERIFIED_ONLINE_COMPOUNDING") {
+    if (
+      vratio < 1000 ||
+      hv.http_412_drift_refused !== true ||
+      h412N < 1 ||
+      hv.library_uncorrupted_on_412 !== true ||
+      ra <= rb ||
+      mg <= 0 ||
+      baseDrift !== 0 ||
+      priorDrift !== 0 ||
+      h1Ppm !== 0 ||
+      cs.cold_start_distinct_pid !== true ||
+      cs.torn_tail_detected_and_truncated !== true ||
+      cs.holonomy_chain_verified_on_resume !== true ||
+      cs.reorder_tamper_refused !== true ||
+      cs.rollback_tamper_refused !== true ||
+      epochs !== doms ||
+      c0.public_safe !== true
+    ) {
+      throw new AuditError("VERIFIED_ONLINE_COMPOUNDING contradicts Stage 23 invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.online-compounding.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("OnlineCompoundingReceipt receipt_digest mismatch");
+  }
+  return {
+    avg_margin_gain_ppm: mg,
+    domains_compounded: doms,
+    receipt_digest: expRdg,
+    status: "PASS",
+    verdict,
+    virtualization_ratio_x: vratio,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -6058,6 +6298,8 @@ export function auditAnyBundle(bundle) {
       return auditCarlemanFpCapsuleReceipt(bundle);
     case "vl.silicon-skill-receipt.v1":
       return auditSiliconSkillReceipt(bundle);
+    case "vl.online-compounding.v1":
+      return auditOnlineCompoundingReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -6097,7 +6339,8 @@ if (isMain) {
         bundle.schema === "vl.compounding-loop.v1" ||
         bundle.schema === "vl.factored-koopman.v1" ||
         bundle.schema === "vl.carleman-fp-capsule.v1" ||
-        bundle.schema === "vl.silicon-skill-receipt.v1")
+        bundle.schema === "vl.silicon-skill-receipt.v1" ||
+        bundle.schema === "vl.online-compounding.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
