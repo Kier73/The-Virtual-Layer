@@ -909,31 +909,15 @@ def _gf2_rank_int_rows(rows: Sequence[int]) -> int:
     return len(basis)
 
 
-def _clifford_born_cut_rank(
+def _clifford_z_parity_rows(
     n_qubits: int,
     clifford_gates: Sequence[Sequence[Any]],
-    left_qubits: Sequence[int],
-    right_qubits: Sequence[int],
-) -> int:
-    r"""Exact Born-distribution Hankel cut-rank for any pure stabilizer state across `(left, right)` in $O(n^3)$.
-
-    In the computational basis, Born support of a stabilizer state is an affine subspace
-    $V \subset \mathbb{F}_2^n$ defined by the purely-$Z$ subgroup of the stabilizer tableau:
-    $\{x : M x = c\}$. For bipartition $(L, R)$, $\operatorname{rk}(H_{L,R}) = 2^{r_L + r_R - r_{\text{tot}}}$
-    where $r_{\text{tot}} = \operatorname{rk}(M)$, $r_L = \operatorname{rk}(M_L)$, $r_R = \operatorname{rk}(M_R)$
-    Wait — by duality ($V = \ker M$), $\operatorname{rk}(H_{L,R}) = 2^{\dim(\pi_L(V)) + \dim(\pi_R(V)) - \dim(V)}
-    = 2^{\operatorname{rk}(M_L) + \operatorname{rk}(M_R) - \operatorname{rk}(M)}$!
-    """
-    if not left_qubits or not right_qubits:
-        return 1
+) -> list[int]:
+    """Extract a basis of the purely-Z stabilizer subgroup parity-check matrix M over GF(2) in O(n^3)."""
     n = int(n_qubits)
     tab = StabilizerTableau(n)
     for g in clifford_gates:
         tab.apply_gate(g)
-    # Extract basis of the purely-Z stabilizer subgroup: linear combinations of stabilizers (rows n..2n-1)
-    # whose X-part vanishes!
-    # Build n x 2n GF(2) matrix [X_row | Z_row], row-reduce on the X columns (0..n-1);
-    # rows with X == 0 form the exact basis of the computational-basis parity check matrix M!
     xz_rows: list[tuple[int, int]] = [(int(tab.x[i]), int(tab.z[i])) for i in range(n, 2 * n)]
     pivs: dict[int, tuple[int, int]] = {}
     m_rows: list[int] = []
@@ -950,7 +934,16 @@ def _clifford_born_cut_rank(
                 break
         if cx == 0 and cz != 0:
             m_rows.append(cz)
-    if not m_rows:
+    return m_rows
+
+
+def _clifford_born_cut_rank_from_rows(
+    m_rows: Sequence[int],
+    left_qubits: Sequence[int],
+    right_qubits: Sequence[int],
+) -> int:
+    """Compute exact Born Hankel cut-rank 2^{rk(M_L)+rk(M_R)-rk(M)} from pre-extracted Z-parity rows."""
+    if not left_qubits or not right_qubits or not m_rows:
         return 1
     l_mask = 0
     for q in left_qubits:
@@ -963,6 +956,24 @@ def _clifford_born_cut_rank(
     r_r = _gf2_rank_int_rows([row & r_mask for row in m_rows])
     exp_rank = max(0, r_l + r_r - r_tot)
     return 1 << exp_rank
+
+
+def _clifford_born_cut_rank(
+    n_qubits: int,
+    clifford_gates: Sequence[Sequence[Any]],
+    left_qubits: Sequence[int],
+    right_qubits: Sequence[int],
+) -> int:
+    r"""Exact Born-distribution Hankel cut-rank for any pure stabilizer state across `(left, right)` in $O(n^3)$.
+
+    In the computational basis, Born support of a stabilizer state is an affine subspace
+    $V \subset \mathbb{F}_2^n$ defined by the purely-$Z$ subgroup of the stabilizer tableau:
+    $\{x : M x = c\}$. For bipartition $(L, R)$, $\operatorname{rk}(H_{L,R}) = 2^{\operatorname{rk}(M_L) + \operatorname{rk}(M_R) - \operatorname{rk}(M)}$.
+    """
+    if not left_qubits or not right_qubits:
+        return 1
+    m_rows = _clifford_z_parity_rows(n_qubits, clifford_gates)
+    return _clifford_born_cut_rank_from_rows(m_rows, left_qubits, right_qubits)
 
 
 def simulate_exact_probs_qsqrt2(
@@ -1594,6 +1605,12 @@ def profile_bqp_circuit(
 
     if zx["collapsed_to_clifford"] and zx["clifford_gates"] is not None:
         chp = simulate_clifford_chp(n, zx["clifford_gates"], measure_all=True, seed=seed)
+        mid_cut = n // 2
+        true_mid_rank = (
+            _clifford_born_cut_rank(n, zx["clifford_gates"], list(range(mid_cut)), list(range(mid_cut, n)))
+            if n >= 2
+            else 1
+        )
         return {
             "circuit_name": str(name),
             "n_qubits": n,
@@ -1606,8 +1623,8 @@ def profile_bqp_circuit(
             "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
             "zx_rewrites": zx["rewrites"],
             "chp_result": chp,
-            "mid_cut_rank": 1,
-            "mid_cut_wall": 1 << min(n // 2, 30),
+            "mid_cut_rank": true_mid_rank,
+            "mid_cut_wall": 1 << min(mid_cut, 30),
             "local_h1_blind": False,
             "blind_widths": [],
             "patch_sweep": {},
@@ -1651,7 +1668,7 @@ def profile_bqp_circuit(
                         {
                             "qubits": c_qubits,
                             "kind": "clifford",
-                            "clifford_gates": czx["clifford_gates"],
+                            "m_rows": _clifford_z_parity_rows(m_c, czx["clifford_gates"]),
                         }
                     )
                     gates_exec_all += len(czx["clifford_gates"])
@@ -1673,6 +1690,7 @@ def profile_bqp_circuit(
                         }
                     )
         except InMotionQuantumBudgetExceeded as exc:
+            wall = 1 << min(n // 2, 30)
             return {
                 "circuit_name": str(name),
                 "n_qubits": n,
@@ -1690,8 +1708,9 @@ def profile_bqp_circuit(
                 "effective_t_count": int(zx["effective_t_count"]),
                 "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
                 "zx_rewrites": zx["rewrites"],
-                "mid_cut_rank": int(exc.peak_live_amplitudes),
-                "mid_cut_wall": 1 << min(n // 2, 30),
+                "mid_cut_rank": min(int(exc.peak_live_amplitudes), wall),
+                "mid_cut_rank_exact": False,
+                "mid_cut_wall": wall,
                 "local_h1_blind": False,
                 "blind_widths": [],
                 "patch_sweep": {},
@@ -1709,7 +1728,7 @@ def profile_bqp_circuit(
                 if not loc_l or not loc_r:
                     continue
                 if ci["kind"] == "clifford":
-                    rk = _clifford_born_cut_rank(len(c_qs), ci["clifford_gates"], loc_l, loc_r)
+                    rk = _clifford_born_cut_rank_from_rows(ci["m_rows"], loc_l, loc_r)
                 else:
                     rk = exact_sparse_hankel_cut_rank_subset(
                         len(c_qs), ci["probs_sparse"], loc_l, loc_r
@@ -1763,6 +1782,7 @@ def profile_bqp_circuit(
             max_runtime_ms=max_runtime_ms,
         )
     except InMotionQuantumBudgetExceeded as exc:
+        wall = 1 << min(n // 2, 30)
         return {
             "circuit_name": str(name),
             "n_qubits": n,
@@ -1780,8 +1800,9 @@ def profile_bqp_circuit(
             "effective_t_count": int(zx["effective_t_count"]),
             "internal_hadamards_remaining": int(zx["internal_hadamards_remaining"]),
             "zx_rewrites": zx["rewrites"],
-            "mid_cut_rank": int(exc.peak_live_amplitudes),
-            "mid_cut_wall": 1 << min(n // 2, 30),
+            "mid_cut_rank": min(int(exc.peak_live_amplitudes), wall),
+            "mid_cut_rank_exact": False,
+            "mid_cut_wall": wall,
             "local_h1_blind": False,
             "blind_widths": [],
             "patch_sweep": {},

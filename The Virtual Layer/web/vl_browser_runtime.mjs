@@ -20,6 +20,7 @@ const CAPSULE_JUMPABLE = new Set([
   "gf2_affine",
   "rv32_block_z32",
   "rv32_block_gf2",
+  "carleman_fp",
 ]);
 const CAPSULE_ALL = new Set([
   ...CAPSULE_JUMPABLE,
@@ -270,6 +271,16 @@ function reqInt(val, label, lo = null, hi = null) {
   return val;
 }
 
+function isPrimeU32(p) {
+  if (!Number.isInteger(p) || p < 2 || p > 0x7fffffff) return false;
+  if (p === 2 || p === 3) return true;
+  if ((p & 1) === 0 || p % 3 === 0) return false;
+  for (let d = 5; d * d <= p; d += 6) {
+    if (p % d === 0 || p % (d + 2) === 0) return false;
+  }
+  return true;
+}
+
 function reqU64Dec(val, label) {
   if (typeof val !== "string" || !CAPSULE_UINT_RE.test(val)) {
     throw new BrowserAuditError(`${label} must be canonical non-negative decimal string`);
@@ -372,7 +383,7 @@ export class VlWasmBrowserRuntime {
       const dim = law.dim;
       body = new Uint8Array(4 + 4 * dim + 4 * dim * dim);
       const dv = new DataView(body.buffer);
-      body[0] = dim;
+      dv.setUint32(0, dim >>> 0, true);
       for (let i = 0; i < dim; i++) {
         dv.setUint32(4 + 4 * i, st.values[i] >>> 0, true);
       }
@@ -389,12 +400,30 @@ export class VlWasmBrowserRuntime {
       const aBytes = hexToBytes(law.a_cols_hex);
       body = new Uint8Array(4 + 16 * nw + aBytes.length);
       const dv = new DataView(body.buffer);
-      body[0] = nw;
+      dv.setUint32(0, nw >>> 0, true);
       for (let i = 0; i < nw; i++) {
         dv.setBigUint64(4 + 8 * i, BigInt(st.words_dec[i]), true);
         dv.setBigUint64(4 + 8 * nw + 8 * i, BigInt(law.b_words_dec[i]), true);
       }
       body.set(aBytes, 4 + 16 * nw);
+    } else if (sub === "carleman_fp") {
+      kind = 5;
+      flags = 0;
+      const dim = law.dim;
+      const modP = law.modulus_p;
+      body = new Uint8Array(8 + 4 * dim + 4 * dim * dim);
+      const dv = new DataView(body.buffer);
+      dv.setUint32(0, dim >>> 0, true);
+      dv.setUint32(4, modP >>> 0, true);
+      for (let i = 0; i < dim; i++) {
+        dv.setUint32(8 + 4 * i, st.values[i] >>> 0, true);
+      }
+      const matOff = 8 + 4 * dim;
+      for (let i = 0; i < dim; i++) {
+        for (let j = 0; j < dim; j++) {
+          dv.setUint32(matOff + 4 * (i * dim + j), law.matrix[i][j] >>> 0, true);
+        }
+      }
     } else {
       throw new BrowserAuditError(`Substrate ${sub} is not binary VLKC jumpable`);
     }
@@ -472,7 +501,8 @@ export class VlWasmBrowserRuntime {
       if (dim < 1) {
         throw new BrowserAuditError("Invalid VLKC Kind-3 header");
       }
-      if (buf.length !== 68 + 4 * dim + 4 * dim * dim) {
+      const bDim = BigInt(dim);
+      if (BigInt(buf.length) !== 68n + 4n * bDim + 4n * bDim * bDim) {
         throw new BrowserAuditError("VLKC Kind-3 length mismatch");
       }
       const values = [];
@@ -494,8 +524,9 @@ export class VlWasmBrowserRuntime {
       if (nw < 1) {
         throw new BrowserAuditError("Invalid VLKC Kind-4 header");
       }
-      const matU64s = 64 * nw * nw;
-      if (buf.length !== 68 + 16 * nw + 8 * matU64s) {
+      const bNw = BigInt(nw);
+      const bMatU64s = 64n * bNw * bNw;
+      if (BigInt(buf.length) !== 68n + 16n * bNw + 8n * bMatU64s) {
         throw new BrowserAuditError("VLKC Kind-4 length mismatch");
       }
       const words = [];
@@ -511,10 +542,11 @@ export class VlWasmBrowserRuntime {
       if (buf.length < 72) throw new BrowserAuditError("Invalid VLKC Kind-5 length");
       const dim = dv.getUint32(64, true);
       const modulusP = dv.getUint32(68, true);
-      if (dim < 1 || modulusP < 2) {
+      if (dim < 1 || !isPrimeU32(modulusP)) {
         throw new BrowserAuditError("Invalid VLKC Kind-5 header");
       }
-      if (buf.length !== 72 + 4 * dim + 4 * dim * dim) {
+      const bDim = BigInt(dim);
+      if (BigInt(buf.length) !== 72n + 4n * bDim + 4n * bDim * bDim) {
         throw new BrowserAuditError("VLKC Kind-5 length mismatch");
       }
       const values = [];
@@ -539,43 +571,44 @@ export class VlWasmBrowserRuntime {
     if (buf.length < 64) {
       throw new BrowserAuditError("VLKC length below 64-byte header");
     }
-    let outPtr = this._capOutPtr;
+    const useArena = buf.length > 65536;
+    let outPtr = this._capOutPtr >>> 0;
     let rc;
-    if (buf.length <= 65536) {
-      this._mem().set(buf, this._inPtr);
-      rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
-    } else {
-      if (
-        typeof this._exp.vl_wasm_arena_alloc !== "function" ||
-        typeof this._exp.vl_wasm_capsule_step_at !== "function"
-      ) {
-        throw new BrowserAuditError("WASM module lacks dynamic arena exports for >64KiB VLKC");
+    try {
+      if (!useArena) {
+        this._mem().set(buf, this._inPtr >>> 0);
+        rc = this._exp.vl_wasm_capsule_step(buf.length, BigInt(deltaSteps));
+      } else {
+        if (
+          typeof this._exp.vl_wasm_arena_alloc !== "function" ||
+          typeof this._exp.vl_wasm_capsule_step_at !== "function"
+        ) {
+          throw new BrowserAuditError("WASM module lacks dynamic arena exports for >64KiB VLKC");
+        }
+        const inPtr = this._exp.vl_wasm_arena_alloc(buf.length) >>> 0;
+        outPtr = this._exp.vl_wasm_arena_alloc(buf.length) >>> 0;
+        if (!inPtr || !outPtr) {
+          throw new BrowserAuditError("WASM dynamic arena allocation failed");
+        }
+        this._mem().set(buf, inPtr);
+        rc = this._exp.vl_wasm_capsule_step_at(inPtr, buf.length, outPtr, BigInt(deltaSteps));
       }
-      const inPtr = this._exp.vl_wasm_arena_alloc(buf.length);
-      outPtr = this._exp.vl_wasm_arena_alloc(buf.length);
-      if (!inPtr || !outPtr) {
-        throw new BrowserAuditError("WASM dynamic arena allocation failed");
+      if (rc <= 0) {
+        throw new BrowserAuditError(`vl_wasm_capsule_step refused binary VLKC (rc=${rc})`);
       }
-      this._mem().set(buf, inPtr);
-      rc = this._exp.vl_wasm_capsule_step_at(inPtr, buf.length, outPtr, BigInt(deltaSteps));
-    }
-    if (rc <= 0) {
-      if (typeof this._exp.vl_wasm_arena_reset === "function") {
+      const memAfter = this._mem();
+      const outBytes = new Uint8Array(memAfter.subarray(outPtr, outPtr + rc));
+      const wireSha256 = bytesToHex(memAfter.subarray(this._outPtr >>> 0, (this._outPtr >>> 0) + 32));
+      return {
+        bytes: outBytes,
+        decoded: this.decodeVlkcBinary(outBytes),
+        wireSha256,
+      };
+    } finally {
+      if (useArena && typeof this._exp.vl_wasm_arena_reset === "function") {
         this._exp.vl_wasm_arena_reset();
       }
-      throw new BrowserAuditError(`vl_wasm_capsule_step refused binary VLKC (rc=${rc})`);
     }
-    const memAfter = this._mem();
-    const outBytes = new Uint8Array(memAfter.subarray(outPtr, outPtr + rc));
-    const wireSha256 = bytesToHex(memAfter.subarray(this._outPtr, this._outPtr + 32));
-    if (buf.length > 65536 && typeof this._exp.vl_wasm_arena_reset === "function") {
-      this._exp.vl_wasm_arena_reset();
-    }
-    return {
-      bytes: outBytes,
-      decoded: this.decodeVlkcBinary(outBytes),
-      wireSha256,
-    };
   }
 
   /** Audit a `vl.key-state-capsule.v1` JSON bundle independently inside the browser via zero-import WASM SHA-256. */
@@ -691,7 +724,7 @@ export class VlWasmBrowserRuntime {
       if (!hasExactKeys(st, reqS) || !hasExactKeys(law, ["dim", "matrix"])) {
         throw new BrowserAuditError(`Malformed ${sub} capsule state/law`);
       }
-      const dim = reqInt(law.dim, "law.dim", 1, 5);
+      const dim = reqInt(law.dim, "law.dim", 1);
       if (!Array.isArray(st.values) || st.values.length !== dim) throw new BrowserAuditError("affine_z32 values length mismatch");
       for (const v of st.values) reqInt(v, "state.values[]", 0, 0xffffffff);
       if (!Array.isArray(law.matrix) || law.matrix.length !== dim) throw new BrowserAuditError("affine_z32 matrix rows mismatch");
@@ -718,7 +751,7 @@ export class VlWasmBrowserRuntime {
       if (!hasExactKeys(st, reqS) || !hasExactKeys(law, ["a_cols_hex", "b_words_dec", "n_words"])) {
         throw new BrowserAuditError(`Malformed ${sub} capsule state/law`);
       }
-      const nw = reqInt(law.n_words, "law.n_words", 1, 8);
+      const nw = reqInt(law.n_words, "law.n_words", 1);
       if (!Array.isArray(st.words_dec) || st.words_dec.length !== nw || !Array.isArray(law.b_words_dec) || law.b_words_dec.length !== nw) {
         throw new BrowserAuditError("gf2_affine words length mismatch");
       }
@@ -732,7 +765,7 @@ export class VlWasmBrowserRuntime {
         reqInt(st.cnt_reg, "state.cnt_reg", 1, 31);
         reqInt(st.loop_pc, "state.loop_pc", 0, 0xffffffff);
         reqInt(st.trips_remaining, "state.trips_remaining", 0);
-        if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 4) {
+        if (!Array.isArray(st.reg_ids) || st.reg_ids.length < 1 || st.reg_ids.length > 31) {
           throw new BrowserAuditError("rv32_block_gf2 reg_ids invalid");
         }
         if (st.reg_ids.length * 32 > 64 * nw) {
@@ -744,6 +777,28 @@ export class VlWasmBrowserRuntime {
           if (seenRg.has(ir)) throw new BrowserAuditError("rv32_block_gf2 duplicate reg_id");
           seenRg.add(ir);
         }
+      }
+    } else if (sub === "carleman_fp") {
+      if (!hasExactKeys(st, ["values"]) || !hasExactKeys(law, ["dim", "matrix", "modulus_p"])) {
+        throw new BrowserAuditError("Malformed carleman_fp capsule state/law");
+      }
+      const dim = reqInt(law.dim, "law.dim", 1);
+      const modP = reqInt(law.modulus_p, "law.modulus_p", 2, 0x7fffffff);
+      if (!isPrimeU32(modP)) {
+        throw new BrowserAuditError("carleman_fp law.modulus_p must be prime");
+      }
+      if (!Array.isArray(st.values) || st.values.length !== dim) {
+        throw new BrowserAuditError("carleman_fp values length mismatch");
+      }
+      for (const v of st.values) reqInt(v, "state.values[]", 0, modP - 1);
+      if (!Array.isArray(law.matrix) || law.matrix.length !== dim) {
+        throw new BrowserAuditError("carleman_fp matrix rows mismatch");
+      }
+      for (const row of law.matrix) {
+        if (!Array.isArray(row) || row.length !== dim) {
+          throw new BrowserAuditError("carleman_fp matrix cols mismatch");
+        }
+        for (const mv of row) reqInt(mv, "law.matrix[][]", 0, modP - 1);
       }
     } else if (sub === "stream_observer") {
       if (
@@ -765,7 +820,7 @@ export class VlWasmBrowserRuntime {
       if (typeof law.stream_id !== "string" || !law.stream_id.trim()) {
         throw new BrowserAuditError("Invalid stream_observer stream_id");
       }
-      reqInt(law.dimension, "law.dimension", 1, 1024);
+      reqInt(law.dimension, "law.dimension", 1);
       reqInt(law.window_size, "law.window_size", 1);
       const insC = reqInt(law.inspect_count, "law.inspect_count", 0);
       const lawH = reqInt(law.law_hits, "law.law_hits", 0);
@@ -992,6 +1047,8 @@ export class VlWasmBrowserRuntime {
       if (sub === "rv32_block_gf2") {
         nextState.trips_remaining = Math.max(0, capsule.state.trips_remaining - delta);
       }
+    } else if (sub === "carleman_fp") {
+      nextState.values = dec.values;
     }
 
     const nextBody = {

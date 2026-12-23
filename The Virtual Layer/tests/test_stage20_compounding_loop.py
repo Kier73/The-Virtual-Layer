@@ -382,9 +382,9 @@ def test_stage20_forged_recomputed_digest_refusals_and_nonlinear_boundaries(tmp_
     ok_cl, errs_cl = verify_compounding_loop_receipt(forged_cl)
     assert not ok_cl and len(errs_cl) >= 3
 
-    # 3. Strict max_koopman_dim validation refuses 0, negative, bool, float
+    # 3. Strict max_koopman_dim validation refuses 0, negative, bool, float (unwalled upper bound!)
     nl_7 = NonlinearBitTraceModel("gf2_nonlinear_anf", 7, 2, (1, 0, 0, 0, 0, 0, 1), (3, 64), 30, 6, True)
-    for bad_dim in (0, -5, True, 10.5, 513):
+    for bad_dim in (0, -5, True, 10.5):
         with pytest.raises(CrossWaveBridgeError):
             lift_nonlinear_bit_trace_to_vlkc(
                 nl_7,
@@ -394,6 +394,16 @@ def test_stage20_forged_recomputed_digest_refusals_and_nonlinear_boundaries(tmp_
                 source_byte_len=36,
                 max_koopman_dim=bad_dim,  # type: ignore[arg-type]
             )
+    # Unwalled max_koopman_dim=1024 (> old 512 ceiling) is accepted cleanly
+    _, _, meta_7_unwalled = lift_nonlinear_bit_trace_to_vlkc(
+        nl_7,
+        capsule_id="unwalled-dim-1024",
+        source_space_id="vl-e://test",
+        source_sha256=zero64,
+        source_byte_len=36,
+        max_koopman_dim=1024,
+    )
+    assert meta_7_unwalled["koopman_basis_dim"] == 84
 
     # 4. Multi-word (2-word, 84-D) 7-bit nonlinear NFSR Koopman lift + 3-way Python/Rust/WASM parity
     cap_7, bi_7, meta_7 = lift_nonlinear_bit_trace_to_vlkc(

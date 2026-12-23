@@ -922,9 +922,9 @@ def _parse_canonical_anf(raw_poly: Sequence[Any], width: int) -> tuple[int, ...]
     return tuple(out)
 
 
-def _anf_mul(left: tuple[int, ...], right: tuple[int, ...], *, max_terms: int = 16384) -> tuple[int, ...]:
+def _anf_mul(left: tuple[int, ...], right: tuple[int, ...], *, max_terms: int | None = None) -> tuple[int, ...]:
     total_pairs = len(left) * len(right)
-    if total_pairs > max(max_terms * 64, 262_144):
+    if max_terms is not None and total_pairs > max(max_terms * 64, 262_144):
         raise AuditError("ANF product pair budget exceeded during audit.")
     prod: set[int] = set()
     rem = total_pairs
@@ -936,9 +936,9 @@ def _anf_mul(left: tuple[int, ...], right: tuple[int, ...], *, max_terms: int = 
                 prod.remove(m)
             else:
                 prod.add(m)
-                if len(prod) - rem > max_terms:
+                if max_terms is not None and len(prod) - rem > max_terms:
                     raise AuditError("ANF product term budget exceeded during audit.")
-    if len(prod) > max_terms:
+    if max_terms is not None and len(prod) > max_terms:
         raise AuditError("ANF product term budget exceeded during audit.")
     return tuple(sorted(prod))
 
@@ -960,8 +960,6 @@ def _anf_pullback(poly: tuple[int, ...], op_rows: Sequence[tuple[int, ...]]) -> 
             if not term:
                 break
         res.symmetric_difference_update(term)
-        if len(res) > 16384:
-            raise AuditError("ANF pullback term budget exceeded during audit.")
     return tuple(sorted(res))
 
 
@@ -1014,8 +1012,8 @@ def audit_pfg001_flow_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
         raise AuditError("PFG-001 bundle_digest mismatch.")
 
     width = int(bundle["width"])
-    if not (2 <= width <= 64):
-        raise AuditError("PFG-001 width must be in 2..64.")
+    if width < 2:
+        raise AuditError("PFG-001 width must be >= 2.")
     op_rows = [_parse_canonical_anf(row, width) for row in bundle["operator_anf"]]
     h_poly = _parse_canonical_anf(bundle["observer_anf"], width)
     basis = [_parse_canonical_anf(p, width) for p in bundle["krylov_basis_anf"]]

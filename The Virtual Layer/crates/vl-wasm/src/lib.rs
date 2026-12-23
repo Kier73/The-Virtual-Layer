@@ -63,14 +63,16 @@ pub unsafe extern "C" fn vl_wasm_arena_alloc(byte_len: usize) -> *mut u8 {
             *core::ptr::addr_of_mut!(ARENA_CUR) = base;
             *core::ptr::addr_of_mut!(ARENA_END) = base;
         }
-        let cur = (*core::ptr::addr_of!(ARENA_CUR) + 7) & !7usize;
+        let Some(cur) = (*core::ptr::addr_of!(ARENA_CUR)).checked_add(7).map(|v| v & !7usize) else {
+            return core::ptr::null_mut();
+        };
         let Some(next) = cur.checked_add(alloc_bytes) else {
             return core::ptr::null_mut();
         };
         let mut end = *core::ptr::addr_of!(ARENA_END);
         if next > end {
             let deficit = next - end;
-            let pages_needed = (deficit + 65535) >> 16;
+            let pages_needed = (deficit >> 16) + usize::from((deficit & 65535) != 0);
             let prev = core::arch::wasm32::memory_grow(0, pages_needed);
             if prev == usize::MAX {
                 return core::ptr::null_mut();
@@ -793,6 +795,15 @@ pub unsafe extern "C" fn vl_wasm_capsule_step_at(
     delta_steps: i64,
 ) -> i32 {
     if in_ptr.is_null() || out_ptr.is_null() || in_len < 64 || in_len > (i32::MAX as usize) {
+        return -1;
+    }
+    let in_start = in_ptr as usize;
+    let out_start = out_ptr as usize;
+    let (Some(in_end), Some(out_end)) = (in_start.checked_add(in_len), out_start.checked_add(in_len))
+    else {
+        return -1;
+    };
+    if in_start < out_end && out_start < in_end {
         return -1;
     }
     let mark = arena_mark();
@@ -1746,6 +1757,17 @@ mod tests {
             for i in 0..dim5 {
                 assert_eq!(read_u32_le(out5, 72 + 4 * i), ref5[i]);
             }
+            // 3. Fail-closed aliasing & adversarial overflow header checks
+            assert_eq!(vl_wasm_capsule_step_at(in5, cap5_len, in5, 1), -1);
+            assert_eq!(vl_wasm_capsule_step_at(in5, cap5_len, in5.add(4), 1), -1);
+            let mut bad_hdr = [0u8; 72];
+            bad_hdr[0..4].copy_from_slice(b"VLKC");
+            bad_hdr[4] = 1;
+            bad_hdr[5] = 4;
+            bad_hdr[16..24].copy_from_slice(&1u64.to_le_bytes());
+            bad_hdr[64..68].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            let mut bad_out = [0u8; 72];
+            assert!(vl_wasm_capsule_step_at(bad_hdr.as_ptr(), 72, bad_out.as_mut_ptr(), 1) < 0);
             vl_wasm_arena_reset();
         }
     }

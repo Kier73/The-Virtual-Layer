@@ -497,9 +497,9 @@ function parseCanonicalAnfJs(rawPoly, width) {
   return out;
 }
 
-function anfMulJs(left, right, maxTerms = 16384) {
+function anfMulJs(left, right, maxTerms = null) {
   const totalPairs = left.length * right.length;
-  if (totalPairs > Math.max(maxTerms * 64, 262144)) {
+  if (maxTerms !== null && totalPairs > Math.max(maxTerms * 64, 262144)) {
     throw new AuditError("ANF product pair budget exceeded");
   }
   const prod = new Set();
@@ -511,11 +511,11 @@ function anfMulJs(left, right, maxTerms = 16384) {
       if (prod.has(m)) prod.delete(m);
       else {
         prod.add(m);
-        if (prod.size - rem > maxTerms) throw new AuditError("ANF product term budget exceeded");
+        if (maxTerms !== null && prod.size - rem > maxTerms) throw new AuditError("ANF product term budget exceeded");
       }
     }
   }
-  if (prod.size > maxTerms) throw new AuditError("ANF product term budget exceeded");
+  if (maxTerms !== null && prod.size > maxTerms) throw new AuditError("ANF product term budget exceeded");
   return Array.from(prod).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
 }
 
@@ -539,7 +539,6 @@ function anfPullbackJs(poly, opRows) {
       if (res.has(t)) res.delete(t);
       else res.add(t);
     }
-    if (res.size > 16384) throw new AuditError("ANF pullback term budget exceeded");
   }
   return Array.from(res).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
 }
@@ -600,7 +599,7 @@ export function auditPfg001FlowBundle(bundle) {
   if (bundle.bundle_digest !== expDg) throw new AuditError("PFG-001 bundle_digest mismatch");
 
   const width = Number(bundle.width);
-  if (!Number.isInteger(width) || width < 2 || width > 64) throw new AuditError("Invalid PFG-001 width");
+  if (!Number.isInteger(width) || width < 2) throw new AuditError("Invalid PFG-001 width");
   const opRows = bundle.operator_anf.map((row) => parseCanonicalAnfJs(row, width));
   const hPoly = parseCanonicalAnfJs(bundle.observer_anf, width);
   const basis = bundle.krylov_basis_anf.map((p) => parseCanonicalAnfJs(p, width));

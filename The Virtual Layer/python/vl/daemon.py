@@ -935,8 +935,8 @@ class VLDaemonRuntime:
             raise VLRouterError("observe_raw requires 'text' or 'data_b64'.")
         dim = payload.get("dimension", 64)
         top_k = payload.get("top_k", 5)
-        if isinstance(dim, bool) or not isinstance(dim, int) or not (1 <= dim <= 4096):
-            raise VLRouterError("observe_raw 'dimension' must be an integer in [1, 4096].")
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+            raise VLRouterError("observe_raw 'dimension' must be an integer >= 1.")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 256):
             raise VLRouterError("observe_raw 'top_k' must be an integer in [0, 256].")
         return inspect_raw_artifact(

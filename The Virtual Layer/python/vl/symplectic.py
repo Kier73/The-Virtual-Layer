@@ -481,8 +481,8 @@ def admit_theta_cayley(
 ) -> ThetaCayleyGround:
     """Scan all `p^2` quadratic characters, calibrate look-elsewhere permutation null, and admit or refuse."""
     np = _np()
-    if not is_odd_prime(p) or p > 1021:
-        raise SymplecticGroundError("Odd prime p in [3, 1021] required.")
+    if not is_odd_prime(p):
+        raise SymplecticGroundError("Odd prime p >= 3 required.")
     if null_trials < 19:
         raise SymplecticGroundError("At least 19 permutation null trials required.")
     tx = np.asarray(train_indices, dtype=np.int64)

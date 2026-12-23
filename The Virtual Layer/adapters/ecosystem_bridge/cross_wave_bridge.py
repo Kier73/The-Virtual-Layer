@@ -222,10 +222,8 @@ def lift_bit_trace_model_to_vlkc(
         base_index = 0
     elif kind == "periodic":
         p = len(seed)
-        if not (2 <= p <= MAX_VLKC_GF2_BITS):
-            raise CrossWaveBridgeError(
-                f"Periodic BitTraceModel period {p} outside [2, {MAX_VLKC_GF2_BITS}] VLKC 8-word bound."
-            )
+        if p < 2:
+            raise CrossWaveBridgeError(f"Periodic BitTraceModel period {p} must be >= 2.")
         k = p
         n_words = (p + 63) // 64
         width = 64 * n_words
@@ -240,9 +238,9 @@ def lift_bit_trace_model_to_vlkc(
         base_index = p - 1
     elif kind == "gf2_recurrence":
         k = len(coeffs)
-        if not (1 <= k <= MAX_VLKC_GF2_BITS) or len(seed) != k:
+        if k < 1 or len(seed) != k:
             raise CrossWaveBridgeError(
-                f"GF(2) BitTraceModel order {k} (seed len {len(seed)}) outside [1, {MAX_VLKC_GF2_BITS}] VLKC 8-word bound."
+                f"GF(2) BitTraceModel order {k} (seed len {len(seed)}) requires order >= 1 matching seed length."
             )
         n_words = (k + 63) // 64
         width = 64 * n_words
@@ -409,8 +407,8 @@ def infer_nonlinear_bit_trace(
     if len(bits) < 4:
         return None
     _req_strict_int(holdout, "holdout", lo=1, hi=len(bits) - 1)
-    _req_strict_int(max_order, "max_order", lo=2, hi=10)
-    _req_strict_int(max_degree, "max_degree", lo=2, hi=3)
+    _req_strict_int(max_order, "max_order", lo=2)
+    _req_strict_int(max_degree, "max_degree", lo=2)
 
     split = len(bits) - holdout
     train, heldout = bits[:split], bits[split:]
@@ -459,14 +457,14 @@ def lift_nonlinear_bit_trace_to_vlkc(
     source_space_id: str,
     source_sha256: str,
     source_byte_len: int,
-    max_koopman_dim: int = MAX_VLKC_GF2_BITS,
+    max_koopman_dim: int | None = None,
     workspace_root: Path = WORKSPACE_ROOT,
 ) -> tuple[Any, int, dict[str, Any]]:
     """Compile a nonlinear Boolean ANF shift register (`NonlinearBitTraceModel`) into an exact
-    linear `VLKC` (`gf2_affine`, up to 512 bits) via `vl.nonlinear.BooleanKoopmanLift` pullback closure!
+    linear `VLKC` (`gf2_affine`, arbitrary width) via `vl.nonlinear.BooleanKoopmanLift` pullback closure!
 
-    If the invariant Koopman pullback subspace dimension `m` exceeds `max_koopman_dim` (<= 512),
-    raises `KoopmanDimensionWallError` fail-closed (never truncates or approximates closure).
+    If an explicit finite `max_koopman_dim` is supplied and the invariant Koopman pullback subspace
+    dimension `m` exceeds it, raises `KoopmanDimensionWallError` fail-closed (never truncates).
     """
     _ensure_sibling_paths(workspace_root)
     from vl.capsule import ExternalSpaceAnchor, KeyStateCapsule
@@ -474,7 +472,9 @@ def lift_nonlinear_bit_trace_to_vlkc(
 
     if not isinstance(nl_model, NonlinearBitTraceModel):
         raise CrossWaveBridgeError("Expected NonlinearBitTraceModel.")
-    eff_max_dim = _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1, hi=MAX_VLKC_GF2_BITS)
+    eff_max_dim: int | None = (
+        None if max_koopman_dim is None else _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1)
+    )
     op_anf = nl_model.to_shift_operator_anf()
     try:
         lift = BooleanKoopmanLift.construct(
@@ -488,16 +488,16 @@ def lift_nonlinear_bit_trace_to_vlkc(
             f"Nonlinear ANF Koopman closure exceeded dim budget {eff_max_dim}: {exc}",
             order=nl_model.order,
             max_degree=nl_model.max_degree,
-            max_koopman_dim=eff_max_dim,
+            max_koopman_dim=eff_max_dim or 0,
         ) from exc
 
     m_dim = len(lift.basis_anf)
-    if not (1 <= m_dim <= eff_max_dim):
+    if m_dim < 1 or (eff_max_dim is not None and m_dim > eff_max_dim):
         raise KoopmanDimensionWallError(
             f"Koopman subspace dimension {m_dim} exceeds max_koopman_dim={eff_max_dim}",
             order=nl_model.order,
             max_degree=nl_model.max_degree,
-            max_koopman_dim=eff_max_dim,
+            max_koopman_dim=eff_max_dim or 0,
         )
 
     k_mat = lift.koopman_matrices[0]  # k_mat[i][j] in {0, 1}
@@ -628,7 +628,7 @@ def compose_dec21_to_vl_receipt(
     allow_nonlinear_anf: bool = False,
     nonlinear_max_order: int = 6,
     nonlinear_max_degree: int = 2,
-    max_koopman_dim: int = MAX_VLKC_GF2_BITS,
+    max_koopman_dim: int | None = None,
     source_space_id: str = "vl-e://cross-wave/dec21-trace",
     workspace_root: Path = WORKSPACE_ROOT,
 ) -> dict[str, Any]:
@@ -659,16 +659,17 @@ def compose_dec21_to_vl_receipt(
     if not bits:
         raise CrossWaveBridgeError("observations must be a non-empty sequence of strict 0/1 ints.")
     _req_strict_int(holdout, "holdout", lo=1, hi=len(bits) - 1 if len(bits) > 1 else 0)
-    _req_strict_int(max_order, "max_order", lo=1, hi=1024)
-    _req_strict_int(max_period, "max_period", lo=1, hi=1024)
+    _req_strict_int(max_order, "max_order", lo=1)
+    _req_strict_int(max_period, "max_period", lo=1)
     _req_strict_int(horizon_index, "horizon_index", lo=len(bits), hi=MAX_SAFE_INTEGER)
     if type(include_wasm) is not bool:
         raise CrossWaveBridgeError(f"include_wasm must be a strict bool, got {type(include_wasm).__name__}.")
     if type(allow_nonlinear_anf) is not bool:
         raise CrossWaveBridgeError("allow_nonlinear_anf must be a strict bool.")
-    _req_strict_int(nonlinear_max_order, "nonlinear_max_order", lo=2, hi=10)
-    _req_strict_int(nonlinear_max_degree, "nonlinear_max_degree", lo=2, hi=3)
-    _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1, hi=MAX_VLKC_GF2_BITS)
+    _req_strict_int(nonlinear_max_order, "nonlinear_max_order", lo=2)
+    _req_strict_int(nonlinear_max_degree, "nonlinear_max_degree", lo=2)
+    if max_koopman_dim is not None:
+        _req_strict_int(max_koopman_dim, "max_koopman_dim", lo=1)
     if type(source_space_id) is not str or not source_space_id.strip():
         raise CrossWaveBridgeError("source_space_id must be a non-empty string.")
 
@@ -774,7 +775,7 @@ def compose_dec21_to_vl_receipt(
             margin=holdout,
             reason=f"ie:{bit_model.kind}:heldout_exact",
         )
-        within_vlkc_width = 1 <= order <= MAX_VLKC_GF2_BITS
+        within_vlkc_width = order >= 1
     elif nl_model is not None:
         order = nl_model.order
         rec_window = RecurrenceWindow(

@@ -1,29 +1,29 @@
 {
-  "capsule_digest": "e9c7ccaa655695439b8ed979bb70c03f3177ea347eab67c9432a5ea54aedde6e",
+  "capsule_digest": "5063163863afcfcc2b2c75ecb68e6cb48ead37e5757ecf954b67bf8155866506",
   "contains_float": false,
   "dual_audit": {
-    "audit_mjs_digest": "50b83242e300c48881c216160275380cedc313ce2ea570b6c030f790d97e18fa",
-    "audit_py_digest": "50b83242e300c48881c216160275380cedc313ce2ea570b6c030f790d97e18fa",
+    "audit_mjs_digest": "2d7b2540564e2f14726a3fc1fc563e20fe871f02fc0da5098b2cb29d31eedcc8",
+    "audit_py_digest": "2d7b2540564e2f14726a3fc1fc563e20fe871f02fc0da5098b2cb29d31eedcc8",
     "dual_auditor_parity": true
   },
   "part_a_real_corpus_tier2_vs_fp64": {
     "active_contexts": 256,
-    "corpus_sha256": "6c51b6eab1d73ce0eaa3b501aaab4496ec9ad2f1ab9c0416caa65eb8ebf26c7a",
-    "dense_fp64_val_milli_bpb": 4246,
-    "elapsed_ms": 1357,
-    "entropy_reduction_ppm": 469125,
-    "fp64_top1_next_byte_acc_ppm": 333298,
+    "corpus_sha256": "a05865162dacbd4539a676d7acc2631a800d876886be8f69ee50a5879bae8918",
+    "dense_fp64_val_milli_bpb": 4059,
+    "elapsed_ms": 984,
+    "entropy_reduction_ppm": 492625,
+    "fp64_top1_next_byte_acc_ppm": 341995,
     "learned_parameters": 65536,
-    "native_tier2_q16_val_milli_bpb": 4247,
-    "q16_vs_fp64_gap_milli_bpb": 1,
+    "native_tier2_q16_val_milli_bpb": 4059,
+    "q16_vs_fp64_gap_milli_bpb": 0,
     "tracks_fp64_within_50_milli_bpb": true,
-    "train_bytes": 228075,
+    "train_bytes": 235898,
     "train_file_count": 11,
     "training_epochs": 24,
     "uniform_baseline_milli_bpb": 8000,
-    "val_bytes": 28973,
+    "val_bytes": 27669,
     "val_file_count": 2,
-    "val_top1_next_byte_acc_ppm": 333298
+    "val_top1_next_byte_acc_ppm": 341995
   },
   "part_b_real_768d_multimodal_polyploid": {
     "audio_12l_real_weight_layers": 12,
@@ -41,7 +41,7 @@
       "genomics_bio",
       "distributed_bft"
     ],
-    "elapsed_ms": 100265,
+    "elapsed_ms": 46418,
     "embedding_dim": 768,
     "full_gtn_bytes": 358250240,
     "full_gtn_file": "eg2_full_hybrid_v1.gtn",
@@ -91,6 +91,6 @@
   "schema": "vl.rc2.native-tier2-scale.receipt.v1",
   "summary": {
     "rc2_passed": true,
-    "receipt_digest": "b3dbf488cb32491ca53df8a4f7fa31fe9013d7ccf70e4dd86e3c9b97b4637acb"
+    "receipt_digest": "1a75031e086a0e9377d2fb40b17e2d7f971128ffdd4b77a4fbc4036ec1ad849f"
   }
 }

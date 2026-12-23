@@ -117,8 +117,8 @@ class NativeStreamingVisionObserver:
     ) -> None:
         if not isinstance(stream_id, str) or not stream_id.strip():
             raise StreamVisionError("stream_id must be a non-empty string.")
-        if isinstance(dimension, bool) or not isinstance(dimension, int) or not (1 <= dimension <= 1024):
-            raise StreamVisionError("dimension must be an integer in [1, 1024].")
+        if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension < 1:
+            raise StreamVisionError("dimension must be a positive integer >= 1.")
         if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1:
             raise StreamVisionError("window_size must be a positive integer.")
         base_state_bytes = 16 * dimension + 12 * 8 + 10 * 8

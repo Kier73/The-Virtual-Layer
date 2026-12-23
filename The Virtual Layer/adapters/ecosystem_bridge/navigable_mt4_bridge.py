@@ -255,8 +255,8 @@ def run_carleman_koopman_navigation(
     """
     if steps < 1:
         raise ValueError("steps must be >= 1")
-    if degree < 2 or degree > 8:
-        raise ValueError("degree must be in 2..8")
+    if degree < 2:
+        raise ValueError("degree must be >= 2")
 
     x0 = Fraction(x0_q16, 65536)
     a = Fraction(a_q16, 65536)

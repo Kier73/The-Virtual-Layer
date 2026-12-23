@@ -824,11 +824,15 @@ class ObservablePolynomialFlow:
         operator_anf: Sequence[Sequence[int]],
         observer_anf: Sequence[int],
         *,
-        max_rank: int = 256,
-        max_terms: int = 16384,
+        max_rank: int | None = None,
+        max_terms: int | None = None,
     ) -> "ObservablePolynomialFlow":
-        if not (2 <= width <= 64) or len(operator_anf) != width or max_rank < 1:
-            raise NonlinearLiftRefused("PFG-001 requires 2 <= width <= 64, len(operator_anf) == width, max_rank >= 1.")
+        if type(width) is not int or width < 2 or len(operator_anf) != width:
+            raise NonlinearLiftRefused("PFG-001 requires width >= 2 and len(operator_anf) == width.")
+        if max_rank is not None and (type(max_rank) is not int or max_rank < 1):
+            raise NonlinearLiftRefused("PFG-001 max_rank must be a positive integer or None.")
+        if max_terms is not None and (type(max_terms) is not int or max_terms < 1):
+            raise NonlinearLiftRefused("PFG-001 max_terms must be a positive integer or None.")
         op_norm = tuple(_normalize_anf_poly(row, width) for row in operator_anf)
         h_norm = _normalize_anf_poly(observer_anf, width)
         if not h_norm:
@@ -839,7 +843,8 @@ class ObservablePolynomialFlow:
         pivots: dict[int, tuple[set[int], int]] = {}  # lead_monomial -> (reduced_set, comb_mask_in_krylov)
 
         cur_poly = h_norm
-        for step_idx in range(max_rank + 1):
+        step_idx = 0
+        while max_rank is None or step_idx <= max_rank:
             rem = set(cur_poly)
             comb_mask = 0
             while rem:
@@ -862,7 +867,7 @@ class ObservablePolynomialFlow:
                     minimal_poly_coeffs=coeffs,
                 )
 
-            if step_idx == max_rank:
+            if max_rank is not None and step_idx == max_rank:
                 raise NonlinearLiftRefused(
                     f"PFG-001 observable rank exceeded max_rank={max_rank} (representation-revision signal)."
                 )
@@ -871,6 +876,7 @@ class ObservablePolynomialFlow:
             krylov.append(cur_poly)
             pivots[max(rem)] = (rem, comb_mask ^ (1 << idx))
             cur_poly = anf_pullback(cur_poly, op_norm, max_terms=max_terms)
+            step_idx += 1
 
         raise NonlinearLiftRefused("Unreachable PFG-001 termination.")
 
@@ -904,8 +910,8 @@ class ObservablePolynomialFlow:
 def build_binary_increment_anf(width: int) -> tuple[tuple[int, ...], ...]:
     r"""Build exact Boolean ANF of $n$-bit modular increment $F(x) = (x + 1) \bmod 2^n$:
     $x_0' = x_0 \oplus 1$, and $x_k' = x_k \oplus \prod_{j=0}^{k-1} x_j$ for $k \ge 1$."""
-    if not (2 <= width <= 64):
-        raise ValueError("Require 2 <= width <= 64.")
+    if type(width) is not int or width < 2:
+        raise ValueError("Require width >= 2.")
     rows: list[tuple[int, ...]] = [(0, 1)]
     for k in range(1, width):
         carry_monomial = (1 << k) - 1
@@ -937,8 +943,8 @@ def _anf_mul(p: Sequence[int], q: Sequence[int]) -> tuple[int, ...]:
 
 def build_z2n_affine_anf(width: int, a: int, c: int) -> tuple[tuple[int, ...], ...]:
     r"""Build exact Boolean ANF of $F(x) = (a \cdot x + c) \bmod 2^n$ via symbolic ripple-carry arithmetic."""
-    if not (2 <= width <= 64):
-        raise ValueError("Require 2 <= width <= 64.")
+    if type(width) is not int or width < 2:
+        raise ValueError("Require width >= 2.")
     mask_n = (1 << width) - 1
     a_mod = a & mask_n
     c_mod = c & mask_n

@@ -2585,7 +2585,10 @@ pub fn capsule_step_binary(
     out: &mut [u8],
     digest_out: &mut [u8; 32],
 ) -> i32 {
-    if input.len() < VLKC_HEADER_LEN || out.len() < input.len() {
+    if input.len() < VLKC_HEADER_LEN
+        || input.len() > (i32::MAX as usize)
+        || out.len() < input.len()
+    {
         return -1;
     }
     if input[0..4] != VLKC_MAGIC || input[4] != VLKC_VERSION {

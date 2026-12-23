@@ -235,8 +235,8 @@ def form_intention_quotient_processor(
     intended_fields: Sequence[str],
 ) -> FormedQuotientProcessor:
     """`INTENT-001`: Project Moore machine onto `intended_fields`, minimize + audit in `O(n^4 |A|)`, and select profile."""
-    if not (1 <= len(states) <= 64) or not (1 <= len(actions) <= 8):
-        raise CompilerRefusedError("INTENT-001 requires |X| in 1..64 and |A| in 1..8.")
+    if len(states) < 1 or len(actions) < 1:
+        raise CompilerRefusedError("INTENT-001 requires |X| >= 1 and |A| >= 1.")
     projected_obs = tuple(
         tuple(obs[f] for f in intended_fields)
         for obs in field_observations
@@ -283,8 +283,8 @@ class ObservationFormedProcessor:
     authenticates probe transcripts via HMAC-SHA256, and synthesizes $f(q)$ from offered `AffinePrimitive`s."""
 
     def __init__(self, modulus: int, hmac_secret: bytes) -> None:
-        if not (3 <= modulus <= 16):
-            raise CompilerRefusedError("ONP-001 requires 3 <= modulus <= 16.")
+        if type(modulus) is not int or modulus < 3:
+            raise CompilerRefusedError("ONP-001 requires modulus >= 3.")
         self.modulus = modulus
         self._secret = bytes(hmac_secret)
         self.probed_inputs: list[int] = []

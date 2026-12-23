@@ -1104,8 +1104,8 @@ class NativeCoreBridge:
         with zero per-window heap allocation on the native Rust path, and matches the pure-Python
         reference fallback bit-for-bit on routes, modalities, law flags, and residuals.
         """
-        if not (1 <= dim <= 1024) or window_size < 1:
-            raise ValueError("Require 1 <= dim <= 1024 and window_size >= 1.")
+        if dim < 1 or window_size < 1:
+            raise ValueError("Require dim >= 1 and window_size >= 1.")
         if (
             fast_state.typecode != "d"
             or slow_state.typecode != "d"
@@ -1621,7 +1621,7 @@ class NativeCoreBridge:
     ) -> tuple[bytearray, array, array]:
         """Batch native Rust two-timescale `ActiveStreamObserver` over `[n_steps, dim]` float64 rows."""
         dim = len(fast_state)
-        if not (1 <= dim <= 4096) or len(slow_state) != dim or len(cfg_state) != 12 or len(meta_state) != 2:
+        if dim < 1 or len(slow_state) != dim or len(cfg_state) != 12 or len(meta_state) != 2:
             raise ValueError("Invalid state buffer dimensions for active_observer_batch_f64.")
         if isinstance(vectors, array) and vectors.typecode == "d":
             flat = vectors
