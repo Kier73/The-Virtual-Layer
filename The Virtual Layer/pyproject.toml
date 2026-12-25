@@ -46,3 +46,6 @@ pythonpath = ["python", "."]
 filterwarnings = [
     "error::SyntaxWarning",
 ]
+
+[tool.ruff]
+src = ["."]

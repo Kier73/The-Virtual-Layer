@@ -18,17 +18,18 @@ Tests:
 from __future__ import annotations
 
 import cmath
-from fractions import Fraction
 import math
 import random
+from fractions import Fraction
 
 import numpy as np
 import pytest
+from vl.gf2_cryptanalysis import berlekamp_massey_gf2, compute_algebraic_immunity
+from vl.sheaf import CellularSheaf, SpanningForestSheaf
 
 from adapters.algosolve_bridge.bqp_obstruction import QSqrt2
 from adapters.algosolve_bridge.stabilizer_rank import (
     CHStabilizerState,
-    Cyclotomic8,
     compile_clifford_t_stabilizer_rank,
     verify_qpg6_magic_identity,
 )
@@ -39,8 +40,6 @@ from adapters.ecosystem_bridge.stage29_frontier_convergence import (
     run_f13_ramsey_schur_symbreak,
     run_f15_10k_agent_sheaf_cohomology,
 )
-from vl.gf2_cryptanalysis import berlekamp_massey_gf2, compute_algebraic_immunity
-from vl.sheaf import CellularSheaf, SpanningForestSheaf
 
 
 def test_eix29_five_repo_convergence_end_to_end():

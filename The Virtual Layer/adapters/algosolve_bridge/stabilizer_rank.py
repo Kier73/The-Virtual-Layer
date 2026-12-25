@@ -25,14 +25,14 @@ Breaks the Stage 28 F3c $2^n$ dense-statevector brickwork wall using:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from fractions import Fraction
 import itertools
 import time
-from typing import Any, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import Any
 
 from adapters.algosolve_bridge.bqp_obstruction import QSqrt2
-
 
 # ============================================================================
 # 1. Exact Cyclotomic Ring Z[zeta_8, 1/sqrt(2)] (omega = e^{i pi/4}, omega^4 = -1)
@@ -50,7 +50,7 @@ class Cyclotomic8:
     k: int = 0
 
     @staticmethod
-    def _reduce(a0: int, a1: int, a2: int, a3: int, k: int) -> "Cyclotomic8":
+    def _reduce(a0: int, a1: int, a2: int, a3: int, k: int) -> Cyclotomic8:
         if a0 == 0 and a1 == 0 and a2 == 0 and a3 == 0:
             return Cyclotomic8(0, 0, 0, 0, 0)
         while k >= 2 and ((a0 | a1 | a2 | a3) & 1) == 0:
@@ -86,15 +86,15 @@ class Cyclotomic8:
         return Cyclotomic8(a0, a1, a2, a3, k)
 
     @classmethod
-    def zero(cls) -> "Cyclotomic8":
+    def zero(cls) -> Cyclotomic8:
         return cls(0, 0, 0, 0, 0)
 
     @classmethod
-    def one(cls) -> "Cyclotomic8":
+    def one(cls) -> Cyclotomic8:
         return cls(1, 0, 0, 0, 0)
 
     @classmethod
-    def omega_pow(cls, p: int, k: int = 0) -> "Cyclotomic8":
+    def omega_pow(cls, p: int, k: int = 0) -> Cyclotomic8:
         """omega^p / (sqrt(2))^k for integer p (mod 8)."""
         p &= 7
         sign = -1 if p >= 4 else 1
@@ -106,12 +106,12 @@ class Cyclotomic8:
     def is_zero(self) -> bool:
         return self.a0 == 0 and self.a1 == 0 and self.a2 == 0 and self.a3 == 0
 
-    def mul_sqrt2(self, power: int = 1) -> "Cyclotomic8":
+    def mul_sqrt2(self, power: int = 1) -> Cyclotomic8:
         if self.is_zero():
             return self
         return Cyclotomic8._reduce(self.a0, self.a1, self.a2, self.a3, self.k - power)
 
-    def __add__(self, other: "Cyclotomic8") -> "Cyclotomic8":
+    def __add__(self, other: Cyclotomic8) -> Cyclotomic8:
         if self.is_zero():
             return other
         if other.is_zero():
@@ -135,13 +135,13 @@ class Cyclotomic8:
             self.a2 + scaled.a2, self.a3 + scaled.a3, self.k,
         )
 
-    def __neg__(self) -> "Cyclotomic8":
+    def __neg__(self) -> Cyclotomic8:
         return Cyclotomic8(-self.a0, -self.a1, -self.a2, -self.a3, self.k)
 
-    def __sub__(self, other: "Cyclotomic8") -> "Cyclotomic8":
+    def __sub__(self, other: Cyclotomic8) -> Cyclotomic8:
         return self + (-other)
 
-    def __mul__(self, other: "Cyclotomic8") -> "Cyclotomic8":
+    def __mul__(self, other: Cyclotomic8) -> Cyclotomic8:
         if self.is_zero() or other.is_zero():
             return Cyclotomic8.zero()
         a0, a1, a2, a3 = self.a0, self.a1, self.a2, self.a3
@@ -199,7 +199,7 @@ class CHStabilizerState:
         self.s: int = 0
         self.omega_phase: int = 0  # mod 8 (global phase omega^{omega_phase})
 
-    def copy(self) -> "CHStabilizerState":
+    def copy(self) -> CHStabilizerState:
         st = CHStabilizerState.__new__(CHStabilizerState)
         st.n = self.n
         st.F = self.F.copy()
@@ -666,7 +666,7 @@ def compile_clifford_t_stabilizer_rank(
     t_count = 0
     for gname, qs in gates:
         if not isinstance(gname, str):
-            raise ValueError(f"Gate name must be a string, got {gname!r}")
+            raise TypeError(f"Gate name must be a string, got {gname!r}")
         gu = gname.upper()
         q_list = tuple(qs)
         for q in q_list:

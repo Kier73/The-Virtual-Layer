@@ -1090,7 +1090,7 @@ def run_f7_large_sheaf_cohomology(workspace_root: Path = WORKSPACE_ROOT) -> dict
         if trial_res.consistent:
             break
     minimal_isolated = list(peeled)
-    for eid in list(peeled):
+    for eid in peeled:
         trial_s = set(minimal_isolated) - {eid}
         t_res = CellularSheaf.scalar_graph(
             verts, [e for e in edges if e[0] not in trial_s]

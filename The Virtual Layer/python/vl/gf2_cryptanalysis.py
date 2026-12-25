@@ -19,10 +19,10 @@ Breaks the dense $O(2^{3n})$ Koopman mixing barrier discovered in Stage 28 F1c:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import itertools
-import math
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from vl.canonical import domain_digest
 
@@ -220,7 +220,7 @@ def compute_algebraic_immunity(
         raise ValueError("max_degree must be a non-negative integer")
     cap = (n_vars + 1) // 2 if max_degree is None else min(max_degree, n_vars)
     per_deg: list[dict[str, Any]] = []
-    for d in range(0, cap + 1):
+    for d in range(cap + 1):
         rep1 = find_gf2_annihilators(n_vars, truth_fn, d, target_value=1, max_annihilators=4, verify=True)
         rep0 = find_gf2_annihilators(n_vars, truth_fn, d, target_value=0, max_annihilators=4, verify=True)
         per_deg.append({

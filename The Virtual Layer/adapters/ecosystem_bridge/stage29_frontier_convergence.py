@@ -32,14 +32,14 @@ barriers (`F11`, `F12`, `F13`, `F15`) at non-toy scales with zero mocks, zero fl
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from fractions import Fraction
 import hashlib
 import json
-from pathlib import Path
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -125,15 +125,19 @@ def run_eix29_five_repo_convergence(
     _ensure_paths(workspace_root)
     from filevisor.runtime import FileVisorRuntime
     from filevisor.writable import LocalFileCASAddressSpace
-    from tempsynth.anf_synthesis import encode_tbool2, synthesize_boolean_anf_source_adaptive
-    from tempsynth.external import WriteCapability, source_address_from_descriptor
-    from tempsynth.writes import write_external_durable
     from intelligent_emulation.boolean_model_adapter import (
         boolean_evidence_to_genome,
         validate_boolean_evidence,
     )
     from intelligent_emulation.genome import compile_genome
     from intelligent_emulation.kernel import EmulatedState, execute_step
+    from tempsynth.anf_synthesis import (
+        encode_tbool2,
+        synthesize_boolean_anf_source_adaptive,
+    )
+    from tempsynth.external import WriteCapability, source_address_from_descriptor
+    from tempsynth.writes import write_external_durable
+
     from adapters.ecosystem_bridge.factored_koopman_bridge import (
         compile_and_verify_factored_koopman,
     )
@@ -339,13 +343,16 @@ def run_f11_gf2_cryptanalysis(
 ) -> dict[str, Any]:
     """F11: Algebraic-immunity annihilators (F1c 12b + 16b filter) & 128b/1024b Berlekamp–Massey -> VLKC 3-way parity."""
     _ensure_paths(workspace_root)
+    from vl.capsule import verify_cross_interpreter_parity
     from vl.gf2_cryptanalysis import (
         berlekamp_massey_gf2,
         compile_bm_to_vlkc_gf2_affine,
         compute_algebraic_immunity,
     )
-    from vl.capsule import verify_cross_interpreter_parity
-    from adapters.ecosystem_bridge.factored_koopman_bridge import run_dual_auditors_on_receipt
+
+    from adapters.ecosystem_bridge.factored_koopman_bridge import (
+        run_dual_auditors_on_receipt,
+    )
 
     def f1c(x: int) -> int:
         return (
