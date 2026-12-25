@@ -8,6 +8,9 @@
 
 use std::slice;
 
+pub mod cdcl_rup;
+pub use cdcl_rup::{vl_cdcl_solve_rup, vl_rup_verify_and_trim};
+
 #[inline]
 fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
     if a_bytes == 0 || b_bytes == 0 {

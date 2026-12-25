@@ -3,6 +3,9 @@
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
+pub mod rup_verify;
+pub use rup_verify::vl_wasm_rup_verify_at;
+
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
