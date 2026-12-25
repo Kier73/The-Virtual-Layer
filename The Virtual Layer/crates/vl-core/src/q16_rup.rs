@@ -52,6 +52,11 @@ pub fn universal_q16_rup_block(
     if a_in.len() != l || a_out.len() != l || clause_lits.len() != cl_total || clause_active.len() != n_clauses {
         return Err(-4);
     }
+    // Enforce Lean-proved overflow-free Q16 unit-interval domain (`VLMath.Phase1Hardening`):
+    // 0 <= a_in[i] <= Q16_ONE and 0 <= conf_in <= Q16_ONE guarantees zero signed i32 wrap-around.
+    if !(0..=Q16_ONE).contains(&conf_in) || a_in.iter().any(|&v| !(0..=Q16_ONE).contains(&v)) {
+        return Err(-5);
+    }
 
     let mut u_acc = vec![0i32; l];
     let mut c_direct: i32 = 0;
@@ -177,5 +182,16 @@ mod tests {
             cur = nxt;
         }
         assert_eq!(c, Q16_ONE);
+
+        // 3. Fail-closed domain guard: out-of-range Q16 inputs MUST return Err(-5) (prevents i32 wrap)
+        let bad_a = [1 << 29, 0, 0, 0];
+        assert_eq!(
+            universal_q16_rup_block(2, 0, &bad_a, 0, &[], &[], &mut nxt),
+            Err(-5)
+        );
+        assert_eq!(
+            universal_q16_rup_block(2, 0, &[0, 0, 0, 0], -1, &[], &[], &mut nxt),
+            Err(-5)
+        );
     }
 }

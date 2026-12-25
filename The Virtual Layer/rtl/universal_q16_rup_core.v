@@ -169,7 +169,9 @@ module universal_q16_rup_core #(
     genvar gj, gi;
     generate
         for (gj = 0; gj < N_CLAUSES; gj = gj + 1) begin : gen_clause
-            q16_clause_unit u_cl (
+            q16_clause_unit #(
+                .N_VARS(N_VARS)
+            ) u_cl (
                 .a_in_flat(a_in_flat),
                 .clause_lits(clause_lits_flat[gj*L +: L]),
                 .active(clause_active[gj]),
@@ -188,7 +190,9 @@ module universal_q16_rup_core #(
                 assign lit_col[gj] = clause_lits_flat[gj*L + gi];
             end
 
-            q16_lit_acc_unit u_acc (
+            q16_lit_acc_unit #(
+                .N_CLAUSES(N_CLAUSES)
+            ) u_acc (
                 .attnA_flat(attnA_flat),
                 .lit_present(lit_col),
                 .clause_active(clause_active),
@@ -204,7 +208,10 @@ module universal_q16_rup_core #(
         end
     endgenerate
 
-    q16_conf_readout_unit u_conf (
+    q16_conf_readout_unit #(
+        .N_VARS(N_VARS),
+        .N_CLAUSES(N_CLAUSES)
+    ) u_conf (
         .conf_in(conf_in),
         .attnB_flat(attnB_flat),
         .a_next_flat(a_out_flat),

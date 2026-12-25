@@ -69,6 +69,18 @@ pub unsafe extern "C" fn vl_wasm_universal_q16_rup_block_at(
     }
 
     let a_in = core::slice::from_raw_parts(a_in_ptr, l);
+    // Enforce Lean-proved overflow-free Q16 unit-interval domain (`VLMath.Phase1Hardening`)
+    if conf_in < 0 || conf_in > Q16_ONE {
+        return -5;
+    }
+    let mut chk = 0;
+    while chk < l {
+        let v = a_in[chk];
+        if v < 0 || v > Q16_ONE {
+            return -5;
+        }
+        chk += 1;
+    }
     let clause_lits = if cl_total == 0 {
         &[]
     } else {

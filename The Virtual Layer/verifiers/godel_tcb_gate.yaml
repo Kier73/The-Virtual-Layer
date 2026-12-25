@@ -1,5 +1,7 @@
-schema: vl.godel-tcb-gate-config.v1
+schema: vl.godel-tcb-gate-config.v2
 lean_toolchain: "leanprover/lean4:v4.36.0"
+lean_toolchain_file: "VL-Math/lean-toolchain"
+lean_toolchain_sha256_lf: "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a"
 permitted_axioms:
   - propext
   - Quot.sound
@@ -16,8 +18,17 @@ frozen_spec_challenges:
     spec_file: "VL-Math/specs/FrozenTargetSpecs.lean"
     spec_sha256: "46f22b30d85247dafb9bb21a86f340974ad4031f677a43a4f06b71c0cc41f000"
     comparator_config: "VL-Math/specs/comparator_q16_rup.json"
+    comparator_config_sha256: "cd61b48e73db7abfc14b3dfd1121a942cbd6ec959d7f78c23b8940a9de939647"
     challenge_module: "FrozenTargetSpecs"
     solution_module: "VLMath.Core.Q16NeuralRUPSoundness"
+    solution_file: "VL-Math/VLMath/Core/Q16NeuralRUPSoundness.lean"
+    frozen_dependency_files:
+      - path: "VL-Math/VLMath/Core/Stage30ComputationSoundness.lean"
+        module: "VLMath.Core.Stage30ComputationSoundness"
+        sha256: "951b94ef5f9bd5ab4ec72e95b2e1523d7e7ff7b71b7bf9de98b47cad3edd98da"
+      - path: "VL-Math/VLMath/Core/Q16NeuralRUPDefs.lean"
+        module: "VLMath.Core.Q16NeuralRUPDefs"
+        sha256: "aad3305f707edfb6b620e6103f0cd17c556a1805a751c5e1e37d4e8242997f42"
     theorem_names:
       - VLMath.Q16NeuralRUP.q16_clause_neuron_exact
       - VLMath.Q16NeuralRUP.q16_clause_neuron_bool
@@ -31,8 +42,14 @@ frozen_spec_challenges:
     spec_file: "VL-Math/specs/FrozenUniversalQ16Specs.lean"
     spec_sha256: "d4e74cda763da48d5071971b6573cf1037e06db12ee3dd1bd7bf1dc0ce950c15"
     comparator_config: "VL-Math/specs/comparator_universal_q16.json"
+    comparator_config_sha256: "1ea4e061ee7c75bf9777b063c8f5cf8b68289bd4f49acce3afcb74698f921ac5"
     challenge_module: "FrozenUniversalQ16Specs"
     solution_module: "VLMath.Core.UniversalQ16TransformerSoundness"
+    solution_file: "VL-Math/VLMath/Core/UniversalQ16TransformerSoundness.lean"
+    frozen_dependency_files:
+      - path: "VL-Math/VLMath/Core/UniversalQ16TransformerDefs.lean"
+        module: "VLMath.Core.UniversalQ16TransformerDefs"
+        sha256: "5c8e6f34d080b25a9447ea2e81d41cc13658c39cd515bda66371973103c9e024"
     theorem_names:
       - VLMath.UniversalQ16.q16Heaviside_mul_eq
       - VLMath.UniversalQ16.q16ClampUnit_mul_eq
@@ -40,14 +57,37 @@ frozen_spec_challenges:
       - VLMath.UniversalQ16.universal_q16_rup_step_sound
       - VLMath.UniversalQ16.universal_q16_refutation_unsat_sound
 
+  - id: phase1_bitvec32_and_blockdiag_hardening
+    spec_file: "VL-Math/specs/FrozenPhase1HardeningSpecs.lean"
+    spec_sha256: "3258d5c61e8afa1114d1e88b507cc4309d800df7e05d16508c06189c192c9a2b"
+    comparator_config: "VL-Math/specs/comparator_phase1_hardening.json"
+    comparator_config_sha256: "b5e88c157d06fa6e67ecb81f72b096d2e0f3ef9dec91d725746dc036ba83735e"
+    challenge_module: "FrozenPhase1HardeningSpecs"
+    solution_module: "VLMath.Core.UniversalQ16BitVec32Soundness"
+    solution_file: "VL-Math/VLMath/Core/UniversalQ16BitVec32Soundness.lean"
+    frozen_dependency_files:
+      - path: "VL-Math/VLMath/Core/UniversalQ16TransformerDefs.lean"
+        module: "VLMath.Core.UniversalQ16TransformerDefs"
+        sha256: "5c8e6f34d080b25a9447ea2e81d41cc13658c39cd515bda66371973103c9e024"
+      - path: "VL-Math/VLMath/Core/UniversalQ16BitVec32Defs.lean"
+        module: "VLMath.Core.UniversalQ16BitVec32Defs"
+        sha256: "27994e72aefa1a22a537086792dd6c333ceb2f2cf1a3425b31fbbb7ea9ded70c"
+    theorem_names:
+      - VLMath.Phase1Hardening.wrapI32_eq_self_of_inI32
+      - VLMath.Phase1Hardening.universal_q16_clause_i32_no_overflow
+      - VLMath.Phase1Hardening.universal_q16_block_i32_no_overflow
+      - VLMath.Phase1Hardening.block_diag_q16_linear_zero_interference
+
 additional_lean_modules:
   - module: "VLMath.Auto.ChronoVLLoopSoundness"
+    source_file: "VL-Math/VLMath/Auto/ChronoVLLoopSoundness.lean"
     theorems:
       - VLMath.Auto.ChronoVLLoop.zStep_conserves_mass
       - VLMath.Auto.ChronoVLLoop.zStep_iter_conserves_mass
       - VLMath.Auto.ChronoVLLoop.zWarp_sound
       - VLMath.Auto.ChronoVLLoop.rol4_conserves_xor_parity
   - module: "VLMath.Auto.TriangularNestedSoundness"
+    source_file: "VL-Math/VLMath/Auto/TriangularNestedSoundness.lean"
     theorems:
       - VLMath.Auto.TriangularNested.innerSum_eq_closed
       - VLMath.Auto.TriangularNested.outerWarp_sound
@@ -55,12 +95,19 @@ additional_lean_modules:
 
 track_a_requirements:
   require_frozen_spec_sha256_match: true
+  require_frozen_dependency_sha256_match: true
   require_zero_sorry_and_whitelist_axioms: true
+  require_wsl_bwrap_lake_comparator_paranoid: true
   require_external_checkers:
-    - con-leche
+    - leanchecker-paranoid
+    - lean4lean
     - nanoda_bin
+    - con-leche
+    - con-ron
   require_zero_float: true
   require_zero_lsb_4way_parity: true
+  require_parametric_rtl_check: true
+  require_chronovl_loop_gate_iverilog_parity: true
   require_real_eg2_min_random_inputs: 10000
   require_yosys_formal_equiv: true
   require_yosys_zero_fp_and_zero_mul: true

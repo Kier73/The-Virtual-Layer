@@ -221,9 +221,11 @@ def run_real_eg2_orthogonal_gtnd_graft_benchmark(
     assert gtnd_engine.effective_weights("q16_neural_rup_orthogonal_lane") == tuple(base_slice)
 
     # Evaluate >= 10,000 random semantic Q16 inputs paired with adversarial random Q16 algorithmic tokens!
+    w_alg = w_ext[d_sem_out:, d_sem_in:]
     rng = np.random.default_rng(seed)
     batch_size = 1000
     max_lsb_err = 0
+    alg_lane_max_lsb_err = 0
     checked = 0
     while checked < n_random_inputs:
         b = min(batch_size, n_random_inputs - checked)
@@ -235,12 +237,17 @@ def run_real_eg2_orthogonal_gtnd_graft_benchmark(
 
         # Pure integer Q16.16 shift-16 matrix products (zero floats!)
         y_base = (x_sem @ w_sem.T) >> 16
+        y_alg_ref = (x_alg @ w_alg.T) >> 16
         y_hyb = (x_hyb @ w_ext.T) >> 16
         y_hyb_sem = y_hyb[:, :d_sem_out]
+        y_hyb_alg = y_hyb[:, d_sem_out:]
 
         diff = int(np.max(np.abs(y_base - y_hyb_sem)))
+        alg_diff = int(np.max(np.abs(y_alg_ref - y_hyb_alg)))
         if diff > max_lsb_err:
             max_lsb_err = diff
+        if alg_diff > alg_lane_max_lsb_err:
+            alg_lane_max_lsb_err = alg_diff
         checked += b
 
     # Simultaneously verify a real PHP(3,2) RUP proof runs cleanly in the orthogonal algorithmic lane
@@ -253,6 +260,7 @@ def run_real_eg2_orthogonal_gtnd_graft_benchmark(
 
     return {
         "alg_dim": d_alg,
+        "alg_lane_max_lsb_err": alg_lane_max_lsb_err,
         "contains_float": False,
         "eg2_projection_shape": [d_sem_out, d_sem_in],
         "eg2_projection_sha256": eg2_tensor_sha,
@@ -264,7 +272,9 @@ def run_real_eg2_orthogonal_gtnd_graft_benchmark(
         "off_diagonal_lower_max": off_diag_lower_max,
         "off_diagonal_upper_max": off_diag_upper_max,
         "orthogonal_rup_proof_verified": bool(ok_rup),
-        "zero_lsb_exact": bool(max_lsb_err == 0 and checked >= 10_000 and ok_rup),
+        "zero_lsb_exact": bool(
+            max_lsb_err == 0 and alg_lane_max_lsb_err == 0 and checked >= 10_000 and ok_rup
+        ),
     }
 
 
@@ -604,17 +614,255 @@ def run_yosys_formal_verification(rtl_script_name: str = "verify_q16_rup.ys") ->
     }
 
 
+def _check_rust_and_wasm_domain_guards(wasm_path: Path = WASM_PATH) -> dict[str, Any]:
+    """Verify both Rust (`vl-core`) and 0-import WASM (`vl_wasm.wasm`) fail-closed (-5) on out-of-range Q16 inputs."""
+    rust_rejected = False
+    try:
+        _run_rust_q16_rup_block(2, 0, [(1 << 29) + 131072, 0, 0, 0], 0, [], [])
+    except RuntimeError as exc:
+        rust_rejected = "-5" in str(exc)
+
+    js_guard = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const mod = new WebAssembly.Module(fs.readFileSync(payload.wasm_path));
+const ex = new WebAssembly.Instance(mod, {}).exports;
+ex.vl_wasm_arena_reset();
+const pA = ex.vl_wasm_arena_alloc(16);
+const pL = ex.vl_wasm_arena_alloc(4);
+const pAct = ex.vl_wasm_arena_alloc(4);
+const pScr = ex.vl_wasm_arena_alloc(16);
+const pOut = ex.vl_wasm_arena_alloc(16);
+const pConf = ex.vl_wasm_arena_alloc(4);
+const m32 = new Int32Array(ex.memory.buffer);
+m32[pA >> 2] = (1 << 29) + 131072;
+const rcA = ex.vl_wasm_universal_q16_rup_block_at(2, 0, pA, 0, pL, pAct, pScr, pOut, pConf);
+m32[pA >> 2] = 0;
+const rcC = ex.vl_wasm_universal_q16_rup_block_at(2, 0, pA, -1, pL, pAct, pScr, pOut, pConf);
+process.stdout.write(JSON.stringify({ rc_a: rcA, rc_c: rcC }));
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_guard],
+        input=json.dumps({"wasm_path": str(wasm_path)}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    w_res = json.loads(proc.stdout)
+    wasm_rejected = int(w_res["rc_a"]) == -5 and int(w_res["rc_c"]) == -5
+    return {
+        "rust_out_of_domain_rejected": bool(rust_rejected),
+        "wasm0_out_of_domain_rejected": bool(wasm_rejected),
+    }
+
+
+def run_parametric_rtl_iverilog_check(n_vars: int = 8, n_clauses: int = 12) -> dict[str, Any]:
+    """Verify parameterized `universal_q16_rup_core #(.N_VARS(8), .N_CLAUSES(12))` bit-exact against Python."""
+    l_dim = 2 * n_vars
+    rtl_path = RTL_DIR / "universal_q16_rup_core.v"
+    # Test clause 11 (beyond default 10): unit clause [+8] (lit index 14) & clause 10: [-8, +7]
+    # Vector 0: empty a_in -> derives +8 (a_out[14]=65536), no conflict
+    # Vector 1: a_in[15]=65536 (-8 true) -> clause 11 directly falsified -> conf_out=65536
+    cl_bits = [0] * (n_clauses * l_dim)
+    act_bits = [0] * n_clauses
+    act_bits[11] = 1
+    cl_bits[11 * l_dim + 14] = 1  # [+8]
+    act_bits[10] = 1
+    cl_bits[10 * l_dim + 15] = 1  # [-8, +7]
+    cl_bits[10 * l_dim + 12] = 1
+
+    vecs = [
+        {"a_in": [0] * l_dim, "conf_in": 0, "clause_lits": cl_bits, "clause_active": act_bits},
+        {"a_in": [0] * 15 + [Q16_SCALE], "conf_in": 0, "clause_lits": cl_bits, "clause_active": act_bits},
+    ]
+    tb_lines = [
+        "`timescale 1ns/1ps",
+        "module tb_param_check;",
+        f"    reg signed [{32 * l_dim - 1}:0] a_in_flat;",
+        "    reg signed [31:0] conf_in;",
+        f"    reg [{n_clauses * l_dim - 1}:0] clause_lits_flat;",
+        f"    reg [{n_clauses - 1}:0] clause_active;",
+        f"    wire signed [{32 * l_dim - 1}:0] a_out_flat;",
+        "    wire signed [31:0] conf_out;",
+        f"    universal_q16_rup_core #(.N_VARS({n_vars}), .N_CLAUSES({n_clauses})) dut (",
+        "        .a_in_flat(a_in_flat), .conf_in(conf_in),",
+        "        .clause_lits_flat(clause_lits_flat), .clause_active(clause_active),",
+        "        .a_out_flat(a_out_flat), .conf_out(conf_out)",
+        "    );",
+        "    integer k;",
+        "    initial begin",
+    ]
+    lits_int = sum((1 << idx) for idx, b in enumerate(cl_bits) if b)
+    act_int = sum((1 << idx) for idx, b in enumerate(act_bits) if b)
+    for v_idx, v in enumerate(vecs):
+        for i, val in enumerate(v["a_in"]):
+            tb_lines.append(f"        a_in_flat[{32 * i} +: 32] = 32'sh{val & 0xFFFFFFFF:08X};")
+        tb_lines.append(f"        conf_in = 32'sh{v['conf_in'] & 0xFFFFFFFF:08X};")
+        tb_lines.append(f"        clause_lits_flat = {n_clauses * l_dim}'h{lits_int:0{(n_clauses * l_dim + 3) // 4}x};")
+        tb_lines.append(f"        clause_active = {n_clauses}'h{act_int:0{(n_clauses + 3) // 4}x};")
+        tb_lines.append("        #10;")
+        tb_lines.append(f'        $write("PVEC {v_idx}:");')
+        tb_lines.append(f"        for (k = 0; k < {l_dim}; k = k + 1) $write(\" %0d\", $signed(a_out_flat[32*k +: 32]));")
+        tb_lines.append('        $display(" | %0d", $signed(conf_out));')
+    tb_lines.append("        $finish;")
+    tb_lines.append("    end")
+    tb_lines.append("endmodule")
+
+    with tempfile.TemporaryDirectory(prefix="vl_param_rtl_") as td:
+        tb_p = Path(td) / "tb_param_check.v"
+        sim_p = Path(td) / "sim_param.vvp"
+        tb_p.write_text("\n".join(tb_lines), encoding="utf-8")
+        cmd = (
+            f"iverilog -g2005 -o '{_win_to_wsl_path(sim_p)}' "
+            f"'{_win_to_wsl_path(rtl_path)}' '{_win_to_wsl_path(tb_p)}' "
+            f"&& vvp '{_win_to_wsl_path(sim_p)}'"
+        )
+        proc = subprocess.run(
+            ["wsl", "-d", "Ubuntu-24.04", "--", "bash", "-lc", cmd],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    rtl_outs: list[tuple[list[int], int]] = []
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^PVEC\s+(\d+):(.+)\|\s*(-?\d+)\s*$", line.strip())
+        if m:
+            rtl_outs.append(([int(x) for x in m.group(2).split()], int(m.group(3))))
+
+    py_net = HardenedUniversalQ16Transformer(max_vars=n_vars)
+    mem = [py_net.encode_clause_token([-8, 7]), py_net.encode_clause_token([8])]
+    max_diff = 0
+    for vec, (ga, gc) in zip(vecs, rtl_outs):
+        nxt = py_net.forward_block(tuple(vec["a_in"] + [Q16_SCALE, vec["conf_in"]]), mem)
+        pa, pc = list(nxt[:l_dim]), int(nxt[l_dim + 1])
+        max_diff = max(max_diff, abs(pc - gc), *(abs(a - b) for a, b in zip(pa, ga)))
+    return {
+        "contains_float": False,
+        "max_lsb_diff": max_diff,
+        "n_clauses": n_clauses,
+        "n_vars": n_vars,
+        "passed": bool(len(rtl_outs) == len(vecs) and max_diff == 0),
+        "vectors_verified": len(vecs),
+    }
+
+
+def run_chronovl_loop_gate_iverilog_check(
+    n_random_vectors: int = 16,
+    seed: int = 2026,
+    gate_verilog_path: Path | None = None,
+) -> dict[str, Any]:
+    """Differential `iverilog`/`vvp` verification of post-synthesis `chronovl_loop_accel_gate.v`
+    against exact Python `zStep` / `rol4` / tropical equations (`VLMath.Auto.ChronoVLLoopSoundness`)."""
+    gate_v = gate_verilog_path or (RTL_DIR / "chronovl_loop_accel_gate.v")
+    rng = random.Random(seed)
+    vecs: list[list[int]] = [
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [10, 100, 7, -50, 0b10110101, 12, 15, 999],
+        [-1, -1000000, 500000, 250000, 0xFF, -500, -490, -(1 << 40)],
+    ]
+    for _ in range(n_random_vectors):
+        vecs.append(
+            [
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(0, 255),
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(-(1 << 40), (1 << 40)),
+                rng.randint(-(1 << 40), (1 << 40)),
+            ]
+        )
+
+    def _u64_hex(val: int) -> str:
+        return f"64'sh{val & 0xFFFFFFFFFFFFFFFF:016X}"
+
+    tb_lines = [
+        "`timescale 1ns/1ps",
+        "module tb_chronovl_loop_gate;",
+        "    reg signed [63:0] r0_in, r1_in, r2_in, r3_in, r5_in, r6_in, r7_in;",
+        "    reg [7:0] r4_in;",
+        "    wire signed [63:0] r0_out, r1_out, r2_out, r3_out, r5_out, r6_out, r7_out;",
+        "    wire [7:0] r4_out;",
+        "    gate dut (",
+        "        .r0_in(r0_in), .r1_in(r1_in), .r2_in(r2_in), .r3_in(r3_in),",
+        "        .r4_in(r4_in), .r5_in(r5_in), .r6_in(r6_in), .r7_in(r7_in),",
+        "        .r0_out(r0_out), .r1_out(r1_out), .r2_out(r2_out), .r3_out(r3_out),",
+        "        .r4_out(r4_out), .r5_out(r5_out), .r6_out(r6_out), .r7_out(r7_out)",
+        "    );",
+        "    initial begin",
+    ]
+    for idx, v in enumerate(vecs):
+        tb_lines.append(
+            f"        r0_in={_u64_hex(v[0])}; r1_in={_u64_hex(v[1])}; r2_in={_u64_hex(v[2])}; "
+            f"r3_in={_u64_hex(v[3])}; r4_in=8'h{v[4] & 0xFF:02X}; "
+            f"r5_in={_u64_hex(v[5])}; r6_in={_u64_hex(v[6])}; r7_in={_u64_hex(v[7])}; #10;"
+        )
+        tb_lines.append(
+            f'        $display("LVEC {idx}: %0d %0d %0d %0d %0d %0d %0d %0d", '
+            "$signed(r0_out), $signed(r1_out), $signed(r2_out), $signed(r3_out), "
+            "r4_out, $signed(r5_out), $signed(r6_out), $signed(r7_out));"
+        )
+    tb_lines.append("        $finish;")
+    tb_lines.append("    end")
+    tb_lines.append("endmodule")
+
+    with tempfile.TemporaryDirectory(prefix="vl_loop_gate_") as td:
+        tb_p = Path(td) / "tb_loop_gate.v"
+        sim_p = Path(td) / "sim_loop.vvp"
+        tb_p.write_text("\n".join(tb_lines), encoding="utf-8")
+        cmd = (
+            f"iverilog -g2005 -o '{_win_to_wsl_path(sim_p)}' "
+            f"'{_win_to_wsl_path(gate_v)}' '{_win_to_wsl_path(tb_p)}' "
+            f"&& vvp '{_win_to_wsl_path(sim_p)}'"
+        )
+        proc = subprocess.run(
+            ["wsl", "-d", "Ubuntu-24.04", "--", "bash", "-lc", cmd],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    sim_outs: list[list[int]] = []
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^LVEC\s+(\d+):(.+)$", line.strip())
+        if m:
+            sim_outs.append([int(tok) for tok in m.group(2).split()])
+
+    max_diff = 0
+    mass_conserved_all = True
+    for v, got in zip(vecs, sim_outs):
+        r0, r1, r2, r3, r4, r5, r6, r7 = v
+        lo, hi = r4 & 0xF, (r4 >> 4) & 0xF
+        exp_r4 = ((((hi >> 1) | (hi << 3)) & 0xF) << 4) | (((lo << 1) | (lo >> 3)) & 0xF)
+        exp = [r0 + 1, r1 + r2, r2 + 1, r3 - r2 - 1, exp_r4, r5 + 4, max(r5 + 5, r6 + 1), r7]
+        max_diff = max(max_diff, *(abs(a - b) for a, b in zip(exp, got)))
+        if (got[1] + got[2] + got[3]) != (r1 + r2 + r3):
+            mass_conserved_all = False
+
+    return {
+        "contains_float": False,
+        "gate_netlist_sha256": hashlib.sha256(gate_v.read_bytes()).hexdigest(),
+        "mass_conserved_all": mass_conserved_all,
+        "max_bit_diff": max_diff,
+        "passed": bool(len(sim_outs) == len(vecs) and max_diff == 0 and mass_conserved_all),
+        "vectors_verified": len(vecs),
+    }
+
+
 def run_4way_zero_lsb_substrate_parity(
     n_random_vectors: int = 32,
     seed: int = 73,
     *,
     run_yosys: bool = False,
+    gate_verilog_path: Path | None = None,
 ) -> dict[str, Any]:
     """Verify exact 0-LSB parity across Python == Rust == 0-import WASM == Post-Synthesis Gate Netlist."""
     n_vars = 6
     n_clauses = 10
     l_dim = 2 * n_vars
-    gate_v = RTL_DIR / "universal_q16_rup_gate.v"
+    gate_v = gate_verilog_path or (RTL_DIR / "universal_q16_rup_gate.v")
 
     yosys_report: dict[str, Any] | None = None
     if run_yosys or not gate_v.is_file():
@@ -732,8 +980,10 @@ def run_4way_zero_lsb_substrate_parity(
         max_diff_py_gate = max(max_diff_py_gate, abs(pc - gc), *(abs(x - y) for x, y in zip(pa, ga)))
 
     max_lsb_all = max(max_diff_py_rust, max_diff_py_wasm, max_diff_py_gate)
+    domain_guards = _check_rust_and_wasm_domain_guards()
     return {
         "contains_float": False,
+        "domain_guards": domain_guards,
         "gate_netlist_bytes": gate_v.stat().st_size,
         "gate_netlist_sha256": hashlib.sha256(gate_v.read_bytes()).hexdigest(),
         "max_lsb_diff_all_4": max_lsb_all,
@@ -746,7 +996,12 @@ def run_4way_zero_lsb_substrate_parity(
         "wasm0_bytes": wasm_bytes,
         "wasm0_imports": wasm_imports,
         "yosys_formal": yosys_report,
-        "zero_lsb_4way_exact": bool(max_lsb_all == 0 and wasm_imports == 0),
+        "zero_lsb_4way_exact": bool(
+            max_lsb_all == 0
+            and wasm_imports == 0
+            and domain_guards["rust_out_of_domain_rejected"]
+            and domain_guards["wasm0_out_of_domain_rejected"]
+        ),
     }
 
 
@@ -760,6 +1015,8 @@ def run_phase1_full_verification(
     eg2 = run_real_eg2_orthogonal_gtnd_graft_benchmark(n_random_inputs=n_eg2_inputs)
     egraph = optimize_q16_rup_via_proof_producing_egraph()
     parity = run_4way_zero_lsb_substrate_parity(run_yosys=run_yosys)
+    param_rtl = run_parametric_rtl_iverilog_check(n_vars=8, n_clauses=12)
+    loop_gate_sim = run_chronovl_loop_gate_iverilog_check()
 
     all_ok = (
         cal["tier1_php32_verified"]
@@ -774,11 +1031,15 @@ def run_phase1_full_verification(
         and eg2["zero_lsb_exact"]
         and egraph["zero_mul_achieved"]
         and parity["zero_lsb_4way_exact"]
+        and param_rtl["passed"]
+        and loop_gate_sim["passed"]
     )
     body: dict[str, Any] = {
+        "chronovl_loop_gate_sim": loop_gate_sim,
         "contains_float": False,
         "egraph_zero_mul_opt": egraph,
         "four_way_silicon_parity": parity,
+        "parametric_rtl_8v_12c": param_rtl,
         "real_eg2_gtnd_graft": eg2,
         "schema": PHASE1_SILICON_SCHEMA,
         "stage0_calibration": cal,
