@@ -17,7 +17,11 @@ for rel in ("The Virtual Layer/python", "The Virtual Layer", "algosolve", "temp-
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from algosolve.combinatorial_symbreak import encode_ramsey_cnf, encode_schur_cnf
+from algosolve.combinatorial_symbreak import (
+    encode_ramsey_cnf,
+    encode_schur_cnf,
+    encode_vdw_cnf,
+)
 from vl.busy_beaver_2adic import (
     GeneralizedCollatzMachine,
     PiecewiseAffineRule,
@@ -30,6 +34,7 @@ from vl.canonical import domain_digest
 from vl.lean_witness_bridge import (
     emit_lean_modular_non_halting_module,
     emit_lean_rup_unsat_module,
+    emit_lean_tree_rup_unsat_module,
     verify_lean_module_live,
 )
 from vl.rup_proof import (
@@ -344,10 +349,53 @@ def test_stage30_dual_zero_import_auditors_rup_and_handwritten_ai_parity() -> No
                 "proof_sha256": hashlib.sha256(bytes(bad_model)).hexdigest(),
             },
         ),
+        ("rup_sat_claims_wasm0", {**s_body, "verifiers_passed": ["wasm0"], "wasm_imports": 0}),
         ("rup_wasm_imports_nonzero", {**u_body, "wasm_imports": 1}),
+        ("rup_problem_id_nel_u0085", {**u_body, "problem_id": "\u0085"}),
+        ("rup_problem_id_bom_ufeff", {**u_body, "problem_id": "\ufeff"}),
+        (
+            "rup_mismatched_lean_mod_thm",
+            {
+                **u_body,
+                "lean_soundness": {
+                    **u_body["lean_soundness"],
+                    "module": "VLMath.Core.Stage30ComputationSoundness",
+                    "theorem": "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound",
+                },
+            },
+        ),
+        (
+            "rup_refused_garbage_model",
+            {
+                **u_body,
+                "core_formula_clauses": 0,
+                "inline_witness": {**u_body["inline_witness"], "model": "garbage", "proof_clauses": None},
+                "status": "REFUSED_INVALID_PROOF",
+                "verifiers_passed": [],
+            },
+        ),
     ):
         forged = {**fb, "receipt_digest": domain_digest(RUP_CERTIFICATE_SCHEMA, fb)}
         _assert_dual_audit_refuses_raw(json.dumps(forged, sort_keys=True), lbl)
+
+    # Sparse max-i32 n_vars (2^31-1) inline replay MUST verify fast in BOTH Python & Node.js (0 OOM/overflow)
+    hi_f = [[0x7FFF_FFFF], [-0x7FFF_FFFF]]
+    hi_p: list[list[int]] = [[]]
+    hi_body = {
+        **u_body,
+        "core_formula_clauses": 2,
+        "formula_sha256": stream_sha256(encode_clauses_to_stream(0x7FFF_FFFF, hi_f)),
+        "inline_witness": {"formula_clauses": hi_f, "model": None, "proof_clauses": hi_p},
+        "n_clauses": 2,
+        "n_vars": 0x7FFF_FFFF,
+        "problem_id": "sparse_i32_max_inline",
+        "proof_sha256": stream_sha256(encode_clauses_to_stream(0x7FFF_FFFF, hi_p)),
+        "raw_proof_steps": 1,
+        "trimmed_proof_steps": 1,
+    }
+    hi_rec = {**hi_body, "receipt_digest": domain_digest(RUP_CERTIFICATE_SCHEMA, hi_body)}
+    py_hi, js_hi = _dual_audit_cli(hi_rec)
+    assert py_hi["status"] == "PASS" and py_hi == js_hi
 
     # Raw float token injection (-0 / 0.0) in canonical-metadata-v1 receipt MUST be refused by BOTH!
     raw_neg0 = json.dumps(rec_unsat_ext, sort_keys=True).replace('"wasm_imports": 0', '"wasm_imports": -0', 1)
@@ -361,8 +409,18 @@ def test_stage30_dual_zero_import_auditors_rup_and_handwritten_ai_parity() -> No
     py_h, js_h = _dual_audit_cli(hw_rec)
     assert py_h["status"] == "PASS" and py_h["q16_transitions_replayed"] == 12 and py_h == js_h
 
-    # Adversarial handwritten AI forgeries WITH recomputed artifact_digest & receipt_digest MUST fail BOTH!
+    # Valid REFUSED_HANDWRITTEN_AI when RTL check fails MUST pass BOTH
     h_body = {k: v for k, v in hw_rec.items() if k != "receipt_digest"}
+    hw_ref_body = {
+        **h_body,
+        "status": "REFUSED_HANDWRITTEN_AI",
+        "verilog_rtl": {**h_body["verilog_rtl"], "iverilog_0_lsb_exact": False},
+    }
+    hw_ref_rec = {**hw_ref_body, "receipt_digest": domain_digest(HANDWRITTEN_AI_RECEIPT_SCHEMA, hw_ref_body)}
+    py_hr, js_hr = _dual_audit_cli(hw_ref_rec)
+    assert py_hr["status"] == "PASS" and py_hr["verdict"] == "REFUSED_HANDWRITTEN_AI" and py_hr == js_hr
+
+    # Adversarial handwritten AI forgeries WITH recomputed artifact_digest & receipt_digest MUST fail BOTH!
     non_min_aut = {**h_body["automaton"], "distinguishing_suffixes": [[]]}
     non_min_art_dg = domain_digest(
         "tempsynth.handwritten-q16-automaton.v1",
@@ -372,7 +430,28 @@ def test_stage30_dual_zero_import_auditors_rup_and_handwritten_ai_parity() -> No
             "schema": "tempsynth.handwritten-q16-automaton.v1",
         },
     )
+    bad_pref_aut = {**h_body["automaton"], "state_prefixes": [[], [], [], []]}
+    bad_pref_art_dg = domain_digest(
+        "tempsynth.handwritten-q16-automaton.v1",
+        {
+            "automaton": bad_pref_aut,
+            "network_digest": h_body["network_digest"],
+            "schema": "tempsynth.handwritten-q16-automaton.v1",
+        },
+    )
+    fake_net_dg = "0" * 64
+    fake_net_art_dg = domain_digest(
+        "tempsynth.handwritten-q16-automaton.v1",
+        {
+            "automaton": h_body["automaton"],
+            "network_digest": fake_net_dg,
+            "schema": "tempsynth.handwritten-q16-automaton.v1",
+        },
+    )
     for lbl, fb in (
+        ("hw_refused_on_verified", {**h_body, "status": "REFUSED_HANDWRITTEN_AI"}),
+        ("hw_forged_network_digest", {**h_body, "network_digest": fake_net_dg, "handwritten_artifact_digest": fake_net_art_dg}),
+        ("hw_forged_state_prefixes", {**h_body, "automaton": bad_pref_aut, "handwritten_artifact_digest": bad_pref_art_dg}),
         ("hw_non_minimal_aut", {**h_body, "automaton": non_min_aut, "handwritten_artifact_digest": non_min_art_dg}),
         ("hw_wrong_nnz", {**h_body, "network_nonzero_weights": h_body["network_nonzero_weights"] - 1}),
         (
@@ -390,6 +469,7 @@ def test_stage30_dual_zero_import_auditors_rup_and_handwritten_ai_parity() -> No
             {**h_body, "drift_adaptation": {**h_body["drift_adaptation"], "v2_actual_obs": [1, 0]}},
         ),
         ("hw_rtl_unverified", {**h_body, "verilog_rtl": {**h_body["verilog_rtl"], "iverilog_0_lsb_exact": False}}),
+        ("hw_rtl_module_nel_u0085", {**h_body, "verilog_rtl": {**h_body["verilog_rtl"], "module_name": "\u0085"}}),
     ):
         forged = {**fb, "receipt_digest": domain_digest(HANDWRITTEN_AI_RECEIPT_SCHEMA, fb)}
         _assert_dual_audit_refuses_raw(json.dumps(forged, sort_keys=True), lbl)
@@ -422,15 +502,53 @@ def test_stage30_live_witness_to_lean4_kernel_bridge() -> None:
         {"propext", "Classical.choice", "Quot.sound"}
     )
 
+    # 1b. Larger RUP core via O(log N) ClauseTree/StepTree checker: Van der Waerden W(2;3,5)=22 (163 cls, 105 steps)
+    nv_vdw, cls_vdw, meta_vdw = encode_vdw_cnf(22, 3, 5)
+    cert_vdw = solve_and_certify_cnf_3way(
+        nv_vdw,
+        cls_vdw,
+        raw_clause_count=meta_vdw["raw_clause_count"],
+        include_wasm=False,
+        return_trimmed_clauses=True,
+    )
+    lean_vdw_src, vdw_meta = emit_lean_tree_rup_unsat_module(
+        "live_vdw_2_3_5_22_unsat",
+        nv_vdw,
+        cls_vdw,
+        cert_vdw["trimmed_clauses"],
+        namespace="VLMath.LiveTest",
+    )
+    vdw_chk = verify_lean_module_live(lean_vdw_src, expected_theorems=[vdw_meta["full_theorem_name"]])
+    assert vdw_chk["verified"] is True, vdw_chk
+    assert vdw_chk["disallowed_axioms"] == {}
+
+    # 1c. Edge cases: tautological intermediate proof clause, duplicate literals, L0-2WL promotion
+    lean_edge_src, edge_meta = emit_lean_rup_unsat_module(
+        "live_edge_taut_dup_l0",
+        5,
+        [[-1, -1], [-2], [1, 3, 4], [1, 3, -4], [2, -3, 5], [2, -3, -5]],
+        [[4, -4], [1, 1, 3], []],
+        namespace="VLMath.LiveTest",
+        mode="list",
+    )
+    edge_chk = verify_lean_module_live(lean_edge_src, expected_theorems=[edge_meta["full_theorem_name"]])
+    assert edge_chk["verified"] is True, edge_chk
+
     # Also dual-audit the Lean-verified `vl.rup-certificate.v1` receipt (with "lean4" in verifiers_passed!)
     rec_s3_lean = build_rup_certificate_receipt(
-        "S_3_14_UNSAT_LEAN4", nv_s3, cls_s3, cert_s3, inline_witness=True, lean_verified=True
+        "S_3_14_UNSAT_LEAN4",
+        nv_s3,
+        cls_s3,
+        cert_s3,
+        inline_witness=True,
+        lean_verified=True,
+        lean_tree_mode=True,
     )
     py_l, js_l = _dual_audit_cli(rec_s3_lean)
     assert py_l["status"] == "PASS" and py_l == js_l
 
-    # Adversarial RUP Lean tamper: valid Lean syntax with corrupted hint literal inside `_steps`
-    # AND a forged empty-clause proof on a SAT CNF -> Lean 4.36.0 kernel `rfl` MUST reject both!
+    # Adversarial RUP Lean tamper: valid Lean syntax with corrupted hint literal inside `_steps`,
+    # forged empty-clause proof on a SAT CNF, AND custom-axiom spoofing without `#print axioms`!
     steps_marker = "def live_schur_s3_n14_unsat_steps"
     head, tail = lean_rup_src.split(steps_marker, 1)
     assert "false⟩" in tail
@@ -449,6 +567,15 @@ def test_stage30_live_witness_to_lean4_kernel_bridge() -> None:
     )
     bad_sat_chk = verify_lean_module_live(forged_sat_lean)
     assert bad_sat_chk["verified"] is False and bad_sat_chk["returncode"] != 0
+
+    evil_axiom_lean = (
+        "import VLMath.Core.Stage30WitnessBridge\n"
+        "open VLMath.Stage30ComputationSoundness\n"
+        "axiom evil_false : False\n"
+        "theorem spoofed : ¬ Satisfiable [[⟨0, true⟩]] := False.elim evil_false\n"
+    )
+    evil_chk = verify_lean_module_live(evil_axiom_lean)
+    assert evil_chk["verified"] is False and "axiom_declaration_forbidden" in evil_chk["source_violations"]
 
     # 2. Modular closed-invariant non-halting certificate with delayed entry (`entry_step = 2`) -> Lean 4.36.0
     m_delayed = GeneralizedCollatzMachine(

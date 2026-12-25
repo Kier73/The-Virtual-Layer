@@ -5075,14 +5075,31 @@ def _sha256_dimacs_stream_py(n_vars: int, clauses: Sequence[Any], label: str) ->
     return h.hexdigest()
 
 
-def _normalize_rup_clause_py(raw_lits: Sequence[int], n_vars: int) -> list[int] | None:
+_STAGE30_ASCII_NONEMPTY_RE = re.compile(r"\A[\x20-\x7e]*[\x21-\x7e][\x20-\x7e]*\Z")
+_STAGE30_VERILOG_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_$]{0,255}\Z")
+_STAGE30_VALID_RUP_LEAN_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("VLMath.Core.Stage30ComputationSoundness", "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound"),
+        ("VLMath.Core.Stage30WitnessBridge", "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound"),
+        ("VLMath.Core.Stage30WitnessBridge", "VLMath.Stage30WitnessBridge.checkTreeRUP_unsat_sound"),
+    }
+)
+
+
+def _normalize_rup_clause_compact_py(
+    raw_lits: Sequence[int], n_vars: int, var_map: dict[int, int]
+) -> list[int] | None:
     if not raw_lits:
         return []
     enc: list[int] = []
     for d in raw_lits:
         if type(d) is not int or d == 0 or abs(d) > n_vars:
             raise AuditError(f"Invalid RUP literal {d!r} for n_vars={n_vars}.")
-        v = abs(d) - 1
+        av = abs(d)
+        v = var_map.get(av)
+        if v is None:
+            v = len(var_map)
+            var_map[av] = v
         enc.append((v << 1) | (1 if d < 0 else 0))
     enc = sorted(set(enc))
     for i in range(len(enc) - 1):
@@ -5096,11 +5113,21 @@ def _verify_rup_standalone_py(
     formula_clauses: Sequence[Sequence[int]],
     proof_clauses: Sequence[Sequence[int]],
 ) -> tuple[bool, str]:
-    """Zero-import standalone 2-watched-literal RUP verifier with full L0-2WL watch invariant."""
+    """Zero-import standalone 2-watched-literal RUP verifier with L0-2WL watch invariant
+    and O(total_literals) compact variable remapping (immune to sparse huge-n_vars DoS).
+    """
     if not proof_clauses:
         return False, "empty_proof"
-    assigns = [-1] * n_vars
-    watches: list[list[int]] = [[] for _ in range(2 * n_vars)]
+    var_map: dict[int, int] = {}
+    norm_formula: list[list[int] | None] = [
+        _normalize_rup_clause_compact_py(raw, n_vars, var_map) for raw in formula_clauses
+    ]
+    norm_proof: list[list[int] | None] = [
+        _normalize_rup_clause_compact_py(raw, n_vars, var_map) for raw in proof_clauses
+    ]
+    n_active = len(var_map)
+    assigns = [-1] * n_active
+    watches: list[list[int]] = [[] for _ in range(2 * n_active)]
     clauses_db: list[list[int]] = []
     trail: list[int] = []
 
@@ -5160,8 +5187,7 @@ def _verify_rup_standalone_py(
         return False
 
     base_unsat = False
-    for raw in formula_clauses:
-        lits = _normalize_rup_clause_py(raw, n_vars)
+    for lits in norm_formula:
         if lits is None:
             continue
         cid = len(clauses_db)
@@ -5187,10 +5213,9 @@ def _verify_rup_standalone_py(
     base_len = len(trail)
 
     derived_empty = False
-    n_steps = len(proof_clauses)
-    for idx, raw in enumerate(proof_clauses):
+    n_steps = len(norm_proof)
+    for idx, lits in enumerate(norm_proof):
         is_last = idx + 1 == n_steps
-        lits = _normalize_rup_clause_py(raw, n_vars)
         if lits is None:
             if is_last:
                 return False, "missing_empty_clause"
@@ -5284,8 +5309,8 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if bundle["contains_float"] is not False:
         raise AuditError("RupCertificateReceipt must declare contains_float=false.")
     problem_id = bundle["problem_id"]
-    if type(problem_id) is not str or not problem_id.strip():
-        raise AuditError("RupCertificateReceipt problem_id must be a non-empty string.")
+    if type(problem_id) is not str or len(problem_id) > 256 or _STAGE30_ASCII_NONEMPTY_RE.fullmatch(problem_id) is None:
+        raise AuditError("RupCertificateReceipt problem_id must be a non-empty printable ASCII string (<=256 chars).")
     verdict = bundle["status"]
     if verdict not in ("CERTIFIED_UNSAT_RUP", "CERTIFIED_SAT_MODEL", "REFUSED_INVALID_PROOF"):
         raise AuditError(f"RupCertificateReceipt invalid status {verdict!r}.")
@@ -5320,15 +5345,12 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }:
         raise AuditError("RupCertificateReceipt invalid lean_soundness.")
     _require_sha256_hex(ls["lean_file_sha256"], "lean_file_sha256")
-    if ls["module"] not in ("VLMath.Core.Stage30ComputationSoundness", "VLMath.Core.Stage30WitnessBridge"):
-        raise AuditError("RupCertificateReceipt invalid lean_soundness.module.")
-    if ls["theorem"] not in (
-        "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
-        "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound",
-    ):
-        raise AuditError("RupCertificateReceipt invalid lean_soundness.theorem.")
+    if (ls["module"], ls["theorem"]) not in _STAGE30_VALID_RUP_LEAN_PAIRS:
+        raise AuditError("RupCertificateReceipt invalid (lean_soundness.module, theorem) pair.")
     if type(ls["zero_sorry_verified"]) is not bool:
         raise AuditError("RupCertificateReceipt zero_sorry_verified must be bool.")
+    if "lean4" in vp and (ls["module"] != "VLMath.Core.Stage30WitnessBridge" or ls["zero_sorry_verified"] is not True):
+        raise AuditError("RupCertificateReceipt lean4 verifier requires Stage30WitnessBridge + zero_sorry_verified.")
 
     iw = bundle["inline_witness"]
     inline_replayed = False
@@ -5360,8 +5382,13 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         elif verdict == "CERTIFIED_SAT_MODEL":
             if iw["proof_clauses"] is not None or raw_steps != 0 or trim_steps != 0 or core_cls != 0:
                 raise AuditError("CERTIFIED_SAT_MODEL must have proof_clauses=null and zero RUP counts.")
-            if not vp:
-                raise AuditError("CERTIFIED_SAT_MODEL requires at least one verifier.")
+            if (
+                not vp
+                or any(v not in ("python", "rust") for v in vp)
+                or wasm_imp != -1
+                or ls["zero_sorry_verified"] is not True
+            ):
+                raise AuditError("CERTIFIED_SAT_MODEL requires python/rust verifiers, wasm_imports=-1, zero_sorry.")
             model = iw["model"]
             if not isinstance(model, list) or len(model) != n_vars or not all(type(b) is int and b in (0, 1) for b in model):
                 raise AuditError("CERTIFIED_SAT_MODEL invalid inline model.")
@@ -5373,18 +5400,38 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
                     raise AuditError(f"CERTIFIED_SAT_MODEL model falsifies clause {c_idx}.")
             inline_replayed = True
         else:
-            if vp:
-                raise AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed.")
-            if iw["proof_clauses"] is not None:
+            if vp or core_cls != 0 or trim_steps > raw_steps:
+                raise AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed, core=0, trim<=raw.")
+            has_proof = iw["proof_clauses"] is not None
+            has_model = iw["model"] is not None
+            if has_proof == has_model:
+                raise AuditError("REFUSED_INVALID_PROOF INLINE_WITNESS requires exclusively proof_clauses or model.")
+            if has_proof:
                 p_cls = iw["proof_clauses"]
-                if not isinstance(p_cls, list):
-                    raise AuditError("REFUSED_INVALID_PROOF proof_clauses must be list or null.")
+                if not isinstance(p_cls, list) or len(p_cls) != trim_steps:
+                    raise AuditError("REFUSED_INVALID_PROOF proof_clauses must be list matching trimmed_proof_steps.")
                 calc_p_sha = _sha256_dimacs_stream_py(n_vars, p_cls, "proof_clauses")
                 if calc_p_sha != proof_sha:
                     raise AuditError("REFUSED_INVALID_PROOF inline proof_clauses SHA-256 mismatch.")
                 ok_rup, _ = _verify_rup_standalone_py(n_vars, f_cls, p_cls)
                 if ok_rup:
                     raise AuditError("REFUSED_INVALID_PROOF falsely refuses a valid RUP proof.")
+                inline_replayed = True
+            else:
+                if raw_steps != 0 or trim_steps != 0:
+                    raise AuditError("REFUSED_INVALID_PROOF model refusal requires zero RUP counts.")
+                model = iw["model"]
+                if not isinstance(model, list) or len(model) != n_vars or not all(type(b) is int and b in (0, 1) for b in model):
+                    raise AuditError("REFUSED_INVALID_PROOF invalid inline model.")
+                calc_m_sha = hashlib.sha256(bytes(model)).hexdigest()
+                if calc_m_sha != proof_sha:
+                    raise AuditError("REFUSED_INVALID_PROOF inline model SHA-256 mismatch.")
+                all_sat = all(
+                    any((lit > 0 and model[lit - 1] == 1) or (lit < 0 and model[-lit - 1] == 0) for lit in cl)
+                    for cl in f_cls
+                )
+                if all_sat:
+                    raise AuditError("REFUSED_INVALID_PROOF falsely refuses a valid SAT model.")
                 inline_replayed = True
     else:
         if iw is not None:
@@ -5401,10 +5448,18 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 raise AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_UNSAT_RUP contradicts multi-substrate invariants.")
         elif verdict == "CERTIFIED_SAT_MODEL":
-            if raw_steps != 0 or trim_steps != 0 or core_cls != 0 or not vp:
+            if (
+                raw_steps != 0
+                or trim_steps != 0
+                or core_cls != 0
+                or not vp
+                or any(v not in ("python", "rust") for v in vp)
+                or wasm_imp != -1
+                or ls["zero_sorry_verified"] is not True
+            ):
                 raise AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_SAT_MODEL contradicts SAT invariants.")
-        elif vp:
-            raise AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed.")
+        elif vp or core_cls != 0 or trim_steps > raw_steps:
+            raise AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed, core=0, trim<=raw.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
@@ -5423,15 +5478,65 @@ def audit_rup_certificate_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reconstruct_handwritten_q16_manifest_py(
+    network_name: str,
+    n_states: int,
+    n_act: int,
+    obs_dim: int,
+    obs_rows: Sequence[Sequence[int]],
+    tr_rows: Sequence[Sequence[int]],
+) -> dict[str, Any]:
+    """Deterministically reconstruct the canonical `tempsynth.q16-network.v1` sparse 2-layer manifest."""
+    q16_scale = 65536
+    l1_conns = [[[q, q16_scale], [n_states + a, q16_scale]] for q in range(n_states) for a in range(n_act)]
+    l1_biases = [-q16_scale] * (n_states * n_act)
+    state_rows: list[list[list[int]]] = [[] for _ in range(n_states)]
+    obs_out_rows: list[list[list[int]]] = [[] for _ in range(obs_dim)]
+    for q in range(n_states):
+        for a in range(n_act):
+            h_idx = q * n_act + a
+            nxt_q = tr_rows[q][a]
+            state_rows[nxt_q].append([h_idx, q16_scale])
+            for d_i, val in enumerate(obs_rows[nxt_q]):
+                if val != 0:
+                    obs_out_rows[d_i].append([h_idx, val * q16_scale])
+    return {
+        "contains_float": False,
+        "input_size": n_states + n_act,
+        "layers": [
+            {
+                "activation": "relu",
+                "biases": l1_biases,
+                "connections": l1_conns,
+                "input_size": n_states + n_act,
+                "kind": "sparse_q16",
+            },
+            {
+                "activation": "linear",
+                "biases": [0] * (n_states + obs_dim),
+                "connections": state_rows + obs_out_rows,
+                "input_size": n_states * n_act,
+                "kind": "sparse_q16",
+            },
+        ],
+        "name": network_name,
+        "scale": q16_scale,
+        "schema": "tempsynth.q16-network.v1",
+    }
+
+
 def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     """Audit Stage 30 `vl.handwritten-ai.v1` (#39): zero-SGD handwritten Q16/vDNA/Verilog AI receipt.
 
     Replays from first principles with zero imports:
-    1. Automaton schema & Moore minimality over `distinguishing_suffixes`.
-    2. Exact zero-SGD 2-layer Q16.16 ReLU bilinear network reconstruction, exact `nnz` weight count,
-       and exhaustive 0-LSB forward-pass replay across all `|Q| * |Sigma|` transitions.
+    1. Automaton schema, `state_prefixes` reachability (`delta*(q0, p_q) == q`), & Moore minimality.
+    2. Exact zero-SGD 2-layer Q16.16 ReLU bilinear network reconstruction, `nnz` count,
+       cryptographic `tempsynth.q16-network.v1` `network_digest` binding, and exhaustive 0-LSB
+       forward-pass replay across all `|Q| * |Sigma|` transitions.
     3. Nested `tempsynth.handwritten-q16-automaton.v1` cross-repo artifact digest binding.
     4. Exact replay of `drift_witness` from `initial_state` confirming `v2_actual_obs != v1_predicted_obs`.
+    5. Exact verdict partition: `VERIFIED_HANDWRITTEN_SILICON_AI` iff all invariants pass,
+       `REFUSED_HANDWRITTEN_AI` iff at least one invariant fails.
     """
     if not isinstance(bundle, Mapping):
         raise AuditError("HandwrittenAiReceipt must be a JSON object.")
@@ -5443,6 +5548,7 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "lean_soundness",
         "network_digest",
         "network_input_size",
+        "network_name",
         "network_nonzero_weights",
         "network_output_size",
         "receipt_digest",
@@ -5464,6 +5570,9 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
     net_dg = _require_sha256_hex(bundle["network_digest"], "network_digest")
     art_dg = _require_sha256_hex(bundle["handwritten_artifact_digest"], "handwritten_artifact_digest")
+    net_name = bundle["network_name"]
+    if type(net_name) is not str or len(net_name) > 256 or _STAGE30_ASCII_NONEMPTY_RE.fullmatch(net_name) is None:
+        raise AuditError("HandwrittenAiReceipt network_name must be a non-empty printable ASCII string (<=256 chars).")
     net_in = _req_stage11_int(bundle["network_input_size"], "network_input_size", lo=2)
     net_out = _req_stage11_int(bundle["network_output_size"], "network_output_size", lo=2)
     net_nnz = _req_stage11_int(bundle["network_nonzero_weights"], "network_nonzero_weights", lo=1)
@@ -5535,14 +5644,20 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
             st = tr_rows[st][act_idx_map[a]]
         return st, obs_rows[st]
 
-    # 1. Verify Moore minimality from first principles
+    # 1. Verify state_prefixes reachability (`delta*(q0, p_q) == q`) & Moore minimality
+    for q in range(n_states):
+        reached_q, _ = _run_aut(init_st, st_prefs[q])
+        if reached_q != q:
+            raise AuditError(
+                f"HandwrittenAiReceipt state_prefixes[{q}] reaches state {reached_q}, expected {q}."
+            )
     sigs: set[tuple[tuple[int, ...], ...]] = set()
     for q in range(n_states):
         sig = tuple(tuple(_run_aut(q, suf)[1]) for suf in dist_sufs)
         sigs.add(sig)
     automaton_minimal = len(sigs) == n_states
 
-    # 2. Reconstruct & exhaustively replay exact zero-SGD Q16.16 ReLU circuit
+    # 2. Reconstruct & cryptographically verify exact zero-SGD Q16.16 ReLU circuit + 0-LSB replay
     if net_in != n_states + n_act or net_out != n_states + obs_dim:
         raise AuditError("HandwrittenAiReceipt network_input_size/network_output_size mismatch.")
     q16_scale = 65536
@@ -5554,12 +5669,16 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if net_nnz != exp_nnz:
         raise AuditError(f"HandwrittenAiReceipt network_nonzero_weights {net_nnz} != analytic {exp_nnz}.")
 
+    net_manifest = _reconstruct_handwritten_q16_manifest_py(net_name, n_states, n_act, obs_dim, obs_rows, tr_rows)
+    exp_net_dg = domain_digest("tempsynth.q16-network.v1", net_manifest)
+    if net_dg != exp_net_dg:
+        raise AuditError("HandwrittenAiReceipt network_digest mismatch against analytic Q16Network manifest.")
+
     for q in range(n_states):
         for a in range(n_act):
             z = [q16_scale if i == q else 0 for i in range(n_states)] + [
                 q16_scale if j == a else 0 for j in range(n_act)
             ]
-            # Layer 1: bilinear ReLU conjunctions h_{(s, b)} = max(0, z_s + z_{N+b} - Q)
             h_vec = [
                 max(0, z[s] + z[n_states + b] - q16_scale)
                 for s in range(n_states)
@@ -5668,8 +5787,8 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "zero_float_audit_pass",
     }:
         raise AuditError("HandwrittenAiReceipt invalid verilog_rtl.")
-    if type(vr["module_name"]) is not str or not vr["module_name"].strip():
-        raise AuditError("HandwrittenAiReceipt verilog_rtl.module_name invalid.")
+    if type(vr["module_name"]) is not str or _STAGE30_VERILOG_IDENT_RE.fullmatch(vr["module_name"]) is None:
+        raise AuditError("HandwrittenAiReceipt verilog_rtl.module_name must be a valid Verilog-2001 identifier.")
     _req_stage11_int(vr["verilog_bytes"], "verilog_bytes", lo=64)
     _require_sha256_hex(vr["verilog_sha256"], "verilog_sha256")
     for bf in ("iverilog_0_lsb_exact", "iverilog_simulated", "zero_float_audit_pass"):
@@ -5692,25 +5811,29 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if type(ls["zero_sorry_verified"]) is not bool:
         raise AuditError("HandwrittenAiReceipt zero_sorry_verified must be bool.")
 
-    if verdict == "VERIFIED_HANDWRITTEN_SILICON_AI" and (
-        not automaton_minimal
-        or len(dw) < 1
-        or v1_obs == v2_obs
-        or da["monotone_suffix_retention"] is not True
-        or v2_suf < v1_suf
-        or v1_sc < 1
-        or vm["agrees_with_active_lstar"] is not True
-        or vm_cc != n_states
-        or vm_rounds > max(0, n_states - 1)
-        or vm["witness_moore_bounded"] is not True
-        or vd["all_transitions_exact"] is not True
-        or vd_ver != n_states * n_act
-        or vr["zero_float_audit_pass"] is not True
-        or vr["iverilog_simulated"] is not True
-        or vr["iverilog_0_lsb_exact"] is not True
-        or ls["zero_sorry_verified"] is not True
-    ):
-        raise AuditError("VERIFIED_HANDWRITTEN_SILICON_AI contradicts Stage 30 handwritten silicon invariants.")
+    all_verified = (
+        automaton_minimal
+        and len(dw) >= 1
+        and v1_obs != v2_obs
+        and da["monotone_suffix_retention"] is True
+        and v2_suf >= v1_suf
+        and v1_sc >= 1
+        and vm["agrees_with_active_lstar"] is True
+        and vm_cc == n_states
+        and vm_rounds <= max(0, n_states - 1)
+        and vm["witness_moore_bounded"] is True
+        and vd["all_transitions_exact"] is True
+        and vd_ver == n_states * n_act
+        and vr["zero_float_audit_pass"] is True
+        and vr["iverilog_simulated"] is True
+        and vr["iverilog_0_lsb_exact"] is True
+        and ls["zero_sorry_verified"] is True
+    )
+    if verdict == "VERIFIED_HANDWRITTEN_SILICON_AI":
+        if not all_verified:
+            raise AuditError("VERIFIED_HANDWRITTEN_SILICON_AI contradicts Stage 30 handwritten silicon invariants.")
+    elif all_verified:
+        raise AuditError("REFUSED_HANDWRITTEN_AI falsely refuses a fully verified Stage 30 handwritten AI receipt.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
@@ -7390,8 +7513,8 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         },
         "lean_soundness": {
             "lean_file_sha256": zero64,
-            "module": "VLMath.Core.Stage30ComputationSoundness",
-            "theorem": "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+            "module": "VLMath.Core.Stage30WitnessBridge",
+            "theorem": "VLMath.Stage30WitnessBridge.checkTreeRUP_unsat_sound",
             "zero_sorry_verified": True,
         },
         "n_clauses": 6,
@@ -7408,6 +7531,25 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     }
     rup_ok = {**rup_body, "receipt_digest": domain_digest("vl.rup-certificate.v1", rup_body)}
     assert audit_rup_certificate_receipt(rup_ok)["status"] == "PASS"
+    stage30_checks += 1
+
+    # Sparse max-i32 n_vars (2^31-1) inline replay MUST verify in O(|clauses|) without OOM/overflow
+    rup_hi_f = [[0x7FFF_FFFF], [-0x7FFF_FFFF]]
+    rup_hi_p: list[list[int]] = [[]]
+    rup_hi_body: dict[str, Any] = {
+        **rup_body,
+        "core_formula_clauses": 2,
+        "formula_sha256": _sha256_dimacs_stream_py(0x7FFF_FFFF, rup_hi_f, "selftest_hi_f"),
+        "inline_witness": {"formula_clauses": rup_hi_f, "model": None, "proof_clauses": rup_hi_p},
+        "n_clauses": 2,
+        "n_vars": 0x7FFF_FFFF,
+        "problem_id": "selftest_sparse_i32max_unsat",
+        "proof_sha256": _sha256_dimacs_stream_py(0x7FFF_FFFF, rup_hi_p, "selftest_hi_p"),
+        "raw_proof_steps": 1,
+        "trimmed_proof_steps": 1,
+    }
+    rup_hi_ok = {**rup_hi_body, "receipt_digest": domain_digest("vl.rup-certificate.v1", rup_hi_body)}
+    assert audit_rup_certificate_receipt(rup_hi_ok)["status"] == "PASS"
     stage30_checks += 1
 
     rup_sat_f = [[1, 2], [-1, 3], [-2, -3]]
@@ -7446,9 +7588,15 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     rup_ext_body: dict[str, Any] = {
         **rup_body,
         "inline_witness": None,
+        "lean_soundness": {
+            "lean_file_sha256": zero64,
+            "module": "VLMath.Core.Stage30ComputationSoundness",
+            "theorem": "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+            "zero_sorry_verified": True,
+        },
         "problem_id": "selftest_external_deep_unsat",
         "proof_mode": "EXTERNAL_DIGEST_3WAY",
-        "raw_proof_steps": 208106,
+        "raw_proof_steps": 100780,
         "trimmed_proof_steps": 96850,
         "verifiers_passed": ["python", "rust", "wasm0"],
     }
@@ -7464,6 +7612,12 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
             "formula_clauses": rup_f_l0,
             "model": None,
             "proof_clauses": rup_ref_p,
+        },
+        "lean_soundness": {
+            "lean_file_sha256": zero64,
+            "module": "VLMath.Core.Stage30ComputationSoundness",
+            "theorem": "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+            "zero_sorry_verified": True,
         },
         "problem_id": "selftest_refused_bogus_empty",
         "proof_sha256": _sha256_dimacs_stream_py(5, rup_ref_p, "selftest_ref_p"),
@@ -7484,7 +7638,18 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     for bad_rup_b in (
         {**rup_body, "contains_float": True},
         {**rup_body, "wasm_imports": 1},
+        {**rup_body, "problem_id": "\u0085"},
+        {**rup_body, "problem_id": "\ufeff"},
         {**rup_body, "lean_soundness": {**rup_body["lean_soundness"], "zero_sorry_verified": False}},
+        {
+            **rup_body,
+            "lean_soundness": {
+                "lean_file_sha256": zero64,
+                "module": "VLMath.Core.Stage30ComputationSoundness",
+                "theorem": "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound",
+                "zero_sorry_verified": True,
+            },
+        },
         {
             **rup_body,
             "inline_witness": {**rup_body["inline_witness"], "proof_clauses": bad_rup_bogus},
@@ -7509,8 +7674,13 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
             "inline_witness": {**rup_sat_body["inline_witness"], "model": bad_sat_m},
             "proof_sha256": hashlib.sha256(bytes(bad_sat_m)).hexdigest(),
         },
+        {**rup_sat_body, "verifiers_passed": ["wasm0"], "wasm_imports": 0},
         {**rup_ext_body, "verifiers_passed": ["python", "rust"], "wasm_imports": -1},
-        {**rup_body, "status": "REFUSED_INVALID_PROOF", "verifiers_passed": []},
+        {**rup_body, "core_formula_clauses": 0, "status": "REFUSED_INVALID_PROOF", "verifiers_passed": []},
+        {
+            **rup_ref_body,
+            "inline_witness": {"formula_clauses": rup_f_l0, "model": "bad", "proof_clauses": None},
+        },
     ):
         bad_rup = {**bad_rup_b, "receipt_digest": domain_digest("vl.rup-certificate.v1", bad_rup_b)}
         try:
@@ -7529,9 +7699,16 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         "state_prefixes": [[], ["key"], ["key", "go"], ["go"]],
         "transitions": [[1, 3, 0], [1, 2, 0], [2, 2, 0], [3, 3, 0]],
     }
+    hw_net_name = "self-improving-q16-ai-v2"
+    hw_net_dg = domain_digest(
+        "tempsynth.q16-network.v1",
+        _reconstruct_handwritten_q16_manifest_py(
+            hw_net_name, 4, 3, 2, hw_aut["observations"], hw_aut["transitions"]
+        ),
+    )
     hw_art_dg = domain_digest(
         "tempsynth.handwritten-q16-automaton.v1",
-        {"automaton": hw_aut, "network_digest": zero64, "schema": "tempsynth.handwritten-q16-automaton.v1"},
+        {"automaton": hw_aut, "network_digest": hw_net_dg, "schema": "tempsynth.handwritten-q16-automaton.v1"},
     )
     hw_body: dict[str, Any] = {
         "automaton": hw_aut,
@@ -7553,8 +7730,9 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
             "theorem": "VLMath.Stage30ComputationSoundness.q16_handwritten_automaton_readout_exact",
             "zero_sorry_verified": True,
         },
-        "network_digest": zero64,
+        "network_digest": hw_net_dg,
         "network_input_size": 7,
+        "network_name": hw_net_name,
         "network_nonzero_weights": 39,
         "network_output_size": 6,
         "schema": "vl.handwritten-ai.v1",
@@ -7584,13 +7762,35 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     assert audit_handwritten_ai_receipt(hw_ok)["status"] == "PASS"
     stage30_checks += 1
 
+    # Valid REFUSED_HANDWRITTEN_AI when RTL simulation failed
+    hw_ref_body = {
+        **hw_body,
+        "status": "REFUSED_HANDWRITTEN_AI",
+        "verilog_rtl": {**hw_body["verilog_rtl"], "iverilog_0_lsb_exact": False},
+    }
+    hw_ref_ok = {**hw_ref_body, "receipt_digest": domain_digest("vl.handwritten-ai.v1", hw_ref_body)}
+    assert audit_handwritten_ai_receipt(hw_ref_ok)["status"] == "PASS"
+    stage30_checks += 1
+
     non_min_aut = {**hw_aut, "distinguishing_suffixes": [[]]}
     non_min_dg = domain_digest(
         "tempsynth.handwritten-q16-automaton.v1",
-        {"automaton": non_min_aut, "network_digest": zero64, "schema": "tempsynth.handwritten-q16-automaton.v1"},
+        {"automaton": non_min_aut, "network_digest": hw_net_dg, "schema": "tempsynth.handwritten-q16-automaton.v1"},
+    )
+    bad_pref_aut = {**hw_aut, "state_prefixes": [[], [], [], []]}
+    bad_pref_dg = domain_digest(
+        "tempsynth.handwritten-q16-automaton.v1",
+        {"automaton": bad_pref_aut, "network_digest": hw_net_dg, "schema": "tempsynth.handwritten-q16-automaton.v1"},
+    )
+    bad_net_art_dg = domain_digest(
+        "tempsynth.handwritten-q16-automaton.v1",
+        {"automaton": hw_aut, "network_digest": zero64, "schema": "tempsynth.handwritten-q16-automaton.v1"},
     )
     for bad_hw_b in (
         {**hw_body, "contains_float": True},
+        {**hw_body, "status": "REFUSED_HANDWRITTEN_AI"},
+        {**hw_body, "network_digest": zero64, "handwritten_artifact_digest": bad_net_art_dg},
+        {**hw_body, "automaton": bad_pref_aut, "handwritten_artifact_digest": bad_pref_dg},
         {**hw_body, "automaton": non_min_aut, "handwritten_artifact_digest": non_min_dg},
         {**hw_body, "network_nonzero_weights": 38},
         {**hw_body, "drift_adaptation": {**hw_body["drift_adaptation"], "v1_predicted_obs": [0, 0]}},
@@ -7598,6 +7798,7 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         {**hw_body, "drift_adaptation": {**hw_body["drift_adaptation"], "v2_suffix_count": 2}},
         {**hw_body, "vdna_lowering": {**hw_body["vdna_lowering"], "transitions_verified_0_lsb": 11}},
         {**hw_body, "verilog_rtl": {**hw_body["verilog_rtl"], "iverilog_0_lsb_exact": False}},
+        {**hw_body, "verilog_rtl": {**hw_body["verilog_rtl"], "module_name": "\u0085"}},
         {**hw_body, "lean_soundness": {**hw_body["lean_soundness"], "zero_sorry_verified": False}},
     ):
         bad_hw = {**bad_hw_b, "receipt_digest": domain_digest("vl.handwritten-ai.v1", bad_hw_b)}

@@ -2645,8 +2645,8 @@ export function runSelftest(vectorsPath = null) {
     },
     lean_soundness: {
       lean_file_sha256: zero64s19,
-      module: "VLMath.Core.Stage30ComputationSoundness",
-      theorem: "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+      module: "VLMath.Core.Stage30WitnessBridge",
+      theorem: "VLMath.Stage30WitnessBridge.checkTreeRUP_unsat_sound",
       zero_sorry_verified: true,
     },
     n_clauses: 6,
@@ -2664,6 +2664,27 @@ export function runSelftest(vectorsPath = null) {
   const rupOk = { ...rupBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupBody) };
   if (auditRupCertificateReceipt(rupOk).status !== "PASS") {
     throw new AuditError("Valid vl.rup-certificate.v1 (UNSAT) failed selftest");
+  }
+  stage30Checks++;
+
+  // Sparse max-i32 n_vars (2^31-1) inline replay MUST verify in O(|clauses|) without OOM/overflow
+  const rupHiF = [[0x7fffffff], [-0x7fffffff]];
+  const rupHiP = [[]];
+  const rupHiBody = {
+    ...rupBody,
+    core_formula_clauses: 2,
+    formula_sha256: sha256DimacsStreamJs(0x7fffffff, rupHiF, "selftest_hi_f"),
+    inline_witness: { formula_clauses: rupHiF, model: null, proof_clauses: rupHiP },
+    n_clauses: 2,
+    n_vars: 0x7fffffff,
+    problem_id: "selftest_sparse_i32max_unsat",
+    proof_sha256: sha256DimacsStreamJs(0x7fffffff, rupHiP, "selftest_hi_p"),
+    raw_proof_steps: 1,
+    trimmed_proof_steps: 1,
+  };
+  const rupHiOk = { ...rupHiBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupHiBody) };
+  if (auditRupCertificateReceipt(rupHiOk).status !== "PASS") {
+    throw new AuditError("Valid sparse max-i32 vl.rup-certificate.v1 failed selftest");
   }
   stage30Checks++;
 
@@ -2705,9 +2726,15 @@ export function runSelftest(vectorsPath = null) {
   const rupExtBody = {
     ...rupBody,
     inline_witness: null,
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.Stage30ComputationSoundness",
+      theorem: "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+      zero_sorry_verified: true,
+    },
     problem_id: "selftest_external_deep_unsat",
     proof_mode: "EXTERNAL_DIGEST_3WAY",
-    raw_proof_steps: 208106,
+    raw_proof_steps: 100780,
     trimmed_proof_steps: 96850,
     verifiers_passed: ["python", "rust", "wasm0"],
   };
@@ -2725,6 +2752,12 @@ export function runSelftest(vectorsPath = null) {
       formula_clauses: rupFL0,
       model: null,
       proof_clauses: rupRefP,
+    },
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.Stage30ComputationSoundness",
+      theorem: "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+      zero_sorry_verified: true,
     },
     problem_id: "selftest_refused_bogus_empty",
     proof_sha256: sha256DimacsStreamJs(5, rupRefP, "selftest_ref_p"),
@@ -2747,7 +2780,18 @@ export function runSelftest(vectorsPath = null) {
   for (const badRupB of [
     { ...rupBody, contains_float: true },
     { ...rupBody, wasm_imports: 1 },
+    { ...rupBody, problem_id: "\u0085" },
+    { ...rupBody, problem_id: "\ufeff" },
     { ...rupBody, lean_soundness: { ...rupBody.lean_soundness, zero_sorry_verified: false } },
+    {
+      ...rupBody,
+      lean_soundness: {
+        lean_file_sha256: zero64s19,
+        module: "VLMath.Core.Stage30ComputationSoundness",
+        theorem: "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound",
+        zero_sorry_verified: true,
+      },
+    },
     {
       ...rupBody,
       inline_witness: { ...rupBody.inline_witness, proof_clauses: badRupBogus },
@@ -2772,8 +2816,13 @@ export function runSelftest(vectorsPath = null) {
       inline_witness: { ...rupSatBody.inline_witness, model: badSatM },
       proof_sha256: crypto.createHash("sha256").update(Buffer.from(badSatM)).digest("hex"),
     },
+    { ...rupSatBody, verifiers_passed: ["wasm0"], wasm_imports: 0 },
     { ...rupExtBody, verifiers_passed: ["python", "rust"], wasm_imports: -1 },
-    { ...rupBody, status: "REFUSED_INVALID_PROOF", verifiers_passed: [] },
+    { ...rupBody, core_formula_clauses: 0, status: "REFUSED_INVALID_PROOF", verifiers_passed: [] },
+    {
+      ...rupRefBody,
+      inline_witness: { formula_clauses: rupFL0, model: "bad", proof_clauses: null },
+    },
   ]) {
     const badRup = { ...badRupB, receipt_digest: domainDigest("vl.rup-certificate.v1", badRupB) };
     let rejected = false;
@@ -2795,9 +2844,14 @@ export function runSelftest(vectorsPath = null) {
     state_prefixes: [[], ["key"], ["key", "go"], ["go"]],
     transitions: [[1, 3, 0], [1, 2, 0], [2, 2, 0], [3, 3, 0]],
   };
+  const haiNetName = "self-improving-q16-ai-v2";
+  const haiNetDg = domainDigest(
+    "tempsynth.q16-network.v1",
+    reconstructHandwrittenQ16ManifestJs(haiNetName, 4, 3, 2, haiAut.observations, haiAut.transitions)
+  );
   const haiArtDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
     automaton: haiAut,
-    network_digest: zero64s19,
+    network_digest: haiNetDg,
     schema: "tempsynth.handwritten-q16-automaton.v1",
   });
   const haiBody = {
@@ -2820,8 +2874,9 @@ export function runSelftest(vectorsPath = null) {
       theorem: "VLMath.Stage30ComputationSoundness.q16_handwritten_automaton_readout_exact",
       zero_sorry_verified: true,
     },
-    network_digest: zero64s19,
+    network_digest: haiNetDg,
     network_input_size: 7,
+    network_name: haiNetName,
     network_nonzero_weights: 39,
     network_output_size: 6,
     schema: "vl.handwritten-ai.v1",
@@ -2853,14 +2908,40 @@ export function runSelftest(vectorsPath = null) {
   }
   stage30Checks++;
 
+  // Valid REFUSED_HANDWRITTEN_AI when RTL simulation failed
+  const haiRefBody = {
+    ...haiBody,
+    status: "REFUSED_HANDWRITTEN_AI",
+    verilog_rtl: { ...haiBody.verilog_rtl, iverilog_0_lsb_exact: false },
+  };
+  const haiRefOk = { ...haiRefBody, receipt_digest: domainDigest("vl.handwritten-ai.v1", haiRefBody) };
+  if (auditHandwrittenAiReceipt(haiRefOk).status !== "PASS") {
+    throw new AuditError("Valid REFUSED vl.handwritten-ai.v1 failed selftest");
+  }
+  stage30Checks++;
+
   const nonMinAut = { ...haiAut, distinguishing_suffixes: [[]] };
   const nonMinDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
     automaton: nonMinAut,
+    network_digest: haiNetDg,
+    schema: "tempsynth.handwritten-q16-automaton.v1",
+  });
+  const badPrefAut = { ...haiAut, state_prefixes: [[], [], [], []] };
+  const badPrefDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
+    automaton: badPrefAut,
+    network_digest: haiNetDg,
+    schema: "tempsynth.handwritten-q16-automaton.v1",
+  });
+  const badNetArtDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
+    automaton: haiAut,
     network_digest: zero64s19,
     schema: "tempsynth.handwritten-q16-automaton.v1",
   });
   for (const badHwB of [
     { ...haiBody, contains_float: true },
+    { ...haiBody, status: "REFUSED_HANDWRITTEN_AI" },
+    { ...haiBody, network_digest: zero64s19, handwritten_artifact_digest: badNetArtDg },
+    { ...haiBody, automaton: badPrefAut, handwritten_artifact_digest: badPrefDg },
     { ...haiBody, automaton: nonMinAut, handwritten_artifact_digest: nonMinDg },
     { ...haiBody, network_nonzero_weights: 38 },
     { ...haiBody, drift_adaptation: { ...haiBody.drift_adaptation, v1_predicted_obs: [0, 0] } },
@@ -2868,6 +2949,7 @@ export function runSelftest(vectorsPath = null) {
     { ...haiBody, drift_adaptation: { ...haiBody.drift_adaptation, v2_suffix_count: 2 } },
     { ...haiBody, vdna_lowering: { ...haiBody.vdna_lowering, transitions_verified_0_lsb: 11 } },
     { ...haiBody, verilog_rtl: { ...haiBody.verilog_rtl, iverilog_0_lsb_exact: false } },
+    { ...haiBody, verilog_rtl: { ...haiBody.verilog_rtl, module_name: "\u0085" } },
     { ...haiBody, lean_soundness: { ...haiBody.lean_soundness, zero_sorry_verified: false } },
   ]) {
     const badHw = { ...badHwB, receipt_digest: domainDigest("vl.handwritten-ai.v1", badHwB) };
@@ -7674,15 +7756,28 @@ function sha256DimacsStreamJs(nVars, clauses, label) {
   return h.digest("hex");
 }
 
-function normalizeRupClauseJs(rawLits, nVars) {
+const STAGE30_ASCII_NONEMPTY_RE = /^[\x20-\x7e]*[\x21-\x7e][\x20-\x7e]*$/;
+const STAGE30_VERILOG_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$]{0,255}$/;
+const STAGE30_VALID_RUP_LEAN_PAIRS = new Set([
+  "VLMath.Core.Stage30ComputationSoundness::VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+  "VLMath.Core.Stage30WitnessBridge::VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound",
+  "VLMath.Core.Stage30WitnessBridge::VLMath.Stage30WitnessBridge.checkTreeRUP_unsat_sound",
+]);
+
+function normalizeRupClauseCompactJs(rawLits, nVars, varMap) {
   if (rawLits.length === 0) return [];
   const encSet = new Set();
   for (const d of rawLits) {
     if (typeof d !== "number" || !Number.isSafeInteger(d) || d === 0 || Math.abs(d) > nVars) {
       throw new AuditError(`Invalid RUP literal ${d} for n_vars=${nVars}`);
     }
-    const v = Math.abs(d) - 1;
-    encSet.add((v * 2) + (d < 0 ? 1 : 0));
+    const av = Math.abs(d);
+    let v = varMap.get(av);
+    if (v === undefined) {
+      v = varMap.size;
+      varMap.set(av, v);
+    }
+    encSet.add(v * 2 + (d < 0 ? 1 : 0));
   }
   const enc = Array.from(encSet).sort((a, b) => a - b);
   for (let i = 0; i + 1 < enc.length; i++) {
@@ -7693,16 +7788,20 @@ function normalizeRupClauseJs(rawLits, nVars) {
 
 function verifyRupStandaloneJs(nVars, formulaClauses, proofClauses) {
   if (proofClauses.length === 0) return [false, "empty_proof"];
-  const assigns = new Int8Array(nVars);
+  const varMap = new Map();
+  const normFormula = formulaClauses.map((raw) => normalizeRupClauseCompactJs(raw, nVars, varMap));
+  const normProof = proofClauses.map((raw) => normalizeRupClauseCompactJs(raw, nVars, varMap));
+  const nActive = varMap.size;
+  const assigns = new Int8Array(nActive);
   assigns.fill(-1);
-  const watches = Array.from({ length: 2 * nVars }, () => []);
+  const watches = Array.from({ length: 2 * nActive }, () => []);
   const clausesDb = [];
   const trail = [];
 
   const litVal = (lit) => {
     const v = assigns[lit >>> 1];
     if (v === -1) return -1;
-    return v === (1 - (lit & 1)) ? 1 : 0;
+    return v === 1 - (lit & 1) ? 1 : 0;
   };
 
   const bcp = (qhead) => {
@@ -7761,8 +7860,7 @@ function verifyRupStandaloneJs(nVars, formulaClauses, proofClauses) {
   };
 
   let baseUnsat = false;
-  for (const raw of formulaClauses) {
-    const lits = normalizeRupClauseJs(raw, nVars);
+  for (const lits of normFormula) {
     if (lits === null) continue;
     const cid = clausesDb.length;
     clausesDb.push(lits);
@@ -7787,10 +7885,10 @@ function verifyRupStandaloneJs(nVars, formulaClauses, proofClauses) {
   let baseLen = trail.length;
 
   let derivedEmpty = false;
-  const nSteps = proofClauses.length;
+  const nSteps = normProof.length;
   for (let idx = 0; idx < nSteps; idx++) {
     const isLast = idx + 1 === nSteps;
-    const lits = normalizeRupClauseJs(proofClauses[idx], nVars);
+    const lits = normProof[idx];
     if (lits === null) {
       if (isLast) return [false, "missing_empty_clause"];
       continue;
@@ -7891,8 +7989,12 @@ export function auditRupCertificateReceipt(bundle) {
   if (bundle.contains_float !== false) {
     throw new AuditError("RupCertificateReceipt must declare contains_float=false");
   }
-  if (typeof bundle.problem_id !== "string" || !bundle.problem_id.trim()) {
-    throw new AuditError("RupCertificateReceipt problem_id must be a non-empty string");
+  if (
+    typeof bundle.problem_id !== "string" ||
+    bundle.problem_id.length > 256 ||
+    !STAGE30_ASCII_NONEMPTY_RE.test(bundle.problem_id)
+  ) {
+    throw new AuditError("RupCertificateReceipt problem_id must be a non-empty printable ASCII string (<=256 chars)");
   }
   const verdict = bundle.status;
   if (
@@ -7940,19 +8042,17 @@ export function auditRupCertificateReceipt(bundle) {
   }
   requireSha256HexJs(ls.lean_file_sha256, "lean_file_sha256");
   if (
-    ls.module !== "VLMath.Core.Stage30ComputationSoundness" &&
-    ls.module !== "VLMath.Core.Stage30WitnessBridge"
+    typeof ls.module !== "string" ||
+    typeof ls.theorem !== "string" ||
+    !STAGE30_VALID_RUP_LEAN_PAIRS.has(`${ls.module}::${ls.theorem}`)
   ) {
-    throw new AuditError("RupCertificateReceipt invalid lean_soundness.module");
-  }
-  if (
-    ls.theorem !== "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound" &&
-    ls.theorem !== "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound"
-  ) {
-    throw new AuditError("RupCertificateReceipt invalid lean_soundness.theorem");
+    throw new AuditError("RupCertificateReceipt invalid (lean_soundness.module, theorem) pair");
   }
   if (typeof ls.zero_sorry_verified !== "boolean") {
     throw new AuditError("RupCertificateReceipt zero_sorry_verified must be bool");
+  }
+  if (vp.includes("lean4") && (ls.module !== "VLMath.Core.Stage30WitnessBridge" || ls.zero_sorry_verified !== true)) {
+    throw new AuditError("RupCertificateReceipt lean4 verifier requires Stage30WitnessBridge + zero_sorry_verified");
   }
 
   const iw = bundle.inline_witness;
@@ -7994,8 +8094,13 @@ export function auditRupCertificateReceipt(bundle) {
       if (iw.proof_clauses !== null || rawSteps !== 0 || trimSteps !== 0 || coreCls !== 0) {
         throw new AuditError("CERTIFIED_SAT_MODEL must have proof_clauses=null and zero RUP counts");
       }
-      if (vp.length === 0) {
-        throw new AuditError("CERTIFIED_SAT_MODEL requires at least one verifier");
+      if (
+        vp.length === 0 ||
+        vp.some((v) => v !== "python" && v !== "rust") ||
+        wasmImp !== -1 ||
+        ls.zero_sorry_verified !== true
+      ) {
+        throw new AuditError("CERTIFIED_SAT_MODEL requires python/rust verifiers, wasm_imports=-1, zero_sorry");
       }
       const model = iw.model;
       if (
@@ -8015,13 +8120,18 @@ export function auditRupCertificateReceipt(bundle) {
       }
       inlineReplayed = true;
     } else {
-      if (vp.length !== 0) {
-        throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed");
+      if (vp.length !== 0 || coreCls !== 0 || trimSteps > rawSteps) {
+        throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed, core=0, trim<=raw");
       }
-      if (iw.proof_clauses !== null) {
+      const hasProof = iw.proof_clauses !== null;
+      const hasModel = iw.model !== null;
+      if (hasProof === hasModel) {
+        throw new AuditError("REFUSED_INVALID_PROOF INLINE_WITNESS requires exclusively proof_clauses or model");
+      }
+      if (hasProof) {
         const pCls = iw.proof_clauses;
-        if (!Array.isArray(pCls)) {
-          throw new AuditError("REFUSED_INVALID_PROOF proof_clauses must be array or null");
+        if (!Array.isArray(pCls) || pCls.length !== trimSteps) {
+          throw new AuditError("REFUSED_INVALID_PROOF proof_clauses must be array matching trimmed_proof_steps");
         }
         const calcPSha = sha256DimacsStreamJs(nVars, pCls, "proof_clauses");
         if (calcPSha !== proofSha) {
@@ -8030,6 +8140,29 @@ export function auditRupCertificateReceipt(bundle) {
         const [okRup] = verifyRupStandaloneJs(nVars, fCls, pCls);
         if (okRup) {
           throw new AuditError("REFUSED_INVALID_PROOF falsely refuses a valid RUP proof");
+        }
+        inlineReplayed = true;
+      } else {
+        if (rawSteps !== 0 || trimSteps !== 0) {
+          throw new AuditError("REFUSED_INVALID_PROOF model refusal requires zero RUP counts");
+        }
+        const model = iw.model;
+        if (
+          !Array.isArray(model) ||
+          model.length !== nVars ||
+          !model.every((b) => typeof b === "number" && (b === 0 || b === 1))
+        ) {
+          throw new AuditError("REFUSED_INVALID_PROOF invalid inline model");
+        }
+        const calcMSha = crypto.createHash("sha256").update(Buffer.from(model)).digest("hex");
+        if (calcMSha !== proofSha) {
+          throw new AuditError("REFUSED_INVALID_PROOF inline model SHA-256 mismatch");
+        }
+        const allSat = fCls.every((cl) =>
+          cl.some((lit) => (lit > 0 && model[lit - 1] === 1) || (lit < 0 && model[-lit - 1] === 0))
+        );
+        if (allSat) {
+          throw new AuditError("REFUSED_INVALID_PROOF falsely refuses a valid SAT model");
         }
         inlineReplayed = true;
       }
@@ -8051,11 +8184,19 @@ export function auditRupCertificateReceipt(bundle) {
         throw new AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_UNSAT_RUP contradicts multi-substrate invariants");
       }
     } else if (verdict === "CERTIFIED_SAT_MODEL") {
-      if (rawSteps !== 0 || trimSteps !== 0 || coreCls !== 0 || vp.length === 0) {
+      if (
+        rawSteps !== 0 ||
+        trimSteps !== 0 ||
+        coreCls !== 0 ||
+        vp.length === 0 ||
+        vp.some((v) => v !== "python" && v !== "rust") ||
+        wasmImp !== -1 ||
+        ls.zero_sorry_verified !== true
+      ) {
         throw new AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_SAT_MODEL contradicts SAT invariants");
       }
-    } else if (vp.length !== 0) {
-      throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed");
+    } else if (vp.length !== 0 || coreCls !== 0 || trimSteps > rawSteps) {
+      throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed, core=0, trim<=raw");
     }
   }
 
@@ -8078,6 +8219,59 @@ export function auditRupCertificateReceipt(bundle) {
   };
 }
 
+function reconstructHandwrittenQ16ManifestJs(networkName, nStates, nAct, obsDim, obsRows, trRows) {
+  const q16Scale = 65536;
+  const l1Conns = [];
+  const l1Biases = [];
+  for (let q = 0; q < nStates; q++) {
+    for (let a = 0; a < nAct; a++) {
+      l1Conns.push([
+        [q, q16Scale],
+        [nStates + a, q16Scale],
+      ]);
+      l1Biases.push(-q16Scale);
+    }
+  }
+  const stateRows = Array.from({ length: nStates }, () => []);
+  const obsOutRows = Array.from({ length: obsDim }, () => []);
+  for (let q = 0; q < nStates; q++) {
+    for (let a = 0; a < nAct; a++) {
+      const hIdx = q * nAct + a;
+      const nxtQ = trRows[q][a];
+      stateRows[nxtQ].push([hIdx, q16Scale]);
+      const nxtObs = obsRows[nxtQ];
+      for (let di = 0; di < obsDim; di++) {
+        if (nxtObs[di] !== 0) {
+          obsOutRows[di].push([hIdx, nxtObs[di] * q16Scale]);
+        }
+      }
+    }
+  }
+  return {
+    contains_float: false,
+    input_size: nStates + nAct,
+    layers: [
+      {
+        activation: "relu",
+        biases: l1Biases,
+        connections: l1Conns,
+        input_size: nStates + nAct,
+        kind: "sparse_q16",
+      },
+      {
+        activation: "linear",
+        biases: new Array(nStates + obsDim).fill(0),
+        connections: stateRows.concat(obsOutRows),
+        input_size: nStates * nAct,
+        kind: "sparse_q16",
+      },
+    ],
+    name: networkName,
+    scale: q16Scale,
+    schema: "tempsynth.q16-network.v1",
+  };
+}
+
 export function auditHandwrittenAiReceipt(bundle) {
   if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
     throw new AuditError("HandwrittenAiReceipt must be a JSON object");
@@ -8090,6 +8284,7 @@ export function auditHandwrittenAiReceipt(bundle) {
     "lean_soundness",
     "network_digest",
     "network_input_size",
+    "network_name",
     "network_nonzero_weights",
     "network_output_size",
     "receipt_digest",
@@ -8120,6 +8315,10 @@ export function auditHandwrittenAiReceipt(bundle) {
   };
   const netDg = requireSha256HexJs(bundle.network_digest, "network_digest");
   const artDg = requireSha256HexJs(bundle.handwritten_artifact_digest, "handwritten_artifact_digest");
+  const netName = bundle.network_name;
+  if (typeof netName !== "string" || netName.length > 256 || !STAGE30_ASCII_NONEMPTY_RE.test(netName)) {
+    throw new AuditError("HandwrittenAiReceipt network_name must be a non-empty printable ASCII string (<=256 chars)");
+  }
   const netIn = reqInt(bundle.network_input_size, "network_input_size", 2);
   const netOut = reqInt(bundle.network_output_size, "network_output_size", 2);
   const netNnz = reqInt(bundle.network_nonzero_weights, "network_nonzero_weights", 1);
@@ -8207,14 +8406,20 @@ export function auditHandwrittenAiReceipt(bundle) {
     return [st, obsRows[st]];
   };
 
-  // 1. Replay Moore minimality from first principles
+  // 1. Verify state_prefixes reachability (`delta*(q0, p_q) == q`) & Moore minimality
+  for (let q = 0; q < nStates; q++) {
+    const [reachedQ] = runAut(initSt, stPrefs[q]);
+    if (reachedQ !== q) {
+      throw new AuditError(`HandwrittenAiReceipt state_prefixes[${q}] reaches state ${reachedQ}, expected ${q}`);
+    }
+  }
   const sigs = new Set();
   for (let q = 0; q < nStates; q++) {
     sigs.add(JSON.stringify(distSufs.map((suf) => runAut(q, suf)[1])));
   }
   const automatonMinimal = sigs.size === nStates;
 
-  // 2. Reconstruct & exhaustively replay exact zero-SGD Q16.16 ReLU circuit
+  // 2. Reconstruct & cryptographically verify exact zero-SGD Q16.16 ReLU circuit + 0-LSB replay
   if (netIn !== nStates + nAct || netOut !== nStates + obsDim) {
     throw new AuditError("HandwrittenAiReceipt network_input_size/network_output_size mismatch");
   }
@@ -8230,6 +8435,12 @@ export function auditHandwrittenAiReceipt(bundle) {
   }
   if (netNnz !== expNnz) {
     throw new AuditError(`HandwrittenAiReceipt network_nonzero_weights ${netNnz} != analytic ${expNnz}`);
+  }
+
+  const netManifest = reconstructHandwrittenQ16ManifestJs(netName, nStates, nAct, obsDim, obsRows, trRows);
+  const expNetDg = domainDigest("tempsynth.q16-network.v1", netManifest);
+  if (netDg !== expNetDg) {
+    throw new AuditError("HandwrittenAiReceipt network_digest mismatch against analytic Q16Network manifest");
   }
 
   for (let q = 0; q < nStates; q++) {
@@ -8371,8 +8582,8 @@ export function auditHandwrittenAiReceipt(bundle) {
   ) {
     throw new AuditError("HandwrittenAiReceipt invalid verilog_rtl");
   }
-  if (typeof vr.module_name !== "string" || !vr.module_name.trim()) {
-    throw new AuditError("HandwrittenAiReceipt verilog_rtl.module_name invalid");
+  if (typeof vr.module_name !== "string" || !STAGE30_VERILOG_IDENT_RE.test(vr.module_name)) {
+    throw new AuditError("HandwrittenAiReceipt verilog_rtl.module_name must be a valid Verilog-2001 identifier");
   }
   reqInt(vr.verilog_bytes, "verilog_bytes", 64);
   requireSha256HexJs(vr.verilog_sha256, "verilog_sha256");
@@ -8397,27 +8608,29 @@ export function auditHandwrittenAiReceipt(bundle) {
     throw new AuditError("HandwrittenAiReceipt zero_sorry_verified must be bool");
   }
 
+  const allVerified =
+    automatonMinimal &&
+    dw.length >= 1 &&
+    !obsEqual &&
+    da.monotone_suffix_retention === true &&
+    v2Suf >= v1Suf &&
+    v1Sc >= 1 &&
+    vm.agrees_with_active_lstar === true &&
+    vmCc === nStates &&
+    vmRounds <= Math.max(0, nStates - 1) &&
+    vm.witness_moore_bounded === true &&
+    vd.all_transitions_exact === true &&
+    vdVer === nStates * nAct &&
+    vr.zero_float_audit_pass === true &&
+    vr.iverilog_simulated === true &&
+    vr.iverilog_0_lsb_exact === true &&
+    ls.zero_sorry_verified === true;
   if (verdict === "VERIFIED_HANDWRITTEN_SILICON_AI") {
-    if (
-      !automatonMinimal ||
-      dw.length < 1 ||
-      obsEqual ||
-      da.monotone_suffix_retention !== true ||
-      v2Suf < v1Suf ||
-      v1Sc < 1 ||
-      vm.agrees_with_active_lstar !== true ||
-      vmCc !== nStates ||
-      vmRounds > Math.max(0, nStates - 1) ||
-      vm.witness_moore_bounded !== true ||
-      vd.all_transitions_exact !== true ||
-      vdVer !== nStates * nAct ||
-      vr.zero_float_audit_pass !== true ||
-      vr.iverilog_simulated !== true ||
-      vr.iverilog_0_lsb_exact !== true ||
-      ls.zero_sorry_verified !== true
-    ) {
+    if (!allVerified) {
       throw new AuditError("VERIFIED_HANDWRITTEN_SILICON_AI contradicts Stage 30 handwritten silicon invariants");
     }
+  } else if (allVerified) {
+    throw new AuditError("REFUSED_HANDWRITTEN_AI falsely refuses a fully verified Stage 30 handwritten AI receipt");
   }
 
   const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");

@@ -31,7 +31,6 @@ from vl.busy_beaver_2adic import (
     GeneralizedCollatzMachine,
     verify_modular_non_halting_certificate,
 )
-from vl.rup_proof import RupProofError
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_VLMATH_DIR = WORKSPACE_ROOT / "VL-Math"
@@ -39,6 +38,9 @@ ALLOWED_STANDARD_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choic
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _AXIOMS_LIST_RE = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
 _AXIOMS_NONE_RE = re.compile(r"'([^']+)' does not depend on any axioms")
+_AXIOM_DECL_RE = re.compile(r"^\s*(?:private\s+|protected\s+)?axiom\b", re.MULTILINE)
+_DISALLOWED_SOURCE_RE = re.compile(r"\b(?:sorry|native_decide)\b")
+_EVAL_SPOOF_RE = re.compile(r"^\s*#eval\b", re.MULTILINE)
 
 
 class LeanWitnessBridgeError(ValueError):
@@ -52,6 +54,7 @@ class HintStep:
     kind: str  # "unit" | "conflict" | "contra"
     cid: int = 0
     lit: int = 0  # DIMACS signed literal (for "unit" and "contra")
+    abs_id: int = 0  # Permanent non-shifting ID: formula[i] -> i, derived[j] -> len(formula) + j
 
 
 def _validate_ident(name: str, label: str) -> str:
@@ -62,7 +65,7 @@ def _validate_ident(name: str, label: str) -> str:
 
 def _dimacs_to_enc(d: int, n_vars: int) -> int:
     if type(d) is not int or d == 0 or abs(d) > n_vars:
-        raise RupProofError(f"Invalid DIMACS literal {d!r} for n_vars={n_vars}")
+        raise LeanWitnessBridgeError(f"Invalid DIMACS literal {d!r} for n_vars={n_vars}")
     return ((abs(d) - 1) << 1) | (1 if d < 0 else 0)
 
 
@@ -83,6 +86,25 @@ def _lean_clause(lits: Sequence[int]) -> str:
     return "[" + ", ".join(_lean_lit(lit) for lit in lits) + "]"
 
 
+def _lean_bin_idx(n: int) -> str:
+    """Bijection `Nat -> BinIdx` of depth `floor(log2(n + 1))`."""
+    if n < 0:
+        raise LeanWitnessBridgeError(f"BinIdx requires non-negative int, got {n!r}")
+    parts: list[str] = []
+    cur = n
+    while cur > 0:
+        if (cur & 1) == 1:
+            parts.append("BinIdx.bit0")
+            cur = (cur - 1) >> 1
+        else:
+            parts.append("BinIdx.bit1")
+            cur = (cur - 2) >> 1
+    expr = "BinIdx.root"
+    for ctor in reversed(parts):
+        expr = f"({ctor} {expr})"
+    return expr
+
+
 def _lean_hint(h: HintStep) -> str:
     if h.kind == "unit":
         return f"UPHint.unit {h.cid} {_lean_lit(h.lit)}"
@@ -91,6 +113,67 @@ def _lean_hint(h: HintStep) -> str:
     if h.kind == "contra":
         return f"UPHint.contra {_lean_lit(h.lit)}"
     raise LeanWitnessBridgeError(f"Unknown HintStep kind {h.kind!r}")
+
+
+def _lean_tree_hint(h: HintStep) -> str:
+    if h.kind == "unit":
+        return f"TreeUPHint.unit {_lean_bin_idx(h.abs_id)} {_lean_lit(h.lit)}"
+    if h.kind == "conflict":
+        return f"TreeUPHint.conflict {_lean_bin_idx(h.abs_id)}"
+    if h.kind == "contra":
+        return f"TreeUPHint.contra {_lean_lit(h.lit)}"
+    raise LeanWitnessBridgeError(f"Unknown HintStep kind {h.kind!r}")
+
+
+def _render_clause_tree_from_clauses(clauses: Sequence[Sequence[int]]) -> str:
+    """Build a balanced `ClauseTree` containing `clauses[i]` at address `_lean_bin_idx(i)`."""
+    # Map path tuple (0=left, 1=right) -> clause
+    tree_nodes: dict[tuple[int, ...], Sequence[int]] = {}
+    for i, cl in enumerate(clauses):
+        path: list[int] = []
+        cur = i
+        while cur > 0:
+            if (cur & 1) == 1:
+                path.append(0)
+                cur = (cur - 1) >> 1
+            else:
+                path.append(1)
+                cur = (cur - 2) >> 1
+        tree_nodes[tuple(path)] = cl
+
+    # Collect all needed prefixes so internal nodes exist
+    needed: set[tuple[int, ...]] = set()
+    for p in tree_nodes:
+        for k in range(len(p) + 1):
+            needed.add(p[:k])
+
+    def _emit(prefix: tuple[int, ...]) -> str:
+        if prefix not in needed:
+            return "ClauseTree.empty"
+        val_str = f"(some {_lean_clause(tree_nodes[prefix])})" if prefix in tree_nodes else "none"
+        left_str = _emit(prefix + (0,))
+        right_str = _emit(prefix + (1,))
+        return f"(ClauseTree.node {val_str} {left_str} {right_str})"
+
+    return _emit(()) if needed else "ClauseTree.empty"
+
+
+def _render_balanced_step_tree(
+    n_formula: int,
+    hinted_steps: Sequence[tuple[list[int], list[HintStep]]],
+) -> str:
+    """Build a balanced `StepTree` of recursion depth `ceil(log2(|steps|))`."""
+    def _emit_range(lo: int, hi: int) -> str:
+        if lo >= hi:
+            return "StepTree.nil"
+        if lo + 1 == hi:
+            cl, hs = hinted_steps[lo]
+            hs_str = "[" + ", ".join(_lean_tree_hint(h) for h in hs) + "]"
+            return f"(StepTree.one {_lean_clause(cl)} {_lean_bin_idx(n_formula + lo)} {hs_str})"
+        mid = (lo + hi) // 2
+        return f"(StepTree.seq {_emit_range(lo, mid)} {_emit_range(mid, hi)})"
+
+    return _emit_range(0, len(hinted_steps))
 
 
 def _lean_int(val: int) -> str:
@@ -192,11 +275,19 @@ def extract_rup_hints(
         if taut is None:
             register_clause(norm, False, i)
 
+    n_formula = len(formula_clauses)
+
     def lean_cid(entry_id: int, derived_count: int) -> int:
         _, is_derived, raw_idx = clauses_db[entry_id]
         if is_derived:
             return derived_count - 1 - raw_idx
         return derived_count + raw_idx
+
+    def perm_cid(entry_id: int) -> int:
+        _, is_derived, raw_idx = clauses_db[entry_id]
+        if is_derived:
+            return n_formula + raw_idx
+        return raw_idx
 
     assigns = [-1] * n_vars
     reason_entry: list[int] = [-1] * n_vars
@@ -224,7 +315,13 @@ def extract_rup_hints(
             continue
 
         if empty_entry is not None:
-            hints = [HintStep(kind="conflict", cid=lean_cid(empty_entry, derived_count))]
+            hints = [
+                HintStep(
+                    kind="conflict",
+                    cid=lean_cid(empty_entry, derived_count),
+                    abs_id=perm_cid(empty_entry),
+                )
+            ]
         else:
             trail: list[int] = []
             confl_entry: int | None = None
@@ -326,10 +423,17 @@ def extract_rup_hints(
                         kind="unit",
                         cid=lean_cid(reason_entry[trail[t_idx] >> 1], derived_count),
                         lit=_enc_to_dimacs(trail[t_idx]),
+                        abs_id=perm_cid(reason_entry[trail[t_idx] >> 1]),
                     )
                     for t_idx in used_trail_indices
                 ]
-                hints.append(HintStep(kind="conflict", cid=lean_cid(confl_entry, derived_count)))
+                hints.append(
+                    HintStep(
+                        kind="conflict",
+                        cid=lean_cid(confl_entry, derived_count),
+                        abs_id=perm_cid(confl_entry),
+                    )
+                )
             else:
                 # Unwind before raising
                 for tlit in trail:
@@ -395,6 +499,50 @@ def _render_rup_theorem_block(
 
     meta = {
         "theorem_name": theorem_name,
+        "mode": "list",
+        "n_vars": n_vars,
+        "formula_clauses": len(formula_clauses),
+        "proof_steps": len(hinted_steps),
+        "total_up_hints": total_hints,
+    }
+    return "\n".join(lines), meta
+
+
+def _render_tree_rup_theorem_block(
+    theorem_name: str,
+    n_vars: int,
+    formula_clauses: Sequence[Sequence[int]],
+    proof_clauses: Sequence[Sequence[int]],
+    *,
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Render an `O(log |F| + log V + log |P|)`-depth binary-trie RUP UNSAT theorem."""
+    _validate_ident(theorem_name, "theorem_name")
+    hinted_steps = extract_rup_hints(n_vars, formula_clauses, proof_clauses)
+    total_hints = sum(len(hs) for _, hs in hinted_steps)
+    fuel = max(1, (max(1, n_vars) - 1).bit_length())
+    tree_expr = _render_clause_tree_from_clauses(formula_clauses)
+    steps_expr = _render_balanced_step_tree(len(formula_clauses), hinted_steps)
+
+    lines: list[str] = []
+    if doc_comment:
+        lines.append(f"/-- {doc_comment} -/")
+    lines.append(f"def {theorem_name}_tree : ClauseTree :=")
+    lines.append(f"  {tree_expr}")
+    lines.append("")
+    lines.append(f"def {theorem_name}_steps : StepTree :=")
+    lines.append(f"  {steps_expr}")
+    lines.append("")
+    lines.append(f"theorem {theorem_name} : ¬ Satisfiable {theorem_name}_tree.toCNF :=")
+    lines.append(
+        f"  checkTreeRUP_unsat_sound (fuel := {fuel}) (T0 := {theorem_name}_tree) "
+        f"(steps := {theorem_name}_steps) rfl"
+    )
+
+    meta = {
+        "theorem_name": theorem_name,
+        "mode": "tree",
+        "assign_fuel": fuel,
         "n_vars": n_vars,
         "formula_clauses": len(formula_clauses),
         "proof_steps": len(hinted_steps),
@@ -470,9 +618,21 @@ def emit_lean_rup_unsat_module(
     namespace: str = "VLMath.GeneratedWitness",
     include_print_axioms: bool = True,
     doc_comment: str = "",
+    mode: str = "auto",
 ) -> tuple[str, dict[str, Any]]:
-    """Emit a standalone Lean 4 module certifying `¬ Satisfiable formula` from a RUP proof."""
-    block, meta = _render_rup_theorem_block(
+    """Emit a standalone Lean 4 module certifying `¬ Satisfiable formula` from a RUP proof.
+
+    `mode`:
+    - `"list"`: uses linear `checkHintedRUP_unsat_sound` (`F : CNF`)
+    - `"tree"`: uses `O(log |F| + log V + log |P|)`-depth `checkTreeRUP_unsat_sound` (`T0.toCNF`)
+    - `"auto"` (default): selects `"tree"` when `len(formula_clauses) + len(proof_clauses) > 128`
+      to stay well below Lean 4's default `maxRecDepth` without hacks.
+    """
+    if mode not in ("auto", "list", "tree"):
+        raise LeanWitnessBridgeError(f"Unsupported RUP Lean emission mode {mode!r}")
+    use_tree = mode == "tree" or (mode == "auto" and (len(formula_clauses) + len(proof_clauses)) > 128)
+    renderer = _render_tree_rup_theorem_block if use_tree else _render_rup_theorem_block
+    block, meta = renderer(
         theorem_name, n_vars, formula_clauses, proof_clauses, doc_comment=doc_comment
     )
     parts = [
@@ -492,6 +652,29 @@ def emit_lean_rup_unsat_module(
     meta["lean_source_sha256"] = hashlib.sha256(src.encode("utf-8")).hexdigest()
     meta["full_theorem_name"] = f"{namespace}.{theorem_name}"
     return src, meta
+
+
+def emit_lean_tree_rup_unsat_module(
+    theorem_name: str,
+    n_vars: int,
+    formula_clauses: Sequence[Sequence[int]],
+    proof_clauses: Sequence[Sequence[int]],
+    *,
+    namespace: str = "VLMath.GeneratedWitness",
+    include_print_axioms: bool = True,
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Explicitly emit an `O(log N)`-depth binary-trie Lean 4 RUP UNSAT module."""
+    return emit_lean_rup_unsat_module(
+        theorem_name,
+        n_vars,
+        formula_clauses,
+        proof_clauses,
+        namespace=namespace,
+        include_print_axioms=include_print_axioms,
+        doc_comment=doc_comment,
+        mode="tree",
+    )
 
 
 def emit_lean_modular_non_halting_module(
@@ -549,7 +732,12 @@ def emit_combined_lean_witness_module(
     all_theorems: list[str] = []
 
     for spec in rup_specs:
-        blk, m = _render_rup_theorem_block(
+        spec_mode = spec.get("mode", "auto")
+        use_tree = spec_mode == "tree" or (
+            spec_mode == "auto" and (len(spec["formula_clauses"]) + len(spec["proof_clauses"])) > 128
+        )
+        renderer = _render_tree_rup_theorem_block if use_tree else _render_rup_theorem_block
+        blk, m = renderer(
             spec["theorem_name"],
             spec["n_vars"],
             spec["formula_clauses"],
@@ -605,25 +793,42 @@ def emit_combined_lean_witness_module(
     }
 
 
+def _strip_lean_comments(src: str) -> str:
+    clean = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)
+    return "\n".join(re.sub(r"--.*$", "", ln) for ln in clean.splitlines())
+
+
 def verify_lean_module_live(
     lean_source: str,
     *,
     vl_math_dir: Path = DEFAULT_VLMATH_DIR,
     expected_theorems: Sequence[str] = (),
+    require_axioms_printed: bool = True,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
     """Compile and kernel-check a Lean 4 source file live via `lake env lean` against `VL-Math`.
 
     Enforces:
     - Exit code `0`
-    - Zero `sorry` / `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler` / custom axioms
-    - All `#print axioms` lines parsed and restricted strictly to `ALLOWED_STANDARD_AXIOMS`.
+    - Zero `axiom` declarations, `sorry`, `native_decide`, or `#eval` output spoofing in source
+    - Zero `sorryAx` / `Lean.ofReduceBool` / `Lean.trustCompiler` / custom axioms in kernel output
+    - When `require_axioms_printed=True` (default), at least one `#print axioms` trace must be
+      emitted and every printed theorem must depend strictly on `ALLOWED_STANDARD_AXIOMS`.
     """
     t0 = time.perf_counter()
     if not vl_math_dir.is_dir():
         raise LeanWitnessBridgeError(f"VL-Math directory not found: {vl_math_dir}")
 
     src_sha256 = hashlib.sha256(lean_source.encode("utf-8")).hexdigest()
+    stripped_src = _strip_lean_comments(lean_source)
+    source_violations: list[str] = []
+    if _AXIOM_DECL_RE.search(stripped_src):
+        source_violations.append("axiom_declaration_forbidden")
+    if _DISALLOWED_SOURCE_RE.search(stripped_src):
+        source_violations.append("sorry_or_native_decide_forbidden")
+    if _EVAL_SPOOF_RE.search(stripped_src):
+        source_violations.append("eval_command_forbidden")
+
     with tempfile.TemporaryDirectory(prefix="vl_lean_witness_") as td:
         fp = Path(td) / "WitnessCheck.lean"
         fp.write_text(lean_source, encoding="utf-8")
@@ -656,11 +861,14 @@ def verify_lean_module_live(
 
     has_sorry_warn = "declaration uses 'sorry'" in combined or "sorryAx" in combined
     missing_expected = [t for t in expected_theorems if t not in axioms_by_theorem]
+    axioms_present_ok = (not require_axioms_printed) or bool(axioms_by_theorem)
     verified = (
         proc.returncode == 0
+        and not source_violations
         and not has_sorry_warn
         and not disallowed
         and not missing_expected
+        and axioms_present_ok
     )
     return {
         "verified": verified,
@@ -668,6 +876,7 @@ def verify_lean_module_live(
         "axioms_by_theorem": axioms_by_theorem,
         "disallowed_axioms": disallowed,
         "missing_expected_theorems": missing_expected,
+        "source_violations": source_violations,
         "has_sorry_warning": has_sorry_warn,
         "lean_source_sha256": src_sha256,
         "elapsed_ms": dt_ms,
@@ -684,6 +893,7 @@ __all__ = [
     "emit_combined_lean_witness_module",
     "emit_lean_modular_non_halting_module",
     "emit_lean_rup_unsat_module",
+    "emit_lean_tree_rup_unsat_module",
     "extract_rup_hints",
     "verify_lean_module_live",
 ]

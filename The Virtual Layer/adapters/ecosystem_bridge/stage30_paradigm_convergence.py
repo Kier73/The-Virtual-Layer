@@ -45,8 +45,8 @@ RUP_CERTIFICATE_SCHEMA: str = "vl.rup-certificate.v1"
 HANDWRITTEN_AI_RECEIPT_SCHEMA: str = "vl.handwritten-ai.v1"
 
 
-def _lean_stage30_soundness_sha256(ws: Path = WORKSPACE_ROOT) -> str:
-    fp = ws / "VL-Math" / "VLMath" / "Core" / "Stage30ComputationSoundness.lean"
+def _lean_stage30_file_sha256(filename: str, ws: Path = WORKSPACE_ROOT) -> str:
+    fp = ws / "VL-Math" / "VLMath" / "Core" / filename
     if fp.is_file():
         return hashlib.sha256(fp.read_bytes()).hexdigest()
     return "0" * 64
@@ -60,6 +60,7 @@ def build_rup_certificate_receipt(
     *,
     inline_witness: bool = True,
     lean_verified: bool = False,
+    lean_tree_mode: bool = False,
     workspace_root: Path = WORKSPACE_ROOT,
 ) -> dict[str, Any]:
     """Build a canonical zero-float `vl.rup-certificate.v1` receipt for dual `audit.py`/`audit.mjs` verification."""
@@ -69,7 +70,10 @@ def build_rup_certificate_receipt(
 
     f_sha = cert_result.get("formula_sha256") or stream_sha256(encode_clauses_to_stream(n_vars, clauses))
     st = cert_result["status"]
-    lean_sha = _lean_stage30_soundness_sha256(workspace_root)
+    lean_sha = _lean_stage30_file_sha256(
+        "Stage30WitnessBridge.lean" if (st == "UNSAT" and lean_verified) else "Stage30ComputationSoundness.lean",
+        workspace_root,
+    )
 
     if st == "UNSAT":
         verifiers = sorted(set(list(cert_result.get("verifiers_passed", [])) + (["lean4"] if lean_verified else [])))
@@ -84,6 +88,15 @@ def build_rup_certificate_receipt(
                 "model": None,
                 "proof_clauses": [list(cl) for cl in trimmed_cls],
             }
+        lean_thm = (
+            "VLMath.Stage30WitnessBridge.checkTreeRUP_unsat_sound"
+            if (lean_verified and lean_tree_mode)
+            else (
+                "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound"
+                if lean_verified
+                else "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound"
+            )
+        )
         body: dict[str, Any] = {
             "contains_float": False,
             "core_formula_clauses": int(cert_result["core_formula_clauses"]),
@@ -92,11 +105,7 @@ def build_rup_certificate_receipt(
             "lean_soundness": {
                 "lean_file_sha256": lean_sha,
                 "module": "VLMath.Core.Stage30WitnessBridge" if lean_verified else "VLMath.Core.Stage30ComputationSoundness",
-                "theorem": (
-                    "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound"
-                    if lean_verified
-                    else "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound"
-                ),
+                "theorem": lean_thm,
                 "zero_sorry_verified": True,
             },
             "n_clauses": len(clauses),
@@ -442,13 +451,14 @@ def run_procedural_handwritten_ai_multitarget(
         },
         "handwritten_artifact_digest": hw2.artifact_digest,
         "lean_soundness": {
-            "lean_file_sha256": _lean_stage30_soundness_sha256(workspace_root),
+            "lean_file_sha256": _lean_stage30_file_sha256("Stage30ComputationSoundness.lean", workspace_root),
             "module": "VLMath.Core.Stage30ComputationSoundness",
             "theorem": "VLMath.Stage30ComputationSoundness.q16_handwritten_automaton_readout_exact",
             "zero_sorry_verified": True,
         },
         "network_digest": hw2.network.fingerprint,
         "network_input_size": int(hw2.network.input_size),
+        "network_name": str(hw2.network.name),
         "network_nonzero_weights": int(hw2.network.nonzero_weight_count),
         "network_output_size": int(hw2.network.output_size),
         "schema": HANDWRITTEN_AI_RECEIPT_SCHEMA,
