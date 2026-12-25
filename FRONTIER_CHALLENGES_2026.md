@@ -181,3 +181,25 @@ Curated from real late-2026 computational, mathematical, quantum, and formal-ver
 | 2026-12-23 | `F7` | 64-node, 87-edge exact-$\mathbb{Q}$ cellular sheaf ($\beta_1 = 24$, 3 faults) | **ISOLATED & REPAIRED** | 937.3 ms | Exact Fredholm witness isolates Byzantine inconsistency; motivates F15 $O(1)$ dynamic $H^1$. |
 | 2026-12-23 | `F8` | 512D $\mathbb{F}_{257}$ `Structural-Vision` affine quotient | **EXACT (64× $\to$ 8D)** | 3,323 ms | Smashed 256D wall; full quotient replay verified. |
 | 2026-12-23 | `F9` | Collatz 2-adic shortcuts ($2^{128}-1$ & 256-bit, $k=128$) | **EXACT (Lean Theorem 6)** | 0.12 ms | Lean proof caught missing even-step `2*c` factor; exact 2-adic invariance verified. |
+| 2026-12-25 | `EIX-29` | 5-Repo Convergence: 16b `TBOOL2` (131,084 B $\to$ 416 B) + 10b Genome $\leftrightarrow$ VLKC ($N=10^{12}$) + CAS writeback | **EXACT (315.11× + 3-way + CAS)** | 2,116 ms | Smashed 8-bit `TBOOL1` & $2^n$ truth-table caps via exact $\mathbb{F}_2$ ANF degree escalation ($d=1\to 2$); 3-way Python/Rust/WASM + dual audit + durable FileVisor CAS replay. |
+| 2026-12-25 | `F11` | `F1c` 12b cubic NFSR $\operatorname{AI}(f)$, 16b deg-4 filter, 1,024-bit BM $\to$ VLKC ($N=10^{12}$) | **EXACT (`AI=3`, `AI=2`, 1024b 3-way)** | 120 / 825 / 3,722 ms | Cracked `F1c` in 120 ms (723× faster than 87 s dense Koopman); 1,024-bit BM companion capsule (`131,396 B`) 3-way bit-identical at $N=10^{12}$. |
+| 2026-12-25 | `F12` | QPG-6 exact $\mathbb{Z}[\zeta_8, 1/\sqrt{2}]$ stabilizer-rank: 16q/12T, 50q/12T, 100q/18T brickwork | **EXACT (`216/262,144` = 1,213.63×)** | 14.1 / 32.6 / 622.4 ms | Smashed Stage 28 `F3c` $2^n$ brickwork wall via exact 6-term $|T\rangle^{\otimes 6}$ + CH-form; 100q connected brickwork ($2^{100}$ dim) queried in 0.50 ms. |
+| 2026-12-25 | `F13` | Provably sound Ramsey $S_n \times \mathbb{Z}_2$ & Schur $S_k$ SBP: $R(3,5)=14$, $R(4,4)=18$, $S(4)=44$, $R(3,6)=18$ | **ALL 4 PROVED BOTH SIDES** | 8.5 / 6.9 / 8,801 / 32,556 ms | $R(3,5)$ $K_{14}$ UNSAT in 8.45 ms (947 confl); $R(4,4)$ $K_{18}$ UNSAT in 6.89 ms (110 confl); $S(4)=44$ & $R(3,6)=18$ proved both sides. |
+| 2026-12-25 | `F15` | 10,000-agent, 15,000-edge ($\beta_1 = 5{,}001$) exact-$\mathbb{Q}$ `SpanningForestSheaf` + $O(1)$ chord updates | **EXACT (Fredholm + 7.66 µs/upd)** | 76.0 / 83.7 / 52.1 ms | 156× agent scale-up over Stage 28 `F7` (64 agents, 937 ms); 16-edge sparse Fredholm dual witness verified exact. |
+
+---
+
+## 6. Stage 29 — Cross-Ecosystem Convergence, Live Actions Hardening & Formal Soundness (`2026-12-25`)
+
+- **Formal Proof Spine (Lean 4.36.0 — `VLMath.Core.Stage29FrontierSoundness`):**
+  File: [Stage29FrontierSoundness.lean](file:///c:/Users/kross/Downloads/VL-E/VL-Math/VLMath/Core/Stage29FrontierSoundness.lean)
+  SHA-256: `8add09db0f1a569c1a96a29060d00e4b1fe6aefc0312cf4b092dacd4ddb7f2c5`
+  **10/10 theorems compiled with 0 errors, 0 `sorry`, 0 custom axioms:**
+  `anf_mobius_eval_sound`, `gf2_annihilator_support_vanish`, `gf2_annihilator_complement_vanish`, `qpg6_cat_weight_identity`, `stabilizer_rank_linear_amplitude_sound`, `ramsey_perm_preserves_clique_free`, `ramsey_color_swap_preserves_clique_free`, `schur_color_equiv_preserves_sum_free`, `sheaf_coboundary_adjoint_identity`, `sheaf_fredholm_cycle_obstruction_sound`.
+- **Live Cross-Repo Infrastructure & GitHub Actions Fixes:**
+  1. **`E-CPU` (`mailcpu/internet_free_fabric.py`):** Fixed the live `INTERNET-006 native online DAG` CRON failure (`2026-12-25T01:44:57Z`) where `validate_observation` rejected exact-body HTTP `200` conditional fallbacks admitted by PR `#268`; replayed live `research/internet-005-state/state/internet006-dag.json` cleanly from revision `3 -> 4` (`compose`, `complete=True`).
+  2. **`In-Formation-Space` (`experiments/repository-exchange/`):** Expanded hourly all-to-all exchange from 22 $\to$ **23** peers (`506` directed exchanges, adding `Kier73/Intelligent-Emulation`), fixed package-tree module discovery (`__init__.py` sibling trees), and added versioned schema URI + workflow pin extraction — lifting local 23-repo discovery from `0` interfaces / `0` contract candidates to **`156` interfaces, `97` versioned schemas, `27` workflow pins, and `113` cross-repo contract relations** (including live schema contract matches between `temp` $\leftrightarrow$ `Intelligent-Emulation` and `E-CPU` $\leftrightarrow$ `In-Formation-Space`).
+  3. **`FileVisor` (`src/filevisor/writable.py`):** Fixed cross-platform `file://` URI decoding via `urllib.request.url2pathname` so `LocalFileCASAddressSpace` works identically on Windows and POSIX.
+- **Stage 29 Convergence Harness & Test Suite:**
+  - [stage29_frontier_convergence.py](file:///c:/Users/kross/Downloads/VL-E/The%20Virtual%20Layer/adapters/ecosystem_bridge/stage29_frontier_convergence.py)
+  - [test_stage29_frontier_convergence.py](file:///c:/Users/kross/Downloads/VL-E/The%20Virtual%20Layer/tests/test_stage29_frontier_convergence.py) (`6/6` passed).

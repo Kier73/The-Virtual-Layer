@@ -10,7 +10,7 @@ where $\mathrm{supp}(y)$ isolates minimal inconsistent observer cycles in $O(N_1
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Mapping, Sequence
@@ -250,3 +250,310 @@ class CellularSheaf:
                 counts[e.src_stalk] += 1
                 counts[e.dst_stalk] += 1
         return tuple(k for k, _ in counts.most_common(1))
+
+
+@dataclass(frozen=True)
+class FastSheafResolution:
+    """Result of O(|V| + |E|) exact-Q / F_p spanning-forest fundamental-cycle H^1 solve."""
+
+    consistent: bool
+    n_vertices: int
+    n_edges: int
+    n_components: int
+    betti_1: int
+    global_section: dict[str, Fraction] | None
+    sparse_obstruction_y: dict[str, Fraction] | None
+    violated_chord_ids: tuple[str, ...]
+    fredholm_verified: bool
+
+
+class SpanningForestSheaf:
+    r"""Stage 29 F15 — Exact $O(|V| + |E|)$ Spanning-Forest Fundamental-Cycle $H^1$ Cohomology
+    and $O(1)$ Dynamic Chord Update Engine over $\mathbb{Q}$ or $\mathbb{F}_p$.
+
+    For any 1D invertible scalar cellular sheaf with edge constraints
+    $$r_{e,v} x_v - r_{e,u} x_u = c_e \qquad (r_{e,u}, r_{e,v} \neq 0),$$
+    each connected component rooted at $r$ satisfies the exact affine transport parameterization
+    $$x_v = \alpha_v x_r + \beta_v$$
+    along a BFS spanning tree $T$. Every non-tree chord $e = (a \to b) \in E \setminus T$
+    imposes the exact 1-variable holonomy equation $K_e x_r = R_e$ where
+    $K_e = r_{e,b}\alpha_b - r_{e,a}\alpha_a$ and $R_e = c_e - (r_{e,b}\beta_b - r_{e,a}\beta_a)$.
+
+    - Consistency check & global section: $O(|V| + |E|)$ (scales to $10^4$–$10^5+$ agents).
+    - Non-tree chord measurement update: $O(1)$ exact arithmetic.
+    - Obstruction witness: sparse exact Fredholm dual 1-cocycle $y$ with
+      $(\delta^0)^\top y = \mathbf{0}$ and $\langle y, c \rangle \neq 0$ in $O(\text{cycle length})$.
+    """
+
+    def __init__(
+        self,
+        vertices: Sequence[str],
+        weighted_edges: Sequence[tuple[str, str, str, int | Fraction, int | Fraction]],
+        *,
+        modulus: int | None = None,
+    ) -> None:
+        if not vertices:
+            raise ValueError("SpanningForestSheaf requires at least one vertex.")
+        if modulus is not None and (type(modulus) is not int or not _is_prime_int(modulus)):
+            raise ValueError("modulus must be a prime integer >= 2.")
+        self.modulus = modulus
+        self.vertices = tuple(vertices)
+        self.vertex_set = set(self.vertices)
+        self.edges: dict[str, tuple[str, str, Fraction, Fraction]] = {}
+        self.adj: dict[str, list[tuple[str, str, bool]]] = {v: [] for v in self.vertices}
+        for eid, u, v, ru, rv in weighted_edges:
+            if u not in self.vertex_set or v not in self.vertex_set:
+                raise ValueError(f"Edge {eid} references unknown vertex.")
+            if eid in self.edges:
+                raise ValueError(f"Duplicate edge id: {eid}")
+            fru = self._norm(Fraction(ru))
+            frv = self._norm(Fraction(rv))
+            if fru == 0 or frv == 0:
+                raise ValueError(f"SpanningForestSheaf requires nonzero scalar restrictions on {eid}.")
+            self.edges[eid] = (u, v, fru, frv)
+            self.adj[u].append((v, eid, True))
+            self.adj[v].append((u, eid, False))
+
+        # Build BFS spanning forest once (O(|V| + |E|))
+        self.comp_root: dict[str, str] = {}
+        self.parent: dict[str, str | None] = {}
+        self.parent_edge: dict[str, str | None] = {}
+        self.parent_forward: dict[str, bool] = {}  # True if edge is (parent -> child)
+        self.depth: dict[str, int] = {}
+        self.alpha: dict[str, Fraction] = {}
+        self.tree_edges: set[str] = set()
+        self.bfs_order: list[str] = []
+        self.roots: list[str] = []
+
+        for start in self.vertices:
+            if start in self.comp_root:
+                continue
+            self.roots.append(start)
+            self.comp_root[start] = start
+            self.parent[start] = None
+            self.parent_edge[start] = None
+            self.parent_forward[start] = True
+            self.depth[start] = 0
+            self.alpha[start] = Fraction(1, 1)
+            q: deque[str] = deque([start])
+            while q:
+                cur = q.popleft()
+                self.bfs_order.append(cur)
+                for nxt, eid, is_fwd in self.adj[cur]:
+                    if nxt in self.comp_root:
+                        continue
+                    u, v, ru, rv = self.edges[eid]
+                    self.comp_root[nxt] = start
+                    self.parent[nxt] = cur
+                    self.parent_edge[nxt] = eid
+                    self.parent_forward[nxt] = is_fwd
+                    self.depth[nxt] = self.depth[cur] + 1
+                    # x_v = (ru/rv) x_u + c/rv ; x_u = (rv/ru) x_v - c/ru
+                    ratio = self._div(ru, rv) if is_fwd else self._div(rv, ru)
+                    self.alpha[nxt] = self._norm(self.alpha[cur] * ratio)
+                    self.tree_edges.add(eid)
+                    q.append(nxt)
+
+        self.chord_edges: tuple[str, ...] = tuple(eid for eid in self.edges if eid not in self.tree_edges)
+        self.betti_1 = len(self.chord_edges)
+        # Cached dynamic state from last resolve() for O(1) chord updates
+        self._beta: dict[str, Fraction] = {}
+        self._root_val: dict[str, Fraction] = {}
+        self._root_fixed_by: dict[str, str | None] = {}
+        self._discrepancies: dict[str, Fraction] = {}
+        self._chord_k: dict[str, Fraction] = {}
+        for eid in self.chord_edges:
+            u, v, ru, rv = self.edges[eid]
+            self._chord_k[eid] = self._norm(rv * self.alpha[v] - ru * self.alpha[u])
+
+    def _norm(self, val: Fraction) -> Fraction:
+        if self.modulus is None:
+            return val
+        p = self.modulus
+        return Fraction((val.numerator * pow(val.denominator, -1, p)) % p, 1)
+
+    def _div(self, a: Fraction, b: Fraction) -> Fraction:
+        if self.modulus is None:
+            return a / b
+        p = self.modulus
+        return Fraction((a.numerator * pow(a.denominator, -1, p) * pow(b.numerator % p, -1, p) * b.denominator) % p, 1)
+
+    def _tree_trace_to_root(self, vertex: str, init_demand: Fraction, y_acc: dict[str, Fraction]) -> Fraction:
+        """Push vertex coboundary demand up to its component root along tree edges; return residual demand at root."""
+        cur = vertex
+        demand = self._norm(init_demand)
+        while self.parent[cur] is not None and demand != 0:
+            eid = self.parent_edge[cur]
+            assert eid is not None
+            u, v, ru, rv = self.edges[eid]
+            if self.parent_forward[cur]:
+                # edge is (parent=u -> cur=v); delta^T at v is +rv*y, at u is -ru*y
+                y_delta = self._norm(-self._div(demand, rv))
+                y_acc[eid] = self._norm(y_acc.get(eid, Fraction(0, 1)) + y_delta)
+                if y_acc[eid] == 0:
+                    del y_acc[eid]
+                demand = self._norm(-ru * y_delta)
+            else:
+                # edge is (cur=u -> parent=v); delta^T at u is -ru*y, at v is +rv*y
+                y_delta = self._norm(self._div(demand, ru))
+                y_acc[eid] = self._norm(y_acc.get(eid, Fraction(0, 1)) + y_delta)
+                if y_acc[eid] == 0:
+                    del y_acc[eid]
+                demand = self._norm(rv * y_delta)
+            cur = self.parent[cur]  # type: ignore[assignment]
+        return demand
+
+    def _fundamental_cycle_vector(self, chord_id: str) -> tuple[dict[str, Fraction], Fraction]:
+        """Construct sparse 1-chain y_e for chord e = (u -> v) satisfying delta^T y = 0 off the root.
+
+        Returns (sparse_y, root_residual) where root_residual == K_e = rv*alpha[v] - ru*alpha[u].
+        When K_e == 0, y is an exact cycle (delta^T y == 0 everywhere including root).
+        """
+        u, v, ru, rv = self.edges[chord_id]
+        y: dict[str, Fraction] = {chord_id: Fraction(1, 1)}
+        # Chord contributes +rv at v and -ru at u
+        res_v = self._tree_trace_to_root(v, rv, y)
+        res_u = self._tree_trace_to_root(u, -ru, y)
+        return y, self._norm(res_v + res_u)
+
+    def verify_fredholm_witness(
+        self,
+        sparse_y: Mapping[str, Fraction],
+        discrepancies: Mapping[str, Fraction],
+    ) -> bool:
+        """Independently verify (delta^0)^T y == 0 and <y, c> != 0 in O(|supp(y)|) time."""
+        if not sparse_y:
+            return False
+        vertex_bal: dict[str, Fraction] = {}
+        inner = Fraction(0, 1)
+        for eid, yval in sparse_y.items():
+            if yval == 0:
+                continue
+            u, v, ru, rv = self.edges[eid]
+            vertex_bal[v] = self._norm(vertex_bal.get(v, Fraction(0, 1)) + rv * yval)
+            vertex_bal[u] = self._norm(vertex_bal.get(u, Fraction(0, 1)) - ru * yval)
+            inner = self._norm(inner + yval * discrepancies.get(eid, Fraction(0, 1)))
+        if any(val != 0 for val in vertex_bal.values()):
+            return False
+        return inner != 0
+
+    def resolve(
+        self,
+        edge_discrepancies: Mapping[str, int | Fraction],
+        *,
+        verify_witness: bool = True,
+    ) -> FastSheafResolution:
+        """Solve delta^0 x = c in exact O(|V| + |E|) time over Q or F_p."""
+        disc = {eid: self._norm(Fraction(edge_discrepancies.get(eid, 0))) for eid in self.edges}
+        self._discrepancies = disc
+
+        # 1. Propagate tree offsets beta[v] in BFS order: x_v = alpha[v] * x_root + beta[v]
+        beta: dict[str, Fraction] = {}
+        for v in self.bfs_order:
+            p = self.parent[v]
+            if p is None:
+                beta[v] = Fraction(0, 1)
+            else:
+                eid = self.parent_edge[v]
+                assert eid is not None
+                _, _, ru, rv = self.edges[eid]
+                c_e = disc[eid]
+                if self.parent_forward[v]:
+                    beta[v] = self._div(self._norm(c_e + ru * beta[p]), rv)
+                else:
+                    beta[v] = self._div(self._norm(rv * beta[p] - c_e), ru)
+        self._beta = beta
+
+        # 2. Check all non-tree chords: K_e * x_root = R_e
+        root_val: dict[str, Fraction] = {}
+        root_fixed_by: dict[str, str | None] = {r: None for r in self.roots}
+        violated: list[str] = []
+        witness_y: dict[str, Fraction] | None = None
+
+        for eid in self.chord_edges:
+            u, v, ru, rv = self.edges[eid]
+            root = self.comp_root[u]
+            k_e = self._chord_k[eid]
+            r_e = self._norm(disc[eid] - (rv * beta[v] - ru * beta[u]))
+            if k_e == 0:
+                if r_e != 0:
+                    violated.append(eid)
+                    if witness_y is None:
+                        y_vec, _ = self._fundamental_cycle_vector(eid)
+                        witness_y = y_vec
+            else:
+                cand_x = self._div(r_e, k_e)
+                if root not in root_val:
+                    root_val[root] = cand_x
+                    root_fixed_by[root] = eid
+                elif root_val[root] != cand_x:
+                    violated.append(eid)
+                    if witness_y is None:
+                        e_first = root_fixed_by[root]
+                        assert e_first is not None
+                        y1, res1 = self._fundamental_cycle_vector(e_first)
+                        y2, res2 = self._fundamental_cycle_vector(eid)
+                        # Combine res1 * y2 - res2 * y1 to cancel root demand exactly
+                        combined: dict[str, Fraction] = {}
+                        for k_id, val in y2.items():
+                            combined[k_id] = self._norm(res1 * val)
+                        for k_id, val in y1.items():
+                            nv = self._norm(combined.get(k_id, Fraction(0, 1)) - res2 * val)
+                            if nv == 0:
+                                combined.pop(k_id, None)
+                            else:
+                                combined[k_id] = nv
+                        witness_y = combined
+
+        for r in self.roots:
+            root_val.setdefault(r, Fraction(0, 1))
+        self._root_val = root_val
+        self._root_fixed_by = root_fixed_by
+
+        if not violated:
+            section = {
+                v: self._norm(self.alpha[v] * root_val[self.comp_root[v]] + beta[v])
+                for v in self.vertices
+            }
+            return FastSheafResolution(
+                consistent=True,
+                n_vertices=len(self.vertices),
+                n_edges=len(self.edges),
+                n_components=len(self.roots),
+                betti_1=self.betti_1,
+                global_section=section,
+                sparse_obstruction_y=None,
+                violated_chord_ids=(),
+                fredholm_verified=True,
+            )
+
+        verified = (
+            self.verify_fredholm_witness(witness_y, disc)
+            if (verify_witness and witness_y is not None)
+            else False
+        )
+        return FastSheafResolution(
+            consistent=False,
+            n_vertices=len(self.vertices),
+            n_edges=len(self.edges),
+            n_components=len(self.roots),
+            betti_1=self.betti_1,
+            global_section=None,
+            sparse_obstruction_y=witness_y,
+            violated_chord_ids=tuple(violated),
+            fredholm_verified=verified,
+        )
+
+    def check_chord_update_o1(self, chord_id: str, new_discrepancy: int | Fraction) -> tuple[bool, Fraction]:
+        """O(1) exact holonomy residual check for a live non-tree chord measurement update."""
+        if chord_id in self.tree_edges or chord_id not in self.edges:
+            raise ValueError(f"{chord_id} is not a non-tree chord edge.")
+        if not self._beta:
+            raise RuntimeError("Call resolve() once before O(1) incremental chord updates.")
+        u, v, ru, rv = self.edges[chord_id]
+        root = self.comp_root[u]
+        c_new = self._norm(Fraction(new_discrepancy))
+        self._discrepancies[chord_id] = c_new
+        r_e = self._norm(c_new - (rv * self._beta[v] - ru * self._beta[u]))
+        residual = self._norm(r_e - self._chord_k[chord_id] * self._root_val[root])
+        return (residual == 0, residual)
