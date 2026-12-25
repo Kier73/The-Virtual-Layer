@@ -229,6 +229,8 @@ def test_stage29_adversarial_edge_case_regressions():
 
     # 2. F12: out-of-range qubits cannot corrupt magic-state ancillas, negative x_mask cannot hang,
     #         and max_branches overflow fails closed cleanly.
+    with pytest.raises(TypeError, match="must be a string"):
+        compile_clifford_t_stabilizer_rank(2, [(123, (0,))])  # type: ignore[list-item]
     with pytest.raises(ValueError, match="out-of-range"):
         compile_clifford_t_stabilizer_rank(2, [("T", (0,)), ("H", (2,))])
     with pytest.raises(ValueError, match="expects 1 qubit"):

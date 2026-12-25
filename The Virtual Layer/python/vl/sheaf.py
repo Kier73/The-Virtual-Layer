@@ -11,9 +11,10 @@ where $\mathrm{supp}(y)$ isolates minimal inconsistent observer cycles in $O(N_1
 from __future__ import annotations
 
 from collections import Counter, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from vl.canonical import domain_digest
 
@@ -96,7 +97,7 @@ class CellularSheaf:
         weighted_edges: Sequence[tuple[str, str, str, int | Fraction, int | Fraction]],
         *,
         modulus: int | None = None,
-    ) -> "CellularSheaf":
+    ) -> CellularSheaf:
         """Convenience constructor for 1D scalar stalks: `(edge_id, src, dst, src_scale, dst_scale)`."""
         sdims = {v: 1 for v in vertices}
         edges = [
@@ -344,7 +345,7 @@ class SpanningForestSheaf:
                 for nxt, eid, is_fwd in self.adj[cur]:
                     if nxt in self.comp_root:
                         continue
-                    u, v, ru, rv = self.edges[eid]
+                    _u, _v, ru, rv = self.edges[eid]
                     self.comp_root[nxt] = start
                     self.parent[nxt] = cur
                     self.parent_edge[nxt] = eid
@@ -390,7 +391,7 @@ class SpanningForestSheaf:
         while self.parent[cur] is not None and demand != 0:
             eid = self.parent_edge[cur]
             assert eid is not None
-            u, v, ru, rv = self.edges[eid]
+            _u, _v, ru, rv = self.edges[eid]
             if self.parent_forward[cur]:
                 # edge is (parent=u -> cur=v); delta^T at v is +rv*y, at u is -ru*y
                 y_delta = self._norm(-self._div(demand, rv))
