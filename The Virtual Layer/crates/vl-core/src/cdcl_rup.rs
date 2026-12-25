@@ -228,6 +228,9 @@ pub fn cdcl_solve_with_rup(
     formula_stream: &[i32],
     max_conflicts: u64,
 ) -> Result<CdclSolveResult, i32> {
+    if n_vars_u32 > (i32::MAX as u32) {
+        return Err(-2);
+    }
     let raw_clauses = parse_dimacs_stream(n_vars_u32, formula_stream)?;
     let n_vars = n_vars_u32 as usize;
 
@@ -711,6 +714,9 @@ pub fn rup_verify_and_trim(
         trimmed_proof: Vec::new(),
     };
 
+    if n_vars_u32 > (i32::MAX as u32) {
+        return fail(-2);
+    }
     let Ok(formula_raw) = parse_dimacs_stream(n_vars_u32, formula_stream) else {
         return fail(-2);
     };
@@ -986,17 +992,36 @@ pub fn rup_verify_and_trim(
         }
 
         if !base_unsat {
-            if lits.len() == 1 {
-                let l = lits[0];
-                let lv = lit_val(&assigns, l);
-                if lv == FALSE_V {
+            // Preserve the 2-watched-literal invariant against already-propagated level-0 units:
+            // never place watches on literals that are already FALSE at level 0!
+            let cl_mut = &mut clauses[cid as usize];
+            let mut satisfied_l0 = false;
+            let mut undef_count = 0usize;
+            for k in 0..cl_mut.len() {
+                let lv = lit_val(&assigns, cl_mut[k]);
+                if lv == TRUE_V {
+                    satisfied_l0 = true;
+                    break;
+                }
+                if lv == UNDEF {
+                    cl_mut.swap(undef_count, k);
+                    undef_count += 1;
+                }
+            }
+
+            if !satisfied_l0 {
+                if undef_count == 0 {
+                    // Every literal in this newly derived clause is already FALSE at level 0!
                     base_unsat = true;
-                    base_confl_ants = collect_antecedents(&clauses, &reason, &trail, Some(cid), Some(lit_var(l)));
-                } else if lv == UNDEF {
-                    let v = lit_var(l);
-                    assigns[v] = lit_sign(l);
+                    base_confl_ants =
+                        collect_antecedents(&clauses, &reason, &trail, Some(cid), None);
+                } else if undef_count == 1 {
+                    // Immediate level-0 unit propagation (works for both 1-lit and multi-lit clauses!)
+                    let u = clauses[cid as usize][0];
+                    let v = lit_var(u);
+                    assigns[v] = lit_sign(u);
                     reason[v] = cid;
-                    trail.push(l);
+                    trail.push(u);
                     let mut bq = base_len;
                     if let Some(ccid) = bcp(
                         &mut clauses,
@@ -1007,15 +1032,16 @@ pub fn rup_verify_and_trim(
                         &mut bq,
                     ) {
                         base_unsat = true;
-                        base_confl_ants = collect_antecedents(&clauses, &reason, &trail, Some(ccid), None);
+                        base_confl_ants =
+                            collect_antecedents(&clauses, &reason, &trail, Some(ccid), None);
                     }
                     base_len = trail.len();
+                } else {
+                    let l0 = clauses[cid as usize][0];
+                    let l1 = clauses[cid as usize][1];
+                    watches[lit_neg(l0) as usize].push(Watch { blocker: l1, cid });
+                    watches[lit_neg(l1) as usize].push(Watch { blocker: l0, cid });
                 }
-            } else {
-                let l0 = lits[0];
-                let l1 = lits[1];
-                watches[lit_neg(l0) as usize].push(Watch { blocker: l1, cid });
-                watches[lit_neg(l1) as usize].push(Watch { blocker: l0, cid });
             }
         }
     }
@@ -1088,6 +1114,9 @@ pub unsafe extern "C" fn vl_cdcl_solve_rup(
     if formula_len > 0 && formula_ptr.is_null() {
         return -1;
     }
+    if formula_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize) {
+        return -1;
+    }
     let fslice = if formula_len == 0 {
         &[]
     } else {
@@ -1153,6 +1182,11 @@ pub unsafe extern "C" fn vl_rup_verify_and_trim(
     active_steps_out: *mut u64,
 ) -> i32 {
     if (formula_len > 0 && formula_ptr.is_null()) || (proof_len > 0 && proof_ptr.is_null()) {
+        return -1;
+    }
+    if formula_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+        || proof_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+    {
         return -1;
     }
     let fslice = if formula_len == 0 {
@@ -1252,5 +1286,37 @@ mod tests {
         // Out-of-range variable literal fails closed
         assert_eq!(cdcl_solve_with_rup(2, &[3, 0], 100).err(), Some(-2));
         assert!(!rup_verify_and_trim(2, &[3, 0], &[0]).valid);
+        assert_eq!(cdcl_solve_with_rup(u32::MAX, &[], 10).err(), Some(-2));
+        assert!(!rup_verify_and_trim(u32::MAX, &[0], &[0]).valid);
+    }
+
+    #[test]
+    fn test_rup_level0_watch_invariant_multi_lit_proof_clauses() {
+        // Case A: 2-literal proof clause [1, 3] where 1 is ALREADY FALSE at level 0 ->
+        // MUST immediately promote to level-0 unit +3 and cascade BCP to conflict!
+        let f_a = vec![
+            -1, 0, -2, 0, 1, 3, 4, 0, 1, 3, -4, 0, 2, -3, 5, 0, 2, -3, -5, 0,
+        ];
+        let p_a = vec![1, 3, 0, 0];
+        let ver_a = rup_verify_and_trim(5, &f_a, &p_a);
+        assert!(ver_a.valid, "2-lit L0-unit RUP proof rejected: {}", ver_a.error_code);
+        assert_eq!(ver_a.core_formula_clauses, 6);
+        assert_eq!(ver_a.active_proof_steps, 2);
+        let ver_a2 = rup_verify_and_trim(5, &f_a, &ver_a.trimmed_proof);
+        assert!(ver_a2.valid, "Trimmed L0-unit RUP proof failed re-check: {}", ver_a2.error_code);
+
+        // Case B: 4-literal proof clause [1, 2, 3, 4] where first TWO literals (1, 2) are
+        // ALREADY FALSE at level 0 and (3, 4) are UNDEF -> watches MUST attach to (3, 4)!
+        let f_b = vec![
+            -1, 0, -2, 0,
+            1, 2, 3, 4, 5, 0, 1, 2, 3, 4, -5, 0,
+            -3, 4, 6, 0, -3, 4, -6, 0,
+            -4, 7, 0, -4, -7, 0,
+        ];
+        let p_b = vec![1, 2, 3, 4, 0, 4, 0, 0];
+        let ver_b = rup_verify_and_trim(7, &f_b, &p_b);
+        assert!(ver_b.valid, "4-lit (2 false at L0) RUP proof rejected: {}", ver_b.error_code);
+        let ver_b2 = rup_verify_and_trim(7, &f_b, &ver_b.trimmed_proof);
+        assert!(ver_b2.valid, "Trimmed 4-lit RUP proof failed re-check: {}", ver_b2.error_code);
     }
 }

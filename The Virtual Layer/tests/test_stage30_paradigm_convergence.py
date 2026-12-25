@@ -83,6 +83,35 @@ def test_stage30_rup_edge_cases_and_fail_closed() -> None:
     assert php["rup_verified_3way"] is True
     assert php["wasm_imports"] == 0
 
+    # Level-0 2WL invariant regression: 2-literal proof clause [1, 3] where 1 is ALREADY FALSE
+    # at level 0 MUST immediately promote to level-0 unit +3 and cascade BCP to conflict!
+    f_l0_unit = [[-1], [-2], [1, 3, 4], [1, 3, -4], [2, -3, 5], [2, -3, -5]]
+    p_l0_unit = [[1, 3], []]
+    fs_u = encode_clauses_to_stream(5, f_l0_unit)
+    ps_u = encode_clauses_to_stream(5, p_l0_unit)
+    r_u = verify_and_trim_rup_rust(5, fs_u, ps_u)
+    assert r_u["valid"] is True and r_u["core_formula_clauses"] == 6 and r_u["active_proof_steps"] == 2
+    assert verify_and_trim_rup_rust(5, fs_u, r_u["trimmed_stream"])["valid"] is True
+    assert verify_rup_python(5, f_l0_unit, p_l0_unit)["valid"] is True
+    assert verify_rup_wasm(5, fs_u, ps_u)["valid"] is True
+
+    # Level-0 2WL invariant regression: 4-literal proof clause [1, 2, 3, 4] whose first TWO
+    # literals are ALREADY FALSE at level 0 MUST watch the two UNDEF literals (3, 4)!
+    f_l0_4 = [
+        [-1], [-2],
+        [1, 2, 3, 4, 5], [1, 2, 3, 4, -5],
+        [-3, 4, 6], [-3, 4, -6],
+        [-4, 7], [-4, -7],
+    ]
+    p_l0_4 = [[1, 2, 3, 4], [4], []]
+    fs_4 = encode_clauses_to_stream(7, f_l0_4)
+    ps_4 = encode_clauses_to_stream(7, p_l0_4)
+    r_4 = verify_and_trim_rup_rust(7, fs_4, ps_4)
+    assert r_4["valid"] is True
+    assert verify_and_trim_rup_rust(7, fs_4, r_4["trimmed_stream"])["valid"] is True
+    assert verify_rup_python(7, f_l0_4, p_l0_4)["valid"] is True
+    assert verify_rup_wasm(7, fs_4, ps_4)["valid"] is True
+
 
 def test_stage30_handwritten_ai_vdna_rtl_and_vlmath_crosscheck() -> None:
     res = run_procedural_handwritten_ai_multitarget(run_wsl_verilog=True)
@@ -112,12 +141,53 @@ def test_stage30_f14_busy_beaver_antihydra_and_deciders() -> None:
     assert res["automated_decider_results"]["triadic_attractor"]["certificate_verified"] is True
     assert res["automated_decider_results"]["antihydra_open_obstruction"]["verdict"] == "OPEN_MODULAR_OBSTRUCTION"
 
-    # Adversarial check: a halting Antihydra initial condition `(a0=9, b0=0)` MUST be detected cleanly!
+    # Adversarial check: a halting Antihydra initial condition `(a0=9, b0=0)` AND mid-block halting
+    # (`1 < halt_step < k`) plus exact `max_b`/`min_b`/`odd_steps` parity across diverse trajectories!
     accel = TwoAdicAntihydraAccelerator(k=8)
     halt_res = accel.advance(9, 0, 100)
     assert halt_res["halted"] is True
     assert halt_res["halt_step"] == 1
     assert halt_res["final_b"] == -1
+    # Mid-block halting: (a0=7, b0=1) -> 7(odd)->10(b=0) -> wait: (a0=15, b0=1) -> 15(odd,b=0)->22? No, 15->22(even)!
+    # Binary 111... stays odd: a0=7 (0b111) -> 10(even); a0=15 -> 22(even); a0=3 (0b11) -> 4(even);
+    # Test exact oracle parity (including halt_step, min_b, max_b, odd_steps) over 120 diverse starts!
+    mid_block_halts_seen = 0
+    for a0 in range(1, 31):
+        for b0 in range(4):
+            assert accel.cross_check_exact_oracle(a0, b0, steps=40) is True
+            r = accel.advance(a0, b0, 40)
+            if r["halted"] and r["halt_step"] is not None and 1 < r["halt_step"] < 8:
+                mid_block_halts_seen += 1
+    assert mid_block_halts_seen > 0
+
+    # Unordered GeneralizedCollatzMachine rules MUST canonicalize by residue (not silently mis-dispatch!)
+    unordered_even_trap = GeneralizedCollatzMachine(
+        name="unordered_even_trap",
+        divisor=2,
+        rules=(
+            PiecewiseAffineRule(residue=1, mul=3, add=-1, delta_b=-1),
+            PiecewiseAffineRule(residue=0, mul=4, add=0, delta_b=1),
+        ),
+        a0=6,
+        b0=0,
+    )
+    assert unordered_even_trap.step(6, 0) == (12, 1, False)
+    dec_u = prove_non_halting_modular_invariant(unordered_even_trap)
+    assert dec_u["verdict"] == "PROVED_NON_HALTING" and dec_u["certificate_verified"] is True
+
+    # Negative initial counter b0 < 0 must immediately report HALTED at step 0
+    neg_b0_m = GeneralizedCollatzMachine(
+        name="neg_b0",
+        divisor=2,
+        rules=(
+            PiecewiseAffineRule(residue=0, mul=4, add=0, delta_b=1),
+            PiecewiseAffineRule(residue=1, mul=3, add=-1, delta_b=-1),
+        ),
+        a0=6,
+        b0=-1,
+    )
+    dec_neg = prove_non_halting_modular_invariant(neg_b0_m)
+    assert dec_neg["verdict"] == "HALTED" and dec_neg["halt_step"] == 0
 
     # Adversarial check: forged non-halting modular certificate for Antihydra MUST be rejected!
     anti = GeneralizedCollatzMachine(

@@ -40,7 +40,10 @@ static mut ARENA_CUR: usize = 0;
 static mut ARENA_END: usize = 0;
 
 #[cfg(not(target_arch = "wasm32"))]
-static mut HOST_ARENA_CHUNKS: Option<std::vec::Vec<std::boxed::Box<[u64]>>> = None;
+std::thread_local! {
+    static HOST_ARENA_CHUNKS: std::cell::RefCell<std::vec::Vec<std::boxed::Box<[u64]>>> =
+        const { std::cell::RefCell::new(std::vec::Vec::new()) };
+}
 
 /// Allocate `byte_len` 8-byte-aligned bytes in the zero-import dynamic arena, growing
 /// WebAssembly linear memory via `memory.grow` on demand (zero host imports!).
@@ -93,12 +96,13 @@ pub unsafe extern "C" fn vl_wasm_arena_alloc(byte_len: usize) -> *mut u8 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let words = alloc_bytes >> 3;
-        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
-        let chunks = slot.get_or_insert_with(std::vec::Vec::new);
-        let mut boxed = std::vec![0u64; words].into_boxed_slice();
-        let ptr = boxed.as_mut_ptr() as *mut u8;
-        chunks.push(boxed);
-        ptr
+        HOST_ARENA_CHUNKS.with(|cell| {
+            let mut chunks = cell.borrow_mut();
+            let mut boxed = std::vec![0u64; words].into_boxed_slice();
+            let ptr = boxed.as_mut_ptr() as *mut u8;
+            chunks.push(boxed);
+            ptr
+        })
     }
 }
 
@@ -119,10 +123,9 @@ pub unsafe extern "C" fn vl_wasm_arena_reset() {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
-        if let Some(chunks) = slot.as_mut() {
-            chunks.clear();
-        }
+        HOST_ARENA_CHUNKS.with(|cell| {
+            cell.borrow_mut().clear();
+        });
     }
 }
 
@@ -134,8 +137,7 @@ unsafe fn arena_mark() -> usize {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let slot = &*core::ptr::addr_of!(HOST_ARENA_CHUNKS);
-        slot.as_ref().map_or(0, |v| v.len())
+        HOST_ARENA_CHUNKS.with(|cell| cell.borrow().len())
     }
 }
 
@@ -151,10 +153,9 @@ unsafe fn arena_restore(mark: usize) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let slot = &mut *core::ptr::addr_of_mut!(HOST_ARENA_CHUNKS);
-        if let Some(chunks) = slot.as_mut() {
-            chunks.truncate(mark);
-        }
+        HOST_ARENA_CHUNKS.with(|cell| {
+            cell.borrow_mut().truncate(mark);
+        });
     }
 }
 
@@ -1565,8 +1566,11 @@ mod tests {
         }
     }
 
+    static TEST_SCRATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_wasm_neural_exports_unit() {
+        let _guard = TEST_SCRATCH_LOCK.lock().unwrap();
         unsafe {
             // FWHT round-trip on 16x8
             let ptr = vl_wasm_neural_f32_ptr();
@@ -1660,6 +1664,7 @@ mod tests {
 
     #[test]
     fn test_stage28_wasm_unwalled_arena_large_capsules() {
+        let _guard = TEST_SCRATCH_LOCK.lock().unwrap();
         unsafe {
             // 1. Unwalled 1024-bit (n_words=16, 131,396 B > 64 KiB scratch!) VLKC Kind 4 via dynamic arena
             let n_words: usize = 16;
@@ -1772,6 +1777,50 @@ mod tests {
             let mut bad_out = [0u8; 72];
             assert!(vl_wasm_capsule_step_at(bad_hdr.as_ptr(), 72, bad_out.as_mut_ptr(), 1) < 0);
             vl_wasm_arena_reset();
+        }
+    }
+
+    #[test]
+    fn test_stage30_wasm_rup_verifier_l0_watches_and_hostile_guards() {
+        unsafe {
+            // 1. 2-literal proof clause [1, 3] with 1 ALREADY FALSE at level 0
+            let f_a: [i32; 20] = [
+                -1, 0, -2, 0, 1, 3, 4, 0, 1, 3, -4, 0, 2, -3, 5, 0, 2, -3, -5, 0,
+            ];
+            let p_a: [i32; 4] = [1, 3, 0, 0];
+            assert_eq!(
+                vl_wasm_rup_verify_at(5, f_a.as_ptr(), f_a.len(), p_a.as_ptr(), p_a.len()),
+                1
+            );
+
+            // 2. 4-literal proof clause [1, 2, 3, 4] with first TWO literals FALSE at level 0
+            let f_b: [i32; 30] = [
+                -1, 0, -2, 0,
+                1, 2, 3, 4, 5, 0, 1, 2, 3, 4, -5, 0,
+                -3, 4, 6, 0, -3, 4, -6, 0,
+                -4, 7, 0, -4, -7, 0,
+            ];
+            let p_b: [i32; 8] = [1, 2, 3, 4, 0, 4, 0, 0];
+            assert_eq!(
+                vl_wasm_rup_verify_at(7, f_b.as_ptr(), f_b.len(), p_b.as_ptr(), p_b.len()),
+                1
+            );
+
+            // 3. Hostile length overflow & oversized n_vars fail closed with -1 / -2
+            assert_eq!(
+                vl_wasm_rup_verify_at(1, f_a.as_ptr(), usize::MAX / 2, p_a.as_ptr(), 1),
+                -1
+            );
+            assert_eq!(
+                vl_wasm_rup_verify_at(u32::MAX, f_a.as_ptr(), 0, p_a.as_ptr(), 1),
+                -2
+            );
+            // 4. Tamper rejection: claiming empty clause on non-L0-UNSAT formula -> -5
+            let bad_p: [i32; 1] = [0];
+            assert_eq!(
+                vl_wasm_rup_verify_at(5, f_a.as_ptr(), f_a.len(), bad_p.as_ptr(), bad_p.len()),
+                -5
+            );
         }
     }
 }

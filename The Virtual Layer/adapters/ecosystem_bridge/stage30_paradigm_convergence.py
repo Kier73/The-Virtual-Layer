@@ -14,7 +14,7 @@ at certified boundaries, and bit-exact cross-substrate verification:
    Solves AND independently certifies both sides (`SAT` raw-checked + `UNSAT` 3-way RUP-verified
    across Native Rust `vl-core` + Pure Python + 0-import `vl_wasm.wasm` with backward core trimming)
    for `R(3,5) = 14`, `R(4,4) = 18`, `W(2;3,5) = 22`, `W(2;4,4) = 35`, `W(2;3,6) = 32`
-   (and optionally `S(4) = 44` [100,450 trimmed RUP steps!] & `R(3,6) = 18` [16,127 trimmed steps!]),
+   (and optionally `S(4) = 44` [96,850 trimmed RUP steps] & `R(3,6) = 18` [144,936 trimmed steps]),
    plus adversarial tamper-rejection checks on all 3 verifiers.
 3. **Pillar C (Procedural Handwriting of AI + Continuous Self-Improving World Drift + Live Silicon):**
    Actively learns opaque stateful worlds via Angluin L*, analytically handwrites zero-SGD zero-float

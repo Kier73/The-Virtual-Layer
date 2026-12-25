@@ -232,6 +232,34 @@ fn bcp_intrusive(
     false
 }
 
+#[inline]
+fn validate_i32_region(ptr: *const i32, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if ptr.is_null() || ((ptr as usize) & 3) != 0 {
+        return false;
+    }
+    let Some(byte_len) = len.checked_mul(4) else {
+        return false;
+    };
+    if byte_len > (isize::MAX as usize) {
+        return false;
+    }
+    let Some(end) = (ptr as usize).checked_add(byte_len) else {
+        return false;
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mem_bytes = core::arch::wasm32::memory_size(0).saturating_mul(65536);
+        if end > mem_bytes {
+            return false;
+        }
+    }
+    let _ = end;
+    true
+}
+
 /// Zero-import WebAssembly independent RUP proof verifier.
 ///
 /// # Safety
@@ -247,10 +275,13 @@ pub unsafe extern "C" fn vl_wasm_rup_verify_at(
     proof_ptr: *const i32,
     proof_len: usize,
 ) -> i32 {
-    if (formula_len > 0 && (formula_ptr.is_null() || (formula_ptr as usize) & 3 != 0))
-        || (proof_len > 0 && (proof_ptr.is_null() || (proof_ptr as usize) & 3 != 0))
+    if !validate_i32_region(formula_ptr, formula_len)
+        || !validate_i32_region(proof_ptr, proof_len)
     {
         return -1;
+    }
+    if n_vars > (i32::MAX as u32) {
+        return -2;
     }
     let fstream = if formula_len == 0 {
         &[]
@@ -481,14 +512,34 @@ pub unsafe extern "C" fn vl_wasm_rup_verify_at(
             cid_count += 1;
 
             if !base_unsat {
-                if norm_len == 1 {
-                    let l = lit_pool[start_pool];
-                    let lv = lit_val(assigns, l);
-                    if lv == A_FALSE {
+                // Maintain 2-watched-literal invariant against already-propagated level-0 units:
+                // partition UNDEF literals to the front; promote to L0 unit if exactly 1 UNDEF!
+                let mut satisfied_l0 = false;
+                let mut undef_count = 0usize;
+                let mut k = 0usize;
+                while k < norm_len {
+                    let lk = lit_pool[start_pool + k];
+                    let lv = lit_val(assigns, lk);
+                    if lv == A_TRUE {
+                        satisfied_l0 = true;
+                        break;
+                    }
+                    if lv == A_UNDEF {
+                        let tmp = lit_pool[start_pool + undef_count];
+                        lit_pool[start_pool + undef_count] = lk;
+                        lit_pool[start_pool + k] = tmp;
+                        undef_count += 1;
+                    }
+                    k += 1;
+                }
+
+                if !satisfied_l0 {
+                    if undef_count == 0 {
                         base_unsat = true;
-                    } else if lv == A_UNDEF {
-                        assigns[lit_var(l)] = lit_sign_val(l);
-                        trail[trail_len] = l;
+                    } else if undef_count == 1 {
+                        let u = lit_pool[start_pool];
+                        assigns[lit_var(u)] = lit_sign_val(u);
+                        trail[trail_len] = u;
                         trail_len += 1;
                         let mut bq = base_len;
                         if bcp_intrusive(
@@ -505,18 +556,18 @@ pub unsafe extern "C" fn vl_wasm_rup_verify_at(
                             base_unsat = true;
                         }
                         base_len = trail_len;
+                    } else {
+                        let l0 = lit_pool[start_pool];
+                        let l1 = lit_pool[start_pool + 1];
+                        let n0 = (cid << 1) as u32;
+                        let n1 = ((cid << 1) | 1) as u32;
+                        let h0 = lit_neg(l0) as usize;
+                        let h1 = lit_neg(l1) as usize;
+                        watch_next[n0 as usize] = watch_head[h0];
+                        watch_head[h0] = n0;
+                        watch_next[n1 as usize] = watch_head[h1];
+                        watch_head[h1] = n1;
                     }
-                } else {
-                    let l0 = lit_pool[start_pool];
-                    let l1 = lit_pool[start_pool + 1];
-                    let n0 = (cid << 1) as u32;
-                    let n1 = ((cid << 1) | 1) as u32;
-                    let h0 = lit_neg(l0) as usize;
-                    let h1 = lit_neg(l1) as usize;
-                    watch_next[n0 as usize] = watch_head[h0];
-                    watch_head[h0] = n0;
-                    watch_next[n1 as usize] = watch_head[h1];
-                    watch_head[h1] = n1;
                 }
             }
         }

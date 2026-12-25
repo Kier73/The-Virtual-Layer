@@ -124,7 +124,9 @@ def verify_antihydra_raw_tm_correspondence(
                     expected_a, expected_b, exp_halt = antihydra_step(expected_a, expected_b)
                     if exp_halt:
                         raise RuntimeError("Macro recurrence predicted halt before TM halted")
-                    want_bits = ("1" * expected_b) + "0" + ("1" * (expected_a - 4))
+                    want_bits = (
+                        (("1" * expected_b) + "0") if expected_b > 0 else ""
+                    ) + ("1" * (expected_a - 4))
                     if bits != want_bits:
                         raise RuntimeError(
                             f"Raw TM tape mismatch at macro t={len(macro_matches)} (step {step}): "
@@ -172,6 +174,7 @@ class TwoAdicAntihydraAccelerator:
         c_tbl = [0] * self.mod
         db_tbl = [0] * self.mod
         min_db_tbl = [0] * self.mod
+        max_db_tbl = [0] * self.mod
         odd_tbl = [0] * self.mod
         parity_vecs_seen: set[int] = set()
 
@@ -180,6 +183,7 @@ class TwoAdicAntihydraAccelerator:
             c = 0
             db = 0
             min_db = 0
+            max_db = 0
             odds = 0
             pvec = 0
             for j in range(k):
@@ -188,6 +192,7 @@ class TwoAdicAntihydraAccelerator:
                     c *= 3
                     a *= 3
                     db += 2
+                    max_db = max(max_db, db)
                 else:
                     pvec |= 1 << j
                     # a' = (3a - 1) / 2; track affine constant: 3*(3^j x - c)/2^j - 1 = (3^{j+1} x - (3c + 2^j))/2^{j+1}
@@ -199,12 +204,14 @@ class TwoAdicAntihydraAccelerator:
             c_tbl[r] = c
             db_tbl[r] = db
             min_db_tbl[r] = min_db
+            max_db_tbl[r] = max_db
             odd_tbl[r] = odds
             parity_vecs_seen.add(pvec)
 
         self.c_tbl = c_tbl
         self.db_tbl = db_tbl
         self.min_db_tbl = min_db_tbl
+        self.max_db_tbl = max_db_tbl
         self.odd_tbl = odd_tbl
         # Exact mathematical theorem: gcd(3, 2) = 1 => r |-> parity_vector(r) is a bijection on {0,1}^k!
         self.parity_map_bijective = len(parity_vecs_seen) == self.mod
@@ -217,15 +224,16 @@ class TwoAdicAntihydraAccelerator:
         steps: int,
     ) -> dict[str, Any]:
         """Advance `(a0, b0)` by exactly `steps` macro-steps with sound intermediate halt guarding."""
-        if steps < 0:
-            raise ValueError("steps must be non-negative")
+        if type(a0) is not int or type(b0) is not int or type(steps) is not int:
+            raise ValueError("a0, b0, and steps must be strict integers")
+        if a0 < 0 or b0 < 0 or steps < 0:
+            raise ValueError("a0, b0, and steps must be non-negative")
         t0 = time.perf_counter()
         a = a0
         b = b0
         done = 0
         min_b = b0
         max_b = b0
-        odd_steps = 0
         block_jumps = 0
         single_steps = 0
         halted = False
@@ -237,7 +245,7 @@ class TwoAdicAntihydraAccelerator:
         c_tbl = self.c_tbl
         db_tbl = self.db_tbl
         min_db_tbl = self.min_db_tbl
-        odd_tbl = self.odd_tbl
+        max_db_tbl = self.max_db_tbl
 
         while done < steps:
             rem = steps - done
@@ -247,9 +255,8 @@ class TwoAdicAntihydraAccelerator:
                     # Guaranteed NO halt inside this k-step block!
                     a = (pow3 * a - c_tbl[r]) >> k
                     min_b = min(min_b, b + min_db_tbl[r])
+                    max_b = max(max_b, b + max_db_tbl[r])
                     b += db_tbl[r]
-                    max_b = max(max_b, b)
-                    odd_steps += odd_tbl[r]
                     done += k
                     block_jumps += 1
                     continue
@@ -260,14 +267,9 @@ class TwoAdicAntihydraAccelerator:
             min_b = min(min_b, b)
             max_b = max(max_b, b)
             if is_halt:
-                odd_steps += 1
                 halted = True
                 halt_step = done
                 break
-            # Determine if that single step was odd via delta_b = -1 vs +2
-            # (simpler: track parity before step)
-            # Note: since we already mutated a, re-track via b change:
-            # Handled cleanly below using exact algebraic identity b - b0 = 2*even - odd = 2*done - 3*odd!
 
         # Exact algebraic identity (Lean Theorem): b - b0 = 2*done - 3*odd_steps => odd_steps = (2*done - (b - b0)) // 3
         total_odds_exact = (2 * done - (b - b0)) // 3
@@ -295,16 +297,30 @@ class TwoAdicAntihydraAccelerator:
     def cross_check_exact_oracle(self, a0: int = 8, b0: int = 0, steps: int = 2048) -> bool:
         """Bit-for-bit oracle parity check between k-step block accelerator and single-step H(a,b)."""
         a_ref, b_ref = a0, b0
+        min_b_ref = b0
+        max_b_ref = b0
         halted_ref = False
-        for _ in range(steps):
+        halt_step_ref: int | None = None
+        odds_ref = 0
+        for s in range(1, steps + 1):
+            was_odd = (a_ref & 1) == 1
             a_ref, b_ref, h = antihydra_step(a_ref, b_ref)
+            if was_odd:
+                odds_ref += 1
+            min_b_ref = min(min_b_ref, b_ref)
+            max_b_ref = max(max_b_ref, b_ref)
             if h:
                 halted_ref = True
+                halt_step_ref = s
                 break
         res = self.advance(a0, b0, steps)
         return (
             res["halted"] == halted_ref
+            and res["halt_step"] == halt_step_ref
             and res["final_b"] == b_ref
+            and res["min_b"] == min_b_ref
+            and res["max_b"] == max_b_ref
+            and res["odd_steps"] == odds_ref
             and res["final_a_bit_length"] == a_ref.bit_length()
             and res["final_a_mod_2p64"] == (a_ref & ((1 << 64) - 1))
         )
@@ -342,6 +358,8 @@ class GeneralizedCollatzMachine:
             if (r.mul * r.residue + r.add) % self.divisor != 0:
                 raise ValueError(f"Rule for residue {r.residue} does not divide cleanly by {self.divisor}")
             seen.add(r.residue)
+        # Canonicalize rule table by residue so `self.rules[a % self.divisor]` is always exact
+        object.__setattr__(self, "rules", tuple(sorted(self.rules, key=lambda r: r.residue)))
 
     def step(self, a: int, b: int) -> tuple[int, int, bool]:
         rule = self.rules[a % self.divisor]
@@ -371,6 +389,13 @@ def prove_non_halting_modular_invariant(
        $r' \\equiv r \\pmod M$ into $S \\bmod M$), closure is 100% sound for ALL integers $x \\equiv r \\pmod M$!
     """
     d = machine.divisor
+    if machine.b0 < 0:
+        return {
+            "machine": machine.name,
+            "verdict": "HALTED",
+            "halt_step": 0,
+            "certificate_verified": True,
+        }
     # Simulate safe prefix to enter any eventual modular attractor
     prefix_states: list[tuple[int, int]] = [(machine.a0, machine.b0)]
     a, b = machine.a0, machine.b0

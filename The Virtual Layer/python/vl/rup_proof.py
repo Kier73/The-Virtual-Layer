@@ -39,8 +39,8 @@ class RupProofError(ValueError):
 
 def encode_clauses_to_stream(n_vars: int, clauses: Sequence[Sequence[int]]) -> array:
     """Encode DIMACS clauses into a canonical flat 0-terminated `int32` stream."""
-    if type(n_vars) is not int or n_vars < 0:
-        raise RupProofError(f"n_vars must be a non-negative int, got {n_vars!r}")
+    if type(n_vars) is not int or n_vars < 0 or n_vars > 0x7FFF_FFFF:
+        raise RupProofError(f"n_vars must be an int in [0, 2^31 - 1], got {n_vars!r}")
     out = array("i")
     for cl in clauses:
         for lit in cl:
@@ -126,7 +126,7 @@ def verify_rup_python(
 ) -> dict[str, Any]:
     """Completely independent zero-dependency pure-Python 2-watched-literal RUP verifier."""
     t0 = time.perf_counter()
-    if type(n_vars) is not int or n_vars < 0:
+    if type(n_vars) is not int or n_vars < 0 or n_vars > 0x7FFF_FFFF:
         return {"valid": False, "error": "invalid_n_vars", "elapsed_ms": 0.0}
     if not proof_clauses:
         return {"valid": False, "error": "empty_proof", "elapsed_ms": 0.0}
@@ -272,20 +272,31 @@ def verify_rup_python(
             cid = len(clauses_db)
             clauses_db.append(lits)
             if not base_unsat:
-                if len(lits) == 1:
-                    l0 = lits[0]
-                    lv = lit_val(l0)
-                    if lv == 0:
+                # Maintain 2-watched-literal invariant against already-propagated level-0 units:
+                # partition UNDEF literals to the front; promote to L0 unit if exactly 1 UNDEF!
+                satisfied_l0 = False
+                undef_count = 0
+                for k in range(len(lits)):
+                    lv = lit_val(lits[k])
+                    if lv == 1:
+                        satisfied_l0 = True
+                        break
+                    if lv == -1:
+                        lits[undef_count], lits[k] = lits[k], lits[undef_count]
+                        undef_count += 1
+                if not satisfied_l0:
+                    if undef_count == 0:
                         base_unsat = True
-                    elif lv == -1:
-                        assigns[l0 >> 1] = 1 - (l0 & 1)
-                        trail.append(l0)
+                    elif undef_count == 1:
+                        u = lits[0]
+                        assigns[u >> 1] = 1 - (u & 1)
+                        trail.append(u)
                         if bcp(base_len):
                             base_unsat = True
                         base_len = len(trail)
-                else:
-                    watches[lits[0] ^ 1].append(cid)
-                    watches[lits[1] ^ 1].append(cid)
+                    else:
+                        watches[lits[0] ^ 1].append(cid)
+                        watches[lits[1] ^ 1].append(cid)
     except RupProofError as exc:
         return {
             "valid": False,
