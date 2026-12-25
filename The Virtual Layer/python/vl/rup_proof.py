@@ -575,6 +575,7 @@ def solve_and_certify_cnf_3way(
     raw_clause_count: int | None = None,
     max_conflicts: int = 500_000,
     include_wasm: bool = True,
+    return_trimmed_clauses: bool = False,
 ) -> dict[str, Any]:
     """Solve CNF in native Rust CDCL and independently certify:
     - SAT: verify model against all raw clauses (and full clauses).
@@ -656,6 +657,8 @@ def solve_and_certify_cnf_3way(
                 "wasm_imports": wasm_info["wasm_imports"] if wasm_info else None,
             }
         )
+        if return_trimmed_clauses:
+            out["trimmed_clauses"] = trimmed_clauses
         return out
 
     out["certified"] = False

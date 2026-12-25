@@ -2628,6 +2628,259 @@ export function runSelftest(vectorsPath = null) {
     stage27Checks++;
   }
 
+  // Stage 30 selftest: `vl.rup-certificate.v1` (#38) & `vl.handwritten-ai.v1` (#39)
+  let stage30Checks = 0;
+  const rupFL0 = [[-1], [-2], [1, 3, 4], [1, 3, -4], [2, -3, 5], [2, -3, -5]];
+  const rupPL0 = [[1, 3], []];
+  const rupFSha = sha256DimacsStreamJs(5, rupFL0, "selftest_f");
+  const rupPSha = sha256DimacsStreamJs(5, rupPL0, "selftest_p");
+  const rupBody = {
+    contains_float: false,
+    core_formula_clauses: 6,
+    formula_sha256: rupFSha,
+    inline_witness: {
+      formula_clauses: rupFL0,
+      model: null,
+      proof_clauses: rupPL0,
+    },
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.Stage30ComputationSoundness",
+      theorem: "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+      zero_sorry_verified: true,
+    },
+    n_clauses: 6,
+    n_vars: 5,
+    problem_id: "selftest_l0_2wl_unsat",
+    proof_mode: "INLINE_WITNESS",
+    proof_sha256: rupPSha,
+    raw_proof_steps: 2,
+    schema: "vl.rup-certificate.v1",
+    status: "CERTIFIED_UNSAT_RUP",
+    trimmed_proof_steps: 2,
+    verifiers_passed: ["lean4", "python", "rust", "wasm0"],
+    wasm_imports: 0,
+  };
+  const rupOk = { ...rupBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupBody) };
+  if (auditRupCertificateReceipt(rupOk).status !== "PASS") {
+    throw new AuditError("Valid vl.rup-certificate.v1 (UNSAT) failed selftest");
+  }
+  stage30Checks++;
+
+  const rupSatF = [[1, 2], [-1, 3], [-2, -3]];
+  const rupSatM = [1, 0, 1];
+  const rupSatBody = {
+    contains_float: false,
+    core_formula_clauses: 0,
+    formula_sha256: sha256DimacsStreamJs(3, rupSatF, "selftest_sat_f"),
+    inline_witness: {
+      formula_clauses: rupSatF,
+      model: rupSatM,
+      proof_clauses: null,
+    },
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.Stage30ComputationSoundness",
+      theorem: "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound",
+      zero_sorry_verified: true,
+    },
+    n_clauses: 3,
+    n_vars: 3,
+    problem_id: "selftest_sat_3cnf",
+    proof_mode: "INLINE_WITNESS",
+    proof_sha256: crypto.createHash("sha256").update(Buffer.from(rupSatM)).digest("hex"),
+    raw_proof_steps: 0,
+    schema: "vl.rup-certificate.v1",
+    status: "CERTIFIED_SAT_MODEL",
+    trimmed_proof_steps: 0,
+    verifiers_passed: ["python", "rust"],
+    wasm_imports: -1,
+  };
+  const rupSatOk = { ...rupSatBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupSatBody) };
+  if (auditRupCertificateReceipt(rupSatOk).status !== "PASS") {
+    throw new AuditError("Valid vl.rup-certificate.v1 (SAT) failed selftest");
+  }
+  stage30Checks++;
+
+  const rupExtBody = {
+    ...rupBody,
+    inline_witness: null,
+    problem_id: "selftest_external_deep_unsat",
+    proof_mode: "EXTERNAL_DIGEST_3WAY",
+    raw_proof_steps: 208106,
+    trimmed_proof_steps: 96850,
+    verifiers_passed: ["python", "rust", "wasm0"],
+  };
+  const rupExtOk = { ...rupExtBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupExtBody) };
+  if (auditRupCertificateReceipt(rupExtOk).status !== "PASS") {
+    throw new AuditError("Valid vl.rup-certificate.v1 (EXTERNAL) failed selftest");
+  }
+  stage30Checks++;
+
+  const rupRefP = [[]];
+  const rupRefBody = {
+    ...rupBody,
+    core_formula_clauses: 0,
+    inline_witness: {
+      formula_clauses: rupFL0,
+      model: null,
+      proof_clauses: rupRefP,
+    },
+    problem_id: "selftest_refused_bogus_empty",
+    proof_sha256: sha256DimacsStreamJs(5, rupRefP, "selftest_ref_p"),
+    raw_proof_steps: 1,
+    status: "REFUSED_INVALID_PROOF",
+    trimmed_proof_steps: 1,
+    verifiers_passed: [],
+    wasm_imports: 0,
+  };
+  const rupRefOk = { ...rupRefBody, receipt_digest: domainDigest("vl.rup-certificate.v1", rupRefBody) };
+  if (auditRupCertificateReceipt(rupRefOk).status !== "PASS") {
+    throw new AuditError("Valid vl.rup-certificate.v1 (REFUSED) failed selftest");
+  }
+  stage30Checks++;
+
+  const badRupTrail = [[1, 3], [], [1]];
+  const badRupMissingEmpty = [[1, 3]];
+  const badRupBogus = [[]];
+  const badSatM = [0, 0, 1];
+  for (const badRupB of [
+    { ...rupBody, contains_float: true },
+    { ...rupBody, wasm_imports: 1 },
+    { ...rupBody, lean_soundness: { ...rupBody.lean_soundness, zero_sorry_verified: false } },
+    {
+      ...rupBody,
+      inline_witness: { ...rupBody.inline_witness, proof_clauses: badRupBogus },
+      proof_sha256: sha256DimacsStreamJs(5, badRupBogus, "bad_bogus"),
+      trimmed_proof_steps: 1,
+    },
+    {
+      ...rupBody,
+      inline_witness: { ...rupBody.inline_witness, proof_clauses: badRupTrail },
+      proof_sha256: sha256DimacsStreamJs(5, badRupTrail, "bad_trail"),
+      raw_proof_steps: 3,
+      trimmed_proof_steps: 3,
+    },
+    {
+      ...rupBody,
+      inline_witness: { ...rupBody.inline_witness, proof_clauses: badRupMissingEmpty },
+      proof_sha256: sha256DimacsStreamJs(5, badRupMissingEmpty, "bad_no_empty"),
+      trimmed_proof_steps: 1,
+    },
+    {
+      ...rupSatBody,
+      inline_witness: { ...rupSatBody.inline_witness, model: badSatM },
+      proof_sha256: crypto.createHash("sha256").update(Buffer.from(badSatM)).digest("hex"),
+    },
+    { ...rupExtBody, verifiers_passed: ["python", "rust"], wasm_imports: -1 },
+    { ...rupBody, status: "REFUSED_INVALID_PROOF", verifiers_passed: [] },
+  ]) {
+    const badRup = { ...badRupB, receipt_digest: domainDigest("vl.rup-certificate.v1", badRupB) };
+    let rejected = false;
+    try {
+      auditRupCertificateReceipt(badRup);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.rup-certificate.v1 unexpectedly accepted");
+    stage30Checks++;
+  }
+
+  const haiAut = {
+    actions: ["key", "go", "reset"],
+    distinguishing_suffixes: [[], ["go"], ["key", "go"]],
+    initial_state: 0,
+    observations: [[0, 0], [0, 0], [1, 0], [0, 0]],
+    state_count: 4,
+    state_prefixes: [[], ["key"], ["key", "go"], ["go"]],
+    transitions: [[1, 3, 0], [1, 2, 0], [2, 2, 0], [3, 3, 0]],
+  };
+  const haiArtDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
+    automaton: haiAut,
+    network_digest: zero64s19,
+    schema: "tempsynth.handwritten-q16-automaton.v1",
+  });
+  const haiBody = {
+    automaton: haiAut,
+    contains_float: false,
+    drift_adaptation: {
+      drift_witness: ["go", "key", "go"],
+      monotone_suffix_retention: true,
+      v1_predicted_obs: [1, 0],
+      v1_state_count: 3,
+      v1_suffix_count: 3,
+      v2_actual_obs: [0, 0],
+      v2_state_count: 4,
+      v2_suffix_count: 4,
+    },
+    handwritten_artifact_digest: haiArtDg,
+    lean_soundness: {
+      lean_file_sha256: zero64s19,
+      module: "VLMath.Core.Stage30ComputationSoundness",
+      theorem: "VLMath.Stage30ComputationSoundness.q16_handwritten_automaton_readout_exact",
+      zero_sorry_verified: true,
+    },
+    network_digest: zero64s19,
+    network_input_size: 7,
+    network_nonzero_weights: 39,
+    network_output_size: 6,
+    schema: "vl.handwritten-ai.v1",
+    status: "VERIFIED_HANDWRITTEN_SILICON_AI",
+    vdna_lowering: {
+      all_transitions_exact: true,
+      ecc: "rs32_28",
+      tile_count: 18,
+      transitions_verified_0_lsb: 12,
+    },
+    verilog_rtl: {
+      iverilog_0_lsb_exact: true,
+      iverilog_simulated: true,
+      module_name: "vl_handwritten_ai_v2_tile",
+      verilog_bytes: 12602,
+      verilog_sha256: zero64s19,
+      zero_float_audit_pass: true,
+    },
+    vlmath_crosscheck: {
+      agrees_with_active_lstar: true,
+      vlmath_class_count: 4,
+      vlmath_refinement_rounds: 2,
+      witness_moore_bounded: true,
+    },
+  };
+  const haiOk = { ...haiBody, receipt_digest: domainDigest("vl.handwritten-ai.v1", haiBody) };
+  if (auditHandwrittenAiReceipt(haiOk).status !== "PASS") {
+    throw new AuditError("Valid vl.handwritten-ai.v1 failed selftest");
+  }
+  stage30Checks++;
+
+  const nonMinAut = { ...haiAut, distinguishing_suffixes: [[]] };
+  const nonMinDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
+    automaton: nonMinAut,
+    network_digest: zero64s19,
+    schema: "tempsynth.handwritten-q16-automaton.v1",
+  });
+  for (const badHwB of [
+    { ...haiBody, contains_float: true },
+    { ...haiBody, automaton: nonMinAut, handwritten_artifact_digest: nonMinDg },
+    { ...haiBody, network_nonzero_weights: 38 },
+    { ...haiBody, drift_adaptation: { ...haiBody.drift_adaptation, v1_predicted_obs: [0, 0] } },
+    { ...haiBody, drift_adaptation: { ...haiBody.drift_adaptation, v2_actual_obs: [1, 0] } },
+    { ...haiBody, drift_adaptation: { ...haiBody.drift_adaptation, v2_suffix_count: 2 } },
+    { ...haiBody, vdna_lowering: { ...haiBody.vdna_lowering, transitions_verified_0_lsb: 11 } },
+    { ...haiBody, verilog_rtl: { ...haiBody.verilog_rtl, iverilog_0_lsb_exact: false } },
+    { ...haiBody, lean_soundness: { ...haiBody.lean_soundness, zero_sorry_verified: false } },
+  ]) {
+    const badHw = { ...badHwB, receipt_digest: domainDigest("vl.handwritten-ai.v1", badHwB) };
+    let rejected = false;
+    try {
+      auditHandwrittenAiReceipt(badHw);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.handwritten-ai.v1 unexpectedly accepted");
+    stage30Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -2648,6 +2901,7 @@ export function runSelftest(vectorsPath = null) {
     stage25_checks: stage25Checks,
     stage26_checks: stage26Checks,
     stage27_checks: stage27Checks,
+    stage30_checks: stage30Checks,
     stage56_checks: stage56Checks,
     stage7_checks: stage7Checks,
     stage9_checks: stage9Checks,
@@ -7395,6 +7649,795 @@ export function auditEpistemicPhysicsReceipt(bundle) {
   };
 }
 
+function sha256DimacsStreamJs(nVars, clauses, label) {
+  if (!Array.isArray(clauses)) {
+    throw new AuditError(`${label} must be a JSON array of clauses`);
+  }
+  const h = crypto.createHash("sha256");
+  const zeroBuf = Buffer.alloc(4);
+  const litBuf = Buffer.alloc(4);
+  for (let ci = 0; ci < clauses.length; ci++) {
+    const cl = clauses[ci];
+    if (!Array.isArray(cl)) {
+      throw new AuditError(`${label}[${ci}] must be an array of non-zero int literals`);
+    }
+    for (let li = 0; li < cl.length; li++) {
+      const lit = cl[li];
+      if (typeof lit !== "number" || !Number.isSafeInteger(lit) || lit === 0 || Math.abs(lit) > nVars) {
+        throw new AuditError(`${label}[${ci}][${li}] invalid literal ${lit} for n_vars=${nVars}`);
+      }
+      litBuf.writeInt32LE(lit, 0);
+      h.update(litBuf);
+    }
+    h.update(zeroBuf);
+  }
+  return h.digest("hex");
+}
+
+function normalizeRupClauseJs(rawLits, nVars) {
+  if (rawLits.length === 0) return [];
+  const encSet = new Set();
+  for (const d of rawLits) {
+    if (typeof d !== "number" || !Number.isSafeInteger(d) || d === 0 || Math.abs(d) > nVars) {
+      throw new AuditError(`Invalid RUP literal ${d} for n_vars=${nVars}`);
+    }
+    const v = Math.abs(d) - 1;
+    encSet.add((v * 2) + (d < 0 ? 1 : 0));
+  }
+  const enc = Array.from(encSet).sort((a, b) => a - b);
+  for (let i = 0; i + 1 < enc.length; i++) {
+    if ((enc[i] ^ 1) === enc[i + 1]) return null;
+  }
+  return enc;
+}
+
+function verifyRupStandaloneJs(nVars, formulaClauses, proofClauses) {
+  if (proofClauses.length === 0) return [false, "empty_proof"];
+  const assigns = new Int8Array(nVars);
+  assigns.fill(-1);
+  const watches = Array.from({ length: 2 * nVars }, () => []);
+  const clausesDb = [];
+  const trail = [];
+
+  const litVal = (lit) => {
+    const v = assigns[lit >>> 1];
+    if (v === -1) return -1;
+    return v === (1 - (lit & 1)) ? 1 : 0;
+  };
+
+  const bcp = (qhead) => {
+    while (qhead < trail.length) {
+      const p = trail[qhead++];
+      const falseLit = p ^ 1;
+      const ws = watches[p];
+      let i = 0;
+      let j = 0;
+      const wlen = ws.length;
+      let conflict = false;
+      while (i < wlen) {
+        const cid = ws[i];
+        const cl = clausesDb[cid];
+        if (cl[0] === falseLit) {
+          const tmp = cl[0];
+          cl[0] = cl[1];
+          cl[1] = tmp;
+        }
+        const first = cl[0];
+        const fv = litVal(first);
+        if (fv === 1) {
+          ws[j++] = cid;
+          i++;
+          continue;
+        }
+        let found = false;
+        for (let k = 2; k < cl.length; k++) {
+          if (litVal(cl[k]) !== 0) {
+            const tmp = cl[1];
+            cl[1] = cl[k];
+            cl[k] = tmp;
+            watches[cl[1] ^ 1].push(cid);
+            found = true;
+            break;
+          }
+        }
+        if (found) {
+          i++;
+          continue;
+        }
+        ws[j++] = cid;
+        i++;
+        if (fv === 0) {
+          conflict = true;
+          while (i < wlen) ws[j++] = ws[i++];
+          break;
+        }
+        assigns[first >>> 1] = 1 - (first & 1);
+        trail.push(first);
+      }
+      ws.length = j;
+      if (conflict) return true;
+    }
+    return false;
+  };
+
+  let baseUnsat = false;
+  for (const raw of formulaClauses) {
+    const lits = normalizeRupClauseJs(raw, nVars);
+    if (lits === null) continue;
+    const cid = clausesDb.length;
+    clausesDb.push(lits);
+    if (baseUnsat) continue;
+    if (lits.length === 0) {
+      baseUnsat = true;
+    } else if (lits.length === 1) {
+      const l0 = lits[0];
+      const lv = litVal(l0);
+      if (lv === 0) baseUnsat = true;
+      else if (lv === -1) {
+        assigns[l0 >>> 1] = 1 - (l0 & 1);
+        trail.push(l0);
+      }
+    } else {
+      watches[lits[0] ^ 1].push(cid);
+      watches[lits[1] ^ 1].push(cid);
+    }
+  }
+
+  if (!baseUnsat && bcp(0)) baseUnsat = true;
+  let baseLen = trail.length;
+
+  let derivedEmpty = false;
+  const nSteps = proofClauses.length;
+  for (let idx = 0; idx < nSteps; idx++) {
+    const isLast = idx + 1 === nSteps;
+    const lits = normalizeRupClauseJs(proofClauses[idx], nVars);
+    if (lits === null) {
+      if (isLast) return [false, "missing_empty_clause"];
+      continue;
+    }
+    if (!baseUnsat) {
+      let rupOk = false;
+      for (const lEnc of lits) {
+        const neg = lEnc ^ 1;
+        const lv = litVal(neg);
+        if (lv === 0) {
+          rupOk = true;
+          break;
+        }
+        if (lv === -1) {
+          assigns[neg >>> 1] = 1 - (neg & 1);
+          trail.push(neg);
+        }
+      }
+      if (!rupOk) rupOk = bcp(baseLen);
+      while (trail.length > baseLen) {
+        const tlit = trail.pop();
+        assigns[tlit >>> 1] = -1;
+      }
+      if (!rupOk) return [false, `rup_step_failed:${idx}`];
+    }
+    if (lits.length === 0) {
+      derivedEmpty = true;
+      if (!isLast) return [false, "trailing_clauses_after_empty"];
+      break;
+    }
+    const cid = clausesDb.length;
+    clausesDb.push(lits);
+    if (!baseUnsat) {
+      let satisfiedL0 = false;
+      let undefCount = 0;
+      for (let k = 0; k < lits.length; k++) {
+        const lv = litVal(lits[k]);
+        if (lv === 1) {
+          satisfiedL0 = true;
+          break;
+        }
+        if (lv === -1) {
+          const tmp = lits[undefCount];
+          lits[undefCount] = lits[k];
+          lits[k] = tmp;
+          undefCount++;
+        }
+      }
+      if (!satisfiedL0) {
+        if (undefCount === 0) {
+          baseUnsat = true;
+        } else if (undefCount === 1) {
+          const u = lits[0];
+          assigns[u >>> 1] = 1 - (u & 1);
+          trail.push(u);
+          if (bcp(baseLen)) baseUnsat = true;
+          baseLen = trail.length;
+        } else {
+          watches[lits[0] ^ 1].push(cid);
+          watches[lits[1] ^ 1].push(cid);
+        }
+      }
+    }
+  }
+  if (!derivedEmpty) return [false, "missing_empty_clause"];
+  return [true, "ok"];
+}
+
+export function auditRupCertificateReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("RupCertificateReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "contains_float",
+    "core_formula_clauses",
+    "formula_sha256",
+    "inline_witness",
+    "lean_soundness",
+    "n_clauses",
+    "n_vars",
+    "problem_id",
+    "proof_mode",
+    "proof_sha256",
+    "raw_proof_steps",
+    "receipt_digest",
+    "schema",
+    "status",
+    "trimmed_proof_steps",
+    "verifiers_passed",
+    "wasm_imports",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("RupCertificateReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.rup-certificate.v1") {
+    throw new AuditError("RupCertificateReceipt schema must be vl.rup-certificate.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("RupCertificateReceipt must declare contains_float=false");
+  }
+  if (typeof bundle.problem_id !== "string" || !bundle.problem_id.trim()) {
+    throw new AuditError("RupCertificateReceipt problem_id must be a non-empty string");
+  }
+  const verdict = bundle.status;
+  if (
+    verdict !== "CERTIFIED_UNSAT_RUP" &&
+    verdict !== "CERTIFIED_SAT_MODEL" &&
+    verdict !== "REFUSED_INVALID_PROOF"
+  ) {
+    throw new AuditError(`RupCertificateReceipt invalid status ${verdict}`);
+  }
+  const proofMode = bundle.proof_mode;
+  if (proofMode !== "INLINE_WITNESS" && proofMode !== "EXTERNAL_DIGEST_3WAY") {
+    throw new AuditError(`RupCertificateReceipt invalid proof_mode ${proofMode}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`RupCertificateReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const nVars = reqInt(bundle.n_vars, "n_vars", 1, 0x7fffffff);
+  const nClauses = reqInt(bundle.n_clauses, "n_clauses", 1);
+  const rawSteps = reqInt(bundle.raw_proof_steps, "raw_proof_steps", 0);
+  const trimSteps = reqInt(bundle.trimmed_proof_steps, "trimmed_proof_steps", 0);
+  const coreCls = reqInt(bundle.core_formula_clauses, "core_formula_clauses", 0, nClauses);
+  const wasmImp = reqInt(bundle.wasm_imports, "wasm_imports", -1);
+  const formulaSha = requireSha256HexJs(bundle.formula_sha256, "formula_sha256");
+  const proofSha = requireSha256HexJs(bundle.proof_sha256, "proof_sha256");
+
+  const vp = bundle.verifiers_passed;
+  const validVerifiers = new Set(["lean4", "python", "rust", "wasm0"]);
+  if (!Array.isArray(vp) || !vp.every((v) => typeof v === "string" && validVerifiers.has(v))) {
+    throw new AuditError("RupCertificateReceipt invalid verifiers_passed");
+  }
+  const sortedVp = Array.from(new Set(vp)).sort(compareCodePoints);
+  if (sortedVp.length !== vp.length || vp.some((v, i) => v !== sortedVp[i])) {
+    throw new AuditError("RupCertificateReceipt verifiers_passed must be sorted and unique");
+  }
+  if (vp.includes("wasm0") && wasmImp !== 0) {
+    throw new AuditError("RupCertificateReceipt wasm0 verifier requires wasm_imports == 0");
+  }
+
+  const ls = bundle.lean_soundness;
+  if (!hasExactKeysJs(ls, ["lean_file_sha256", "module", "theorem", "zero_sorry_verified"])) {
+    throw new AuditError("RupCertificateReceipt invalid lean_soundness");
+  }
+  requireSha256HexJs(ls.lean_file_sha256, "lean_file_sha256");
+  if (
+    ls.module !== "VLMath.Core.Stage30ComputationSoundness" &&
+    ls.module !== "VLMath.Core.Stage30WitnessBridge"
+  ) {
+    throw new AuditError("RupCertificateReceipt invalid lean_soundness.module");
+  }
+  if (
+    ls.theorem !== "VLMath.Stage30ComputationSoundness.rup_proof_unsat_sound" &&
+    ls.theorem !== "VLMath.Stage30WitnessBridge.checkHintedRUP_unsat_sound"
+  ) {
+    throw new AuditError("RupCertificateReceipt invalid lean_soundness.theorem");
+  }
+  if (typeof ls.zero_sorry_verified !== "boolean") {
+    throw new AuditError("RupCertificateReceipt zero_sorry_verified must be bool");
+  }
+
+  const iw = bundle.inline_witness;
+  let inlineReplayed = false;
+  if (proofMode === "INLINE_WITNESS") {
+    if (!hasExactKeysJs(iw, ["formula_clauses", "model", "proof_clauses"])) {
+      throw new AuditError("RupCertificateReceipt INLINE_WITNESS requires inline_witness object");
+    }
+    const fCls = iw.formula_clauses;
+    if (!Array.isArray(fCls) || fCls.length !== nClauses) {
+      throw new AuditError("RupCertificateReceipt inline formula_clauses length != n_clauses");
+    }
+    const calcFSha = sha256DimacsStreamJs(nVars, fCls, "formula_clauses");
+    if (calcFSha !== formulaSha) {
+      throw new AuditError("RupCertificateReceipt inline formula_clauses SHA-256 mismatch");
+    }
+
+    if (verdict === "CERTIFIED_UNSAT_RUP") {
+      if (iw.model !== null) {
+        throw new AuditError("CERTIFIED_UNSAT_RUP must have inline_witness.model == null");
+      }
+      const pCls = iw.proof_clauses;
+      if (!Array.isArray(pCls) || pCls.length === 0 || pCls.length !== trimSteps) {
+        throw new AuditError("CERTIFIED_UNSAT_RUP inline proof_clauses length != trimmed_proof_steps");
+      }
+      if (trimSteps > rawSteps || coreCls < 1 || ls.zero_sorry_verified !== true || vp.length === 0) {
+        throw new AuditError("CERTIFIED_UNSAT_RUP violates step/core/Lean/verifier bounds");
+      }
+      const calcPSha = sha256DimacsStreamJs(nVars, pCls, "proof_clauses");
+      if (calcPSha !== proofSha) {
+        throw new AuditError("CERTIFIED_UNSAT_RUP inline proof_clauses SHA-256 mismatch");
+      }
+      const [okRup, errRup] = verifyRupStandaloneJs(nVars, fCls, pCls);
+      if (!okRup) {
+        throw new AuditError(`CERTIFIED_UNSAT_RUP failed standalone zero-import RUP replay: ${errRup}`);
+      }
+      inlineReplayed = true;
+    } else if (verdict === "CERTIFIED_SAT_MODEL") {
+      if (iw.proof_clauses !== null || rawSteps !== 0 || trimSteps !== 0 || coreCls !== 0) {
+        throw new AuditError("CERTIFIED_SAT_MODEL must have proof_clauses=null and zero RUP counts");
+      }
+      if (vp.length === 0) {
+        throw new AuditError("CERTIFIED_SAT_MODEL requires at least one verifier");
+      }
+      const model = iw.model;
+      if (
+        !Array.isArray(model) ||
+        model.length !== nVars ||
+        !model.every((b) => typeof b === "number" && (b === 0 || b === 1))
+      ) {
+        throw new AuditError("CERTIFIED_SAT_MODEL invalid inline model");
+      }
+      const calcMSha = crypto.createHash("sha256").update(Buffer.from(model)).digest("hex");
+      if (calcMSha !== proofSha) {
+        throw new AuditError("CERTIFIED_SAT_MODEL model SHA-256 mismatch");
+      }
+      for (let ci = 0; ci < fCls.length; ci++) {
+        const sat = fCls[ci].some((lit) => (lit > 0 && model[lit - 1] === 1) || (lit < 0 && model[-lit - 1] === 0));
+        if (!sat) throw new AuditError(`CERTIFIED_SAT_MODEL model falsifies clause ${ci}`);
+      }
+      inlineReplayed = true;
+    } else {
+      if (vp.length !== 0) {
+        throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed");
+      }
+      if (iw.proof_clauses !== null) {
+        const pCls = iw.proof_clauses;
+        if (!Array.isArray(pCls)) {
+          throw new AuditError("REFUSED_INVALID_PROOF proof_clauses must be array or null");
+        }
+        const calcPSha = sha256DimacsStreamJs(nVars, pCls, "proof_clauses");
+        if (calcPSha !== proofSha) {
+          throw new AuditError("REFUSED_INVALID_PROOF inline proof_clauses SHA-256 mismatch");
+        }
+        const [okRup] = verifyRupStandaloneJs(nVars, fCls, pCls);
+        if (okRup) {
+          throw new AuditError("REFUSED_INVALID_PROOF falsely refuses a valid RUP proof");
+        }
+        inlineReplayed = true;
+      }
+    }
+  } else {
+    if (iw !== null) {
+      throw new AuditError("EXTERNAL_DIGEST_3WAY must have inline_witness == null");
+    }
+    if (verdict === "CERTIFIED_UNSAT_RUP") {
+      if (
+        ls.zero_sorry_verified !== true ||
+        !vp.includes("rust") ||
+        !vp.includes("wasm0") ||
+        wasmImp !== 0 ||
+        trimSteps < 1 ||
+        trimSteps > rawSteps ||
+        coreCls < 1
+      ) {
+        throw new AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_UNSAT_RUP contradicts multi-substrate invariants");
+      }
+    } else if (verdict === "CERTIFIED_SAT_MODEL") {
+      if (rawSteps !== 0 || trimSteps !== 0 || coreCls !== 0 || vp.length === 0) {
+        throw new AuditError("EXTERNAL_DIGEST_3WAY CERTIFIED_SAT_MODEL contradicts SAT invariants");
+      }
+    } else if (vp.length !== 0) {
+      throw new AuditError("REFUSED_INVALID_PROOF must have empty verifiers_passed");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.rup-certificate.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("RupCertificateReceipt receipt_digest mismatch");
+  }
+  return {
+    inline_replayed: inlineReplayed,
+    n_clauses: nClauses,
+    n_vars: nVars,
+    problem_id: bundle.problem_id,
+    receipt_digest: expRdg,
+    status: "PASS",
+    trimmed_proof_steps: trimSteps,
+    verdict,
+  };
+}
+
+export function auditHandwrittenAiReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("HandwrittenAiReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "automaton",
+    "contains_float",
+    "drift_adaptation",
+    "handwritten_artifact_digest",
+    "lean_soundness",
+    "network_digest",
+    "network_input_size",
+    "network_nonzero_weights",
+    "network_output_size",
+    "receipt_digest",
+    "schema",
+    "status",
+    "vdna_lowering",
+    "verilog_rtl",
+    "vlmath_crosscheck",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("HandwrittenAiReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.handwritten-ai.v1") {
+    throw new AuditError("HandwrittenAiReceipt schema must be vl.handwritten-ai.v1");
+  }
+  if (bundle.contains_float !== false) {
+    throw new AuditError("HandwrittenAiReceipt must declare contains_float=false");
+  }
+  const verdict = bundle.status;
+  if (verdict !== "VERIFIED_HANDWRITTEN_SILICON_AI" && verdict !== "REFUSED_HANDWRITTEN_AI") {
+    throw new AuditError(`HandwrittenAiReceipt invalid status ${verdict}`);
+  }
+  const reqInt = (val, label, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`HandwrittenAiReceipt invalid ${label}`);
+    }
+    return val;
+  };
+  const netDg = requireSha256HexJs(bundle.network_digest, "network_digest");
+  const artDg = requireSha256HexJs(bundle.handwritten_artifact_digest, "handwritten_artifact_digest");
+  const netIn = reqInt(bundle.network_input_size, "network_input_size", 2);
+  const netOut = reqInt(bundle.network_output_size, "network_output_size", 2);
+  const netNnz = reqInt(bundle.network_nonzero_weights, "network_nonzero_weights", 1);
+
+  const aut = bundle.automaton;
+  if (
+    !hasExactKeysJs(aut, [
+      "actions",
+      "distinguishing_suffixes",
+      "initial_state",
+      "observations",
+      "state_count",
+      "state_prefixes",
+      "transitions",
+    ])
+  ) {
+    throw new AuditError("HandwrittenAiReceipt invalid automaton manifest");
+  }
+  const actions = aut.actions;
+  if (
+    !Array.isArray(actions) ||
+    actions.length === 0 ||
+    !actions.every((a) => typeof a === "string" && a.length > 0) ||
+    new Set(actions).size !== actions.length
+  ) {
+    throw new AuditError("HandwrittenAiReceipt automaton.actions must be non-empty unique strings");
+  }
+  const actIdxMap = new Map(actions.map((a, i) => [a, i]));
+  const nAct = actions.length;
+  const nStates = reqInt(aut.state_count, "state_count", 1, 256);
+  const initSt = reqInt(aut.initial_state, "initial_state", 0, nStates - 1);
+
+  const obsRows = aut.observations;
+  if (!Array.isArray(obsRows) || obsRows.length !== nStates) {
+    throw new AuditError("HandwrittenAiReceipt automaton.observations length mismatch");
+  }
+  let obsDim = -1;
+  for (let q = 0; q < nStates; q++) {
+    const row = obsRows[q];
+    if (!Array.isArray(row) || row.length === 0) {
+      throw new AuditError(`HandwrittenAiReceipt observations[${q}] must be non-empty int array`);
+    }
+    if (obsDim === -1) obsDim = row.length;
+    else if (row.length !== obsDim) {
+      throw new AuditError("HandwrittenAiReceipt inconsistent observation dimension");
+    }
+    for (const val of row) reqInt(val, `observations[${q}]`, -32767, 32767);
+  }
+
+  const trRows = aut.transitions;
+  if (!Array.isArray(trRows) || trRows.length !== nStates) {
+    throw new AuditError("HandwrittenAiReceipt automaton.transitions length mismatch");
+  }
+  for (let q = 0; q < nStates; q++) {
+    const row = trRows[q];
+    if (!Array.isArray(row) || row.length !== nAct) {
+      throw new AuditError(`HandwrittenAiReceipt transitions[${q}] length mismatch`);
+    }
+    for (const nxt of row) reqInt(nxt, `transitions[${q}]`, 0, nStates - 1);
+  }
+
+  const stPrefs = aut.state_prefixes;
+  if (!Array.isArray(stPrefs) || stPrefs.length !== nStates) {
+    throw new AuditError("HandwrittenAiReceipt automaton.state_prefixes length mismatch");
+  }
+  for (const w of stPrefs) {
+    if (!Array.isArray(w) || !w.every((a) => typeof a === "string" && actIdxMap.has(a))) {
+      throw new AuditError("HandwrittenAiReceipt invalid word in state_prefixes");
+    }
+  }
+
+  const distSufs = aut.distinguishing_suffixes;
+  if (!Array.isArray(distSufs) || distSufs.length === 0) {
+    throw new AuditError("HandwrittenAiReceipt automaton.distinguishing_suffixes must be non-empty");
+  }
+  for (const w of distSufs) {
+    if (!Array.isArray(w) || !w.every((a) => typeof a === "string" && actIdxMap.has(a))) {
+      throw new AuditError("HandwrittenAiReceipt invalid word in distinguishing_suffixes");
+    }
+  }
+
+  const runAut = (startQ, word) => {
+    let st = startQ;
+    for (const a of word) st = trRows[st][actIdxMap.get(a)];
+    return [st, obsRows[st]];
+  };
+
+  // 1. Replay Moore minimality from first principles
+  const sigs = new Set();
+  for (let q = 0; q < nStates; q++) {
+    sigs.add(JSON.stringify(distSufs.map((suf) => runAut(q, suf)[1])));
+  }
+  const automatonMinimal = sigs.size === nStates;
+
+  // 2. Reconstruct & exhaustively replay exact zero-SGD Q16.16 ReLU circuit
+  if (netIn !== nStates + nAct || netOut !== nStates + obsDim) {
+    throw new AuditError("HandwrittenAiReceipt network_input_size/network_output_size mismatch");
+  }
+  const q16Scale = 65536n;
+  let expNnz = 3 * nStates * nAct;
+  for (let q = 0; q < nStates; q++) {
+    for (let a = 0; a < nAct; a++) {
+      const nxtQ = trRows[q][a];
+      for (const v of obsRows[nxtQ]) {
+        if (v !== 0) expNnz++;
+      }
+    }
+  }
+  if (netNnz !== expNnz) {
+    throw new AuditError(`HandwrittenAiReceipt network_nonzero_weights ${netNnz} != analytic ${expNnz}`);
+  }
+
+  for (let q = 0; q < nStates; q++) {
+    for (let a = 0; a < nAct; a++) {
+      const z = new Array(nStates + nAct).fill(0n);
+      z[q] = q16Scale;
+      z[nStates + a] = q16Scale;
+      const hVec = [];
+      for (let s = 0; s < nStates; s++) {
+        for (let b = 0; b < nAct; b++) {
+          const pre = z[s] + z[nStates + b] - q16Scale;
+          hVec.push(pre > 0n ? pre : 0n);
+        }
+      }
+      const outSt = new Array(nStates).fill(0n);
+      const outObs = new Array(obsDim).fill(0n);
+      for (let s = 0; s < nStates; s++) {
+        for (let b = 0; b < nAct; b++) {
+          const hv = hVec[s * nAct + b];
+          if (hv !== 0n) {
+            const tgt = trRows[s][b];
+            outSt[tgt] += (q16Scale * hv) >> 16n;
+            const tobs = obsRows[tgt];
+            for (let di = 0; di < obsDim; di++) {
+              if (tobs[di] !== 0) {
+                outObs[di] += (BigInt(tobs[di]) * q16Scale * hv) >> 16n;
+              }
+            }
+          }
+        }
+      }
+      const expTgt = trRows[q][a];
+      for (let i = 0; i < nStates; i++) {
+        const expV = i === expTgt ? q16Scale : 0n;
+        if (outSt[i] !== expV) {
+          throw new AuditError(`HandwrittenAiReceipt Q16 ReLU state replay failed on (q=${q}, a=${a})`);
+        }
+      }
+      for (let di = 0; di < obsDim; di++) {
+        const expOv = BigInt(obsRows[expTgt][di]) * q16Scale;
+        if (outObs[di] !== expOv) {
+          throw new AuditError(`HandwrittenAiReceipt Q16 ReLU obs replay failed on (q=${q}, a=${a})`);
+        }
+      }
+    }
+  }
+
+  // 3. Verify nested cross-repo artifact digest (`tempsynth.handwritten-q16-automaton.v1`)
+  const expArtDg = domainDigest("tempsynth.handwritten-q16-automaton.v1", {
+    automaton: aut,
+    network_digest: netDg,
+    schema: "tempsynth.handwritten-q16-automaton.v1",
+  });
+  if (artDg !== expArtDg) {
+    throw new AuditError("HandwrittenAiReceipt handwritten_artifact_digest mismatch");
+  }
+
+  // 4. Drift adaptation replay
+  const da = bundle.drift_adaptation;
+  if (
+    !hasExactKeysJs(da, [
+      "drift_witness",
+      "monotone_suffix_retention",
+      "v1_predicted_obs",
+      "v1_state_count",
+      "v1_suffix_count",
+      "v2_actual_obs",
+      "v2_state_count",
+      "v2_suffix_count",
+    ])
+  ) {
+    throw new AuditError("HandwrittenAiReceipt invalid drift_adaptation");
+  }
+  const v1Sc = reqInt(da.v1_state_count, "v1_state_count", 1);
+  const v2Sc = reqInt(da.v2_state_count, "v2_state_count", 1);
+  const v1Suf = reqInt(da.v1_suffix_count, "v1_suffix_count", 1);
+  const v2Suf = reqInt(da.v2_suffix_count, "v2_suffix_count", 1);
+  if (typeof da.monotone_suffix_retention !== "boolean") {
+    throw new AuditError("HandwrittenAiReceipt monotone_suffix_retention must be bool");
+  }
+  const dw = da.drift_witness;
+  if (!Array.isArray(dw) || !dw.every((a) => typeof a === "string" && actIdxMap.has(a))) {
+    throw new AuditError("HandwrittenAiReceipt invalid drift_witness");
+  }
+  const v1Obs = da.v1_predicted_obs;
+  const v2Obs = da.v2_actual_obs;
+  if (!Array.isArray(v1Obs) || !Array.isArray(v2Obs) || v1Obs.length !== obsDim || v2Obs.length !== obsDim) {
+    throw new AuditError("HandwrittenAiReceipt drift observation vectors dimension mismatch");
+  }
+  for (const val of v1Obs) reqInt(val, "v1_predicted_obs", -32767, 32767);
+  for (const val of v2Obs) reqInt(val, "v2_actual_obs", -32767, 32767);
+  if (v2Sc !== nStates) {
+    throw new AuditError("HandwrittenAiReceipt v2_state_count != automaton.state_count");
+  }
+  const [, replayedDwObs] = runAut(initSt, dw);
+  if (replayedDwObs.some((v, i) => v !== v2Obs[i])) {
+    throw new AuditError("HandwrittenAiReceipt drift_witness replay disagreed with v2_actual_obs");
+  }
+  const obsEqual = v1Obs.every((v, i) => v === v2Obs[i]);
+
+  // 5. VL-Math cross-check, vDNA lowering, Verilog RTL, and Lean soundness
+  const vm = bundle.vlmath_crosscheck;
+  if (
+    !hasExactKeysJs(vm, [
+      "agrees_with_active_lstar",
+      "vlmath_class_count",
+      "vlmath_refinement_rounds",
+      "witness_moore_bounded",
+    ])
+  ) {
+    throw new AuditError("HandwrittenAiReceipt invalid vlmath_crosscheck");
+  }
+  const vmCc = reqInt(vm.vlmath_class_count, "vlmath_class_count", 1);
+  const vmRounds = reqInt(vm.vlmath_refinement_rounds, "vlmath_refinement_rounds", 0);
+  if (typeof vm.agrees_with_active_lstar !== "boolean" || typeof vm.witness_moore_bounded !== "boolean") {
+    throw new AuditError("HandwrittenAiReceipt vlmath_crosscheck bools invalid");
+  }
+
+  const vd = bundle.vdna_lowering;
+  if (!hasExactKeysJs(vd, ["all_transitions_exact", "ecc", "tile_count", "transitions_verified_0_lsb"])) {
+    throw new AuditError("HandwrittenAiReceipt invalid vdna_lowering");
+  }
+  reqInt(vd.tile_count, "tile_count", 1);
+  const vdVer = reqInt(vd.transitions_verified_0_lsb, "transitions_verified_0_lsb", 0);
+  if (vd.ecc !== "rs32_28" || typeof vd.all_transitions_exact !== "boolean") {
+    throw new AuditError("HandwrittenAiReceipt invalid vdna_lowering ecc or flag");
+  }
+
+  const vr = bundle.verilog_rtl;
+  if (
+    !hasExactKeysJs(vr, [
+      "iverilog_0_lsb_exact",
+      "iverilog_simulated",
+      "module_name",
+      "verilog_bytes",
+      "verilog_sha256",
+      "zero_float_audit_pass",
+    ])
+  ) {
+    throw new AuditError("HandwrittenAiReceipt invalid verilog_rtl");
+  }
+  if (typeof vr.module_name !== "string" || !vr.module_name.trim()) {
+    throw new AuditError("HandwrittenAiReceipt verilog_rtl.module_name invalid");
+  }
+  reqInt(vr.verilog_bytes, "verilog_bytes", 64);
+  requireSha256HexJs(vr.verilog_sha256, "verilog_sha256");
+  for (const bf of ["iverilog_0_lsb_exact", "iverilog_simulated", "zero_float_audit_pass"]) {
+    if (typeof vr[bf] !== "boolean") {
+      throw new AuditError(`HandwrittenAiReceipt verilog_rtl.${bf} must be bool`);
+    }
+  }
+
+  const ls = bundle.lean_soundness;
+  if (!hasExactKeysJs(ls, ["lean_file_sha256", "module", "theorem", "zero_sorry_verified"])) {
+    throw new AuditError("HandwrittenAiReceipt invalid lean_soundness");
+  }
+  requireSha256HexJs(ls.lean_file_sha256, "lean_file_sha256");
+  if (ls.module !== "VLMath.Core.Stage30ComputationSoundness") {
+    throw new AuditError("HandwrittenAiReceipt invalid lean_soundness.module");
+  }
+  if (ls.theorem !== "VLMath.Stage30ComputationSoundness.q16_handwritten_automaton_readout_exact") {
+    throw new AuditError("HandwrittenAiReceipt invalid lean_soundness.theorem");
+  }
+  if (typeof ls.zero_sorry_verified !== "boolean") {
+    throw new AuditError("HandwrittenAiReceipt zero_sorry_verified must be bool");
+  }
+
+  if (verdict === "VERIFIED_HANDWRITTEN_SILICON_AI") {
+    if (
+      !automatonMinimal ||
+      dw.length < 1 ||
+      obsEqual ||
+      da.monotone_suffix_retention !== true ||
+      v2Suf < v1Suf ||
+      v1Sc < 1 ||
+      vm.agrees_with_active_lstar !== true ||
+      vmCc !== nStates ||
+      vmRounds > Math.max(0, nStates - 1) ||
+      vm.witness_moore_bounded !== true ||
+      vd.all_transitions_exact !== true ||
+      vdVer !== nStates * nAct ||
+      vr.zero_float_audit_pass !== true ||
+      vr.iverilog_simulated !== true ||
+      vr.iverilog_0_lsb_exact !== true ||
+      ls.zero_sorry_verified !== true
+    ) {
+      throw new AuditError("VERIFIED_HANDWRITTEN_SILICON_AI contradicts Stage 30 handwritten silicon invariants");
+    }
+  }
+
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.handwritten-ai.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("HandwrittenAiReceipt receipt_digest mismatch");
+  }
+  return {
+    network_nonzero_weights: netNnz,
+    q16_transitions_replayed: nStates * nAct,
+    receipt_digest: expRdg,
+    state_count: nStates,
+    status: "PASS",
+    verdict,
+    verilog_0_lsb_exact: vr.iverilog_0_lsb_exact,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -7471,6 +8514,10 @@ export function auditAnyBundle(bundle) {
       return auditPolyphonicBridgeReceipt(bundle);
     case "vl.epistemic-physics.v1":
       return auditEpistemicPhysicsReceipt(bundle);
+    case "vl.rup-certificate.v1":
+      return auditRupCertificateReceipt(bundle);
+    case "vl.handwritten-ai.v1":
+      return auditHandwrittenAiReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -7515,7 +8562,9 @@ if (isMain) {
         bundle.schema === "vl.ontology-extension.v1" ||
         bundle.schema === "vl.intention-navigation.v1" ||
         bundle.schema === "vl.polyphonic-bridge.v1" ||
-        bundle.schema === "vl.epistemic-physics.v1")
+        bundle.schema === "vl.epistemic-physics.v1" ||
+        bundle.schema === "vl.rup-certificate.v1" ||
+        bundle.schema === "vl.handwritten-ai.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }
