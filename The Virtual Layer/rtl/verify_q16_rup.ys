@@ -1,0 +1,106 @@
+# verify_q16_rup.ys — Pre-Synthesis Zero-FP/Zero-$mul Proof + 5-Module Compositional Formal Equivalence
+# Run from `The Virtual Layer/rtl` in WSL2: yosys -s verify_q16_rup.ys
+# Instantiates N_VARS=6, N_CLAUSES=10 (full PHP(3,2) + learned RUP clause capacity).
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top universal_q16_rup_core
+proc; opt; memory; opt
+
+# CRITICAL: Assert zero hardware multipliers/dividers across ALL PRE-SYNTHESIS word-level modules
+# (running this only after techmap/abc would be vacuous because abc bit-blasts $mul into gates!)
+select -assert-none */t:$mul */t:$div */t:$mod */t:$pow
+stat -top universal_q16_rup_core
+
+# Synthesize EVERY leaf module to pure standard Boolean gates (AND,OR,XOR,NAND,NOR,MUX)
+techmap; opt
+abc -g AND,OR,XOR,NAND,NOR,MUX
+opt_clean -purge
+rename universal_q16_rup_core gate
+rename q16_clause_unit gate_q16_clause_unit
+rename q16_lit_acc_unit gate_q16_lit_acc_unit
+rename q16_lit_ffn_unit gate_q16_lit_ffn_unit
+rename q16_conf_readout_unit gate_q16_conf_readout_unit
+chtype -set gate_q16_clause_unit t:q16_clause_unit
+chtype -set gate_q16_lit_acc_unit t:q16_lit_acc_unit
+chtype -set gate_q16_lit_ffn_unit t:q16_lit_ffn_unit
+chtype -set gate_q16_conf_readout_unit t:q16_conf_readout_unit
+hierarchy -check -top gate
+stat -top gate
+write_verilog -noattr universal_q16_rup_gate.v
+
+# 1. Leaf 1 Formal Equivalence: `q16_clause_unit` (gold RTL == gate_q16_clause_unit) via ABC CEC
+design -reset
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top q16_clause_unit
+proc; opt; techmap; simplemap
+write_blif /tmp/vl_gold_clause.blif
+design -reset
+read_verilog universal_q16_rup_gate.v
+hierarchy -check -top gate_q16_clause_unit
+simplemap
+write_blif /tmp/vl_gate_clause.blif
+exec -expect-return 0 -expect-stdout Networks.*equivalent -- yosys-abc -c "cec /tmp/vl_gold_clause.blif /tmp/vl_gate_clause.blif"
+
+# 2. Leaf 2 Formal Equivalence: `q16_lit_acc_unit` (gold RTL == gate_q16_lit_acc_unit) via ABC CEC
+design -reset
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top q16_lit_acc_unit
+proc; opt; techmap; simplemap
+write_blif /tmp/vl_gold_acc.blif
+design -reset
+read_verilog universal_q16_rup_gate.v
+hierarchy -check -top gate_q16_lit_acc_unit
+simplemap
+write_blif /tmp/vl_gate_acc.blif
+exec -expect-return 0 -expect-stdout Networks.*equivalent -- yosys-abc -c "cec /tmp/vl_gold_acc.blif /tmp/vl_gate_acc.blif"
+
+# 3. Leaf 3 Formal Equivalence: `q16_lit_ffn_unit` (gold RTL == gate_q16_lit_ffn_unit) via Yosys equiv_induct
+design -reset
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top q16_lit_ffn_unit
+proc; opt
+rename q16_lit_ffn_unit gold_ffn
+read_verilog universal_q16_rup_gate.v
+delete gate gate_q16_clause_unit gate_q16_lit_acc_unit gate_q16_conf_readout_unit
+equiv_make gold_ffn gate_q16_lit_ffn_unit equiv_ffn
+prep -top equiv_ffn
+equiv_simple
+equiv_induct
+equiv_status -assert
+
+# 4. Leaf 4 Formal Equivalence: `q16_conf_readout_unit` (gold RTL == gate_q16_conf_readout_unit) via ABC CEC
+design -reset
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top q16_conf_readout_unit
+proc; opt; techmap; simplemap
+write_blif /tmp/vl_gold_conf.blif
+design -reset
+read_verilog universal_q16_rup_gate.v
+hierarchy -check -top gate_q16_conf_readout_unit
+simplemap
+write_blif /tmp/vl_gate_conf.blif
+exec -expect-return 0 -expect-stdout Networks.*equivalent -- yosys-abc -c "cec /tmp/vl_gold_conf.blif /tmp/vl_gate_conf.blif"
+
+# 5. Top-Level Compositional Equivalence: `universal_q16_rup_core` == `gate` via Yosys equiv_induct
+#    (blackboxing the 4 leaf modules proved bit-exact in Steps 1-4!)
+design -reset
+read_verilog universal_q16_rup_core.v
+hierarchy -check -top universal_q16_rup_core
+proc; opt; memory; opt
+setattr -set blackbox 1 q16_clause_unit
+setattr -set blackbox 1 q16_lit_acc_unit
+setattr -set blackbox 1 q16_lit_ffn_unit
+setattr -set blackbox 1 q16_conf_readout_unit
+rename universal_q16_rup_core gold
+
+read_verilog universal_q16_rup_gate.v
+delete gate_q16_clause_unit gate_q16_lit_acc_unit gate_q16_lit_ffn_unit gate_q16_conf_readout_unit
+chtype -set q16_clause_unit t:gate_q16_clause_unit
+chtype -set q16_lit_acc_unit t:gate_q16_lit_acc_unit
+chtype -set q16_lit_ffn_unit t:gate_q16_lit_ffn_unit
+chtype -set q16_conf_readout_unit t:gate_q16_conf_readout_unit
+
+equiv_make gold gate equiv_top
+prep -top equiv_top
+equiv_simple
+equiv_induct
+equiv_status -assert

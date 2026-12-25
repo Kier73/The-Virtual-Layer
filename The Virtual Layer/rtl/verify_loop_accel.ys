@@ -1,0 +1,35 @@
+# verify_loop_accel.ys — Pre-Synthesis Zero-$mul Proof + Formal Gate-Level Netlist Miter
+# Run from `The Virtual Layer/rtl` in WSL2: yosys -s verify_loop_accel.ys
+read_verilog chronovl_loop_accel.v
+hierarchy -check -top chronovl_loop_accel
+proc; opt; memory; opt
+
+# CRITICAL: Assert zero hardware multipliers/dividers on PRE-SYNTHESIS word-level RTL
+select -module chronovl_loop_accel
+select -assert-none t:$mul t:$div t:$mod t:$pow
+select -clear
+stat -top chronovl_loop_accel
+
+synth -top chronovl_loop_accel -noabc
+abc -g AND,OR,XOR,NAND,NOR,MUX
+opt_clean -purge
+rename chronovl_loop_accel gate
+stat -top gate
+write_verilog -noattr chronovl_loop_accel_gate.v
+
+# Reload fresh RTL as `gold` and actual on-disk synthesized netlist as `gate`
+design -reset
+read_verilog chronovl_loop_accel.v
+hierarchy -check -top chronovl_loop_accel
+proc; opt; memory; opt
+rename chronovl_loop_accel gold
+
+read_verilog chronovl_loop_accel_gate.v
+proc; opt
+
+equiv_make gold gate equiv
+prep -top equiv
+equiv_struct -icells
+equiv_simple -undef
+equiv_induct -undef
+equiv_status -assert

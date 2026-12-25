@@ -5,6 +5,8 @@
 
 pub mod rup_verify;
 pub use rup_verify::vl_wasm_rup_verify_at;
+pub mod q16_rup;
+pub use q16_rup::vl_wasm_universal_q16_rup_block_at;
 
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]

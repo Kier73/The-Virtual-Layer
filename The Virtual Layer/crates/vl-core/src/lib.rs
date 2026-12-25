@@ -10,6 +10,8 @@ use std::slice;
 
 pub mod cdcl_rup;
 pub use cdcl_rup::{vl_cdcl_solve_rup, vl_rup_verify_and_trim};
+pub mod q16_rup;
+pub use q16_rup::{universal_q16_rup_block, vl_universal_q16_rup_block};
 
 #[inline]
 fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {

@@ -1,0 +1,76 @@
+schema: vl.godel-tcb-gate-config.v1
+lean_toolchain: "leanprover/lean4:v4.36.0"
+permitted_axioms:
+  - propext
+  - Quot.sound
+  - Classical.choice
+forbidden_axioms:
+  - sorryAx
+  - Lean.ofReduceBool
+  - Lean.trustCompiler
+  - native_decide
+  - admit
+
+frozen_spec_challenges:
+  - id: q16_neural_rup_tier1_and_graft
+    spec_file: "VL-Math/specs/FrozenTargetSpecs.lean"
+    spec_sha256: "46f22b30d85247dafb9bb21a86f340974ad4031f677a43a4f06b71c0cc41f000"
+    comparator_config: "VL-Math/specs/comparator_q16_rup.json"
+    challenge_module: "FrozenTargetSpecs"
+    solution_module: "VLMath.Core.Q16NeuralRUPSoundness"
+    theorem_names:
+      - VLMath.Q16NeuralRUP.q16_clause_neuron_exact
+      - VLMath.Q16NeuralRUP.q16_clause_neuron_bool
+      - VLMath.Q16NeuralRUP.q16_clamp_reLU_exact
+      - VLMath.Q16NeuralRUP.q16_conflict_from_complement_exact
+      - VLMath.Q16NeuralRUP.q16_neural_rup_refutation_unsat_sound
+      - VLMath.Q16NeuralRUP.orthogonal_direct_sum_graft_zero_interference
+      - VLMath.Q16NeuralRUP.universal_binary_attn_kronecker_exact
+
+  - id: universal_q16_transformer_tier2
+    spec_file: "VL-Math/specs/FrozenUniversalQ16Specs.lean"
+    spec_sha256: "d4e74cda763da48d5071971b6573cf1037e06db12ee3dd1bd7bf1dc0ce950c15"
+    comparator_config: "VL-Math/specs/comparator_universal_q16.json"
+    challenge_module: "FrozenUniversalQ16Specs"
+    solution_module: "VLMath.Core.UniversalQ16TransformerSoundness"
+    theorem_names:
+      - VLMath.UniversalQ16.q16Heaviside_mul_eq
+      - VLMath.UniversalQ16.q16ClampUnit_mul_eq
+      - VLMath.UniversalQ16.universal_q16_block_preserves_model
+      - VLMath.UniversalQ16.universal_q16_rup_step_sound
+      - VLMath.UniversalQ16.universal_q16_refutation_unsat_sound
+
+additional_lean_modules:
+  - module: "VLMath.Auto.ChronoVLLoopSoundness"
+    theorems:
+      - VLMath.Auto.ChronoVLLoop.zStep_conserves_mass
+      - VLMath.Auto.ChronoVLLoop.zStep_iter_conserves_mass
+      - VLMath.Auto.ChronoVLLoop.zWarp_sound
+      - VLMath.Auto.ChronoVLLoop.rol4_conserves_xor_parity
+  - module: "VLMath.Auto.TriangularNestedSoundness"
+    theorems:
+      - VLMath.Auto.TriangularNested.innerSum_eq_closed
+      - VLMath.Auto.TriangularNested.outerWarp_sound
+      - VLMath.Auto.TriangularNested.outerCyclesWarp_sound
+
+track_a_requirements:
+  require_frozen_spec_sha256_match: true
+  require_zero_sorry_and_whitelist_axioms: true
+  require_external_checkers:
+    - con-leche
+    - nanoda_bin
+  require_zero_float: true
+  require_zero_lsb_4way_parity: true
+  require_real_eg2_min_random_inputs: 10000
+  require_yosys_formal_equiv: true
+  require_yosys_zero_fp_and_zero_mul: true
+  stage0_calibration_policy: "CALIBRATION_AND_REGRESSION_ONLY_NOT_DISCOVERY"
+
+track_b_dominance_requirements:
+  require_egraph_zero_mul_proof: true
+  require_strict_mul_reduction: true
+
+holonomy_ledger:
+  schema: vl.godel-holonomy-ledger.v1
+  group: "(2I)^8"
+  ledger_path: "The Virtual Layer/receipts/godel_tcb_holonomy_ledger.jsonl"
