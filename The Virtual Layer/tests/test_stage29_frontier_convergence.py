@@ -217,3 +217,56 @@ def test_f15_10k_agent_sheaf_and_twisted_holonomy_parity():
     assert f15["byzantine_detected"] is True
     assert f15["byzantine_exact_chords_isolated"] is True
     assert f15["fredholm_witness_verified"] is True
+
+
+def test_stage29_adversarial_edge_case_regressions():
+    # 1. F11: constant functions have exact Algebraic Immunity AI = 0 (not 1!)
+    ai0 = compute_algebraic_immunity(4, lambda _x: 0)
+    ai1 = compute_algebraic_immunity(4, lambda _x: 1)
+    ai0_cap0 = compute_algebraic_immunity(4, lambda _x: 0, max_degree=0)
+    assert ai0.algebraic_immunity == 0 and ai0.witness_annihilator == ((),) and ai0.verified_exact
+    assert ai1.algebraic_immunity == 0 and ai1.witness_annihilator == ((),) and ai1.verified_exact
+    assert ai0_cap0.algebraic_immunity == 0 and ai0_cap0.verified_exact
+
+    # 2. F12: out-of-range qubits cannot corrupt magic-state ancillas, negative x_mask cannot hang,
+    #         and max_branches overflow fails closed cleanly.
+    with pytest.raises(ValueError, match="out-of-range"):
+        compile_clifford_t_stabilizer_rank(2, [("T", (0,)), ("H", (2,))])
+    with pytest.raises(ValueError, match="expects 1 qubit"):
+        compile_clifford_t_stabilizer_rank(2, [("H", (0, 1))])
+    with pytest.raises(ValueError, match="x_mask out of"):
+        CHStabilizerState(2).amplitude(-1)
+    with pytest.raises(ValueError, match="x_mask out of"):
+        CHStabilizerState(2).amplitude(4)
+    with pytest.raises(RuntimeError, match="branch budget exceeded"):
+        compile_clifford_t_stabilizer_rank(4, [("T", (i % 4,)) for i in range(24)], max_branches=1000)
+
+    # 3. F15: SpanningForestSheaf rejects duplicate vertices and handles O(1) twisted multi-chord updates
+    with pytest.raises(ValueError, match="unique vertex"):
+        SpanningForestSheaf(["A", "A", "B"], [("e0", "A", "B", 1, 1)])
+
+    for mod in (None, 257):
+        # Single twisted chord: updating its discrepancy shifts unique root x_A cleanly
+        sh1 = SpanningForestSheaf(
+            ["A", "B", "C"],
+            [("e0", "A", "B", 1, 1), ("e1", "A", "C", 1, 1), ("ch", "B", "C", 1, 2)],
+            modulus=mod,
+        )
+        assert sh1.resolve({"e0": 0, "e1": 0, "ch": 5}).consistent is True
+        ok_single, resid_single = sh1.check_chord_update_o1("ch", 7)
+        assert ok_single is True and resid_single == 0 and sh1.is_consistent_o1() is True
+
+        # Two twisted chords: shifting both to a new consensus restores exact consistency in O(1)
+        sh2 = SpanningForestSheaf(
+            ["A", "B", "C"],
+            [
+                ("e0", "A", "B", 1, 1), ("e1", "A", "C", 1, 1),
+                ("ch1", "B", "C", 1, 2), ("ch2", "B", "C", 1, 3),
+            ],
+            modulus=mod,
+        )
+        assert sh2.resolve({"e0": 0, "e1": 0, "ch1": 5, "ch2": 10}).consistent is True
+        ok_mid, resid_mid = sh2.check_chord_update_o1("ch1", 7)
+        assert ok_mid is False and resid_mid != 0 and sh2.is_consistent_o1() is False
+        ok_new, resid_new = sh2.check_chord_update_o1("ch2", 14)
+        assert ok_new is True and resid_new == 0 and sh2.is_consistent_o1() is True

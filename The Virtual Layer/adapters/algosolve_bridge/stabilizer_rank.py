@@ -188,8 +188,8 @@ class CHStabilizerState:
     """
 
     def __init__(self, n_qubits: int) -> None:
-        if n_qubits < 1:
-            raise ValueError("n_qubits must be >= 1")
+        if type(n_qubits) is not int or n_qubits < 1:
+            raise ValueError("n_qubits must be a positive integer")
         self.n = n_qubits
         self.F: list[int] = [1 << i for i in range(n_qubits)]
         self.G: list[int] = [1 << i for i in range(n_qubits)]
@@ -425,30 +425,47 @@ class CHStabilizerState:
         self.apply_x(q)
         self.omega_phase = (self.omega_phase + 2) & 7
 
+    def _check_qubit(self, q: int) -> int:
+        if type(q) is not int or q < 0 or q >= self.n:
+            raise ValueError(f"qubit index {q!r} out of range [0, {self.n})")
+        return q
+
     def apply_clifford_gate(self, gate: str, qubits: Sequence[int]) -> None:
         g = gate.upper()
-        if g == "H":
-            self.apply_h(qubits[0])
-        elif g == "S":
-            self.apply_s(qubits[0])
-        elif g in ("SDG", "S_DAG", "S^DG"):
-            self.apply_sdg(qubits[0])
-        elif g == "Z":
-            self.apply_z(qubits[0])
-        elif g == "X":
-            self.apply_x(qubits[0])
-        elif g == "Y":
-            self.apply_y(qubits[0])
-        elif g in ("CX", "CNOT"):
-            self.apply_cx(qubits[0], qubits[1])
-        elif g == "CZ":
-            self.apply_cz(qubits[0], qubits[1])
-        elif g == "SWAP":
-            a, b = qubits[0], qubits[1]
-            self.apply_cx(a, b)
-            self.apply_cx(b, a)
-            self.apply_cx(a, b)
+        if g in ("H", "S", "SDG", "S_DAG", "S^DG", "Z", "X", "Y"):
+            if len(qubits) != 1:
+                raise ValueError(f"Gate {gate!r} expects exactly 1 qubit, got {len(qubits)}")
+            q = self._check_qubit(qubits[0])
+            if g == "H":
+                self.apply_h(q)
+            elif g == "S":
+                self.apply_s(q)
+            elif g in ("SDG", "S_DAG", "S^DG"):
+                self.apply_sdg(q)
+            elif g == "Z":
+                self.apply_z(q)
+            elif g == "X":
+                self.apply_x(q)
+            else:
+                self.apply_y(q)
+        elif g in ("CX", "CNOT", "CZ", "SWAP"):
+            if len(qubits) != 2:
+                raise ValueError(f"Gate {gate!r} expects exactly 2 qubits, got {len(qubits)}")
+            a = self._check_qubit(qubits[0])
+            b = self._check_qubit(qubits[1])
+            if g in ("CX", "CNOT"):
+                self.apply_cx(a, b)
+            elif g == "CZ":
+                self.apply_cz(a, b)
+            else:
+                if a == b:
+                    return
+                self.apply_cx(a, b)
+                self.apply_cx(b, a)
+                self.apply_cx(a, b)
         elif g == "I":
+            for q in qubits:
+                self._check_qubit(q)
             return
         else:
             raise ValueError(f"Unsupported Clifford gate for CHStabilizerState: {gate!r}")
@@ -457,6 +474,8 @@ class CHStabilizerState:
 
     def amplitude(self, x_mask: int) -> Cyclotomic8:
         """Compute exact <x | phi> in Z[zeta_8, 1/sqrt(2)] in O(n * |x|) bit ops."""
+        if type(x_mask) is not int or x_mask < 0 or x_mask >= (1 << self.n):
+            raise ValueError(f"x_mask out of [0, 2^{self.n})")
         # Compute <x | U_C = <0 | prod_{p in supp(x)} (U_C^\dagger X_p U_C)
         # Multiply Pauli rows i^{gamma_p} X(F_p) Z(M_p) left-to-right:
         u_x = 0
@@ -604,7 +623,7 @@ class StabilizerRankDecomposition:
 
     def amplitude(self, x_mask: int) -> Cyclotomic8:
         """Compute exact <x | U | 0^n> in Z[zeta_8, 1/sqrt(2)] in O(n_branches * (n+t)^2)."""
-        if x_mask < 0 or x_mask >= (1 << self.n_qubits):
+        if type(x_mask) is not int or x_mask < 0 or x_mask >= (1 << self.n_qubits):
             raise ValueError("x_mask out of [0, 2^n)")
         # Ancillas are post-selected on |0^t>, which live in high bit positions [n..n+t-1] -> bits are 0!
         acc = Cyclotomic8.zero()
@@ -634,16 +653,40 @@ def compile_clifford_t_stabilizer_rank(
           EXACT IDENTITY: T^dg = S^dg * T (since (-i) * e^{i pi/4} = e^{-i pi/4} = omega^{-1})!!
     """
     t0 = time.perf_counter()
-    # Normalize T and Tdg into magic-state injections
-    t_positions: list[tuple[int, int, bool]] = []  # (gate_idx, qubit, is_tdg)
-    for idx, (gname, qs) in enumerate(gates):
-        gu = gname.upper()
-        if gu == "T":
-            t_positions.append((idx, int(qs[0]), False))
-        elif gu in ("TDG", "T_DAG", "T^DG"):
-            t_positions.append((idx, int(qs[0]), True))
+    if type(n_qubits) is not int or n_qubits < 1:
+        raise ValueError("n_qubits must be a positive integer")
+    if max_branches is not None and (type(max_branches) is not int or max_branches < 1):
+        raise ValueError("max_branches must be a positive integer or None")
 
-    t_count = len(t_positions)
+    # Validate all user-supplied gates and qubit indices against [0, n_qubits)
+    # BEFORE allocating internal magic-state ancillas [n_qubits .. n_qubits + t_count - 1].
+    single_q_gates = {"H", "S", "SDG", "S_DAG", "S^DG", "Z", "X", "Y", "T", "TDG", "T_DAG", "T^DG"}
+    two_q_gates = {"CX", "CNOT", "CZ", "SWAP"}
+    normalized_gates: list[tuple[str, tuple[int, ...]]] = []
+    t_count = 0
+    for gname, qs in gates:
+        if not isinstance(gname, str):
+            raise ValueError(f"Gate name must be a string, got {gname!r}")
+        gu = gname.upper()
+        q_list = tuple(qs)
+        for q in q_list:
+            if type(q) is not int or q < 0 or q >= n_qubits:
+                raise ValueError(f"Gate {gname!r} targets out-of-range qubit {q!r} for n_qubits={n_qubits}")
+        if gu in single_q_gates:
+            if len(q_list) != 1:
+                raise ValueError(f"Gate {gname!r} expects 1 qubit, got {len(q_list)}")
+            if gu in ("T", "TDG", "T_DAG", "T^DG"):
+                t_count += 1
+        elif gu in two_q_gates:
+            if len(q_list) != 2:
+                raise ValueError(f"Gate {gname!r} expects 2 qubits, got {len(q_list)}")
+            if gu != "SWAP" and q_list[0] == q_list[1]:
+                raise ValueError(f"Gate {gname!r} requires distinct qubits, got {q_list}")
+        elif gu == "I":
+            pass
+        else:
+            raise ValueError(f"Unsupported Clifford+T gate: {gname!r}")
+        normalized_gates.append((gu, q_list))
     # Partition the t_count ancillas into blocks of 6 (QPG rank-6), pairs of 2 (rank-2), singles (rank-2)
     blocks: list[tuple[tuple[int, ...], tuple[tuple[Cyclotomic8, Any], ...]]] = []
     anc_offset = n_qubits
@@ -677,20 +720,19 @@ def compile_clifford_t_stabilizer_rank(
     # Build the pure Clifford gate sequence on (n_qubits + t_count) qubits
     clifford_ops: list[tuple[str, tuple[int, ...]]] = []
     anc_idx = n_qubits
-    for gname, qs in gates:
-        gu = gname.upper()
+    for gu, qs in normalized_gates:
         if gu == "T":
-            q = int(qs[0])
+            q = qs[0]
             clifford_ops.append(("CX", (q, anc_idx)))
             anc_idx += 1
         elif gu in ("TDG", "T_DAG", "T^DG"):
-            q = int(qs[0])
+            q = qs[0]
             # T^dg = S^dg * T
             clifford_ops.append(("CX", (q, anc_idx)))
             clifford_ops.append(("SDG", (q,)))
             anc_idx += 1
         else:
-            clifford_ops.append((gu, tuple(int(q) for q in qs)))
+            clifford_ops.append((gu, qs))
 
     # Overall injection normalization factor (sqrt(2))^t_count
     inj_scale = Cyclotomic8.one().mul_sqrt2(t_count)

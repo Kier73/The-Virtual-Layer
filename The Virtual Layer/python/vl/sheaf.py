@@ -299,6 +299,8 @@ class SpanningForestSheaf:
         self.modulus = modulus
         self.vertices = tuple(vertices)
         self.vertex_set = set(self.vertices)
+        if len(self.vertex_set) != len(self.vertices):
+            raise ValueError("SpanningForestSheaf requires unique vertex identifiers.")
         self.edges: dict[str, tuple[str, str, Fraction, Fraction]] = {}
         self.adj: dict[str, list[tuple[str, str, bool]]] = {v: [] for v in self.vertices}
         for eid, u, v, ru, rv in weighted_edges:
@@ -362,6 +364,9 @@ class SpanningForestSheaf:
         self._root_fixed_by: dict[str, str | None] = {}
         self._discrepancies: dict[str, Fraction] = {}
         self._chord_k: dict[str, Fraction] = {}
+        self._chord_implied_root: dict[str, Fraction] = {}
+        self._root_value_counts: dict[str, dict[Fraction, int]] = {}
+        self._violated_flat_chords: dict[str, set[str]] = {}
         for eid in self.chord_edges:
             u, v, ru, rv = self.edges[eid]
             self._chord_k[eid] = self._norm(rv * self.alpha[v] - ru * self.alpha[u])
@@ -467,6 +472,9 @@ class SpanningForestSheaf:
         # 2. Check all non-tree chords: K_e * x_root = R_e
         root_val: dict[str, Fraction] = {}
         root_fixed_by: dict[str, str | None] = {r: None for r in self.roots}
+        chord_implied: dict[str, Fraction] = {}
+        root_counts: dict[str, dict[Fraction, int]] = {r: {} for r in self.roots}
+        violated_flat: dict[str, set[str]] = {r: set() for r in self.roots}
         violated: list[str] = []
         witness_y: dict[str, Fraction] | None = None
 
@@ -478,11 +486,14 @@ class SpanningForestSheaf:
             if k_e == 0:
                 if r_e != 0:
                     violated.append(eid)
+                    violated_flat[root].add(eid)
                     if witness_y is None:
                         y_vec, _ = self._fundamental_cycle_vector(eid)
                         witness_y = y_vec
             else:
                 cand_x = self._div(r_e, k_e)
+                chord_implied[eid] = cand_x
+                root_counts[root][cand_x] = root_counts[root].get(cand_x, 0) + 1
                 if root not in root_val:
                     root_val[root] = cand_x
                     root_fixed_by[root] = eid
@@ -509,6 +520,9 @@ class SpanningForestSheaf:
             root_val.setdefault(r, Fraction(0, 1))
         self._root_val = root_val
         self._root_fixed_by = root_fixed_by
+        self._chord_implied_root = chord_implied
+        self._root_value_counts = root_counts
+        self._violated_flat_chords = violated_flat
 
         if not violated:
             section = {
@@ -545,7 +559,7 @@ class SpanningForestSheaf:
         )
 
     def check_chord_update_o1(self, chord_id: str, new_discrepancy: int | Fraction) -> tuple[bool, Fraction]:
-        """O(1) exact holonomy residual check for a live non-tree chord measurement update."""
+        """O(1) exact holonomy residual check for a live non-tree chord measurement update (flat or twisted)."""
         if chord_id in self.tree_edges or chord_id not in self.edges:
             raise ValueError(f"{chord_id} is not a non-tree chord edge.")
         if not self._beta:
@@ -555,5 +569,43 @@ class SpanningForestSheaf:
         c_new = self._norm(Fraction(new_discrepancy))
         self._discrepancies[chord_id] = c_new
         r_e = self._norm(c_new - (rv * self._beta[v] - ru * self._beta[u]))
-        residual = self._norm(r_e - self._chord_k[chord_id] * self._root_val[root])
-        return (residual == 0, residual)
+        k_e = self._chord_k[chord_id]
+        if k_e == 0:
+            if r_e == 0:
+                self._violated_flat_chords[root].discard(chord_id)
+            else:
+                self._violated_flat_chords[root].add(chord_id)
+            return (r_e == 0, r_e)
+
+        # Twisted chord (K_e != 0): maintain exact O(1) multiset of implied component root values
+        counts = self._root_value_counts[root]
+        old_xi = self._chord_implied_root[chord_id]
+        rem_old = counts[old_xi] - 1
+        if rem_old <= 0:
+            del counts[old_xi]
+        else:
+            counts[old_xi] = rem_old
+
+        new_xi = self._div(r_e, k_e)
+        self._chord_implied_root[chord_id] = new_xi
+        counts[new_xi] = counts.get(new_xi, 0) + 1
+
+        if len(counts) == 1:
+            self._root_val[root] = new_xi
+            return (True, Fraction(0, 1))
+
+        ref_xi = self._root_val[root]
+        if ref_xi not in counts or ref_xi == new_xi:
+            ref_xi = next(val for val in counts if val != new_xi)
+            self._root_val[root] = ref_xi
+        residual = self._norm(r_e - k_e * ref_xi)
+        return (False, residual)
+
+    def is_consistent_o1(self) -> bool:
+        """O(#components) exact global consistency check across all flat and twisted chords."""
+        if not self._beta:
+            raise RuntimeError("Call resolve() once before querying dynamic consistency.")
+        return all(
+            not self._violated_flat_chords[r] and len(self._root_value_counts[r]) <= 1
+            for r in self.roots
+        )

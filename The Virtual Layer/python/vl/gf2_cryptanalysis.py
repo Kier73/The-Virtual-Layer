@@ -111,6 +111,8 @@ def find_gf2_annihilators(
     """
     if target_value not in (0, 1):
         raise ValueError("target_value must be 0 or 1")
+    if type(max_annihilators) is not int or max_annihilators < 0:
+        raise ValueError("max_annihilators must be a non-negative integer")
     basis = monomial_basis_gf2(n_vars, max_degree)
     m_size = len(basis)
     term_masks = [sum(1 << i for i in term) for term in basis]
@@ -214,9 +216,11 @@ def compute_algebraic_immunity(
     max_degree: int | None = None,
 ) -> AlgebraicImmunityReport:
     """Compute exact Algebraic Immunity AI(f) = min{deg(g) : g != 0, g*f = 0 or g*(1+f) = 0}."""
+    if max_degree is not None and (type(max_degree) is not int or max_degree < 0):
+        raise ValueError("max_degree must be a non-negative integer")
     cap = (n_vars + 1) // 2 if max_degree is None else min(max_degree, n_vars)
     per_deg: list[dict[str, Any]] = []
-    for d in range(1, cap + 1):
+    for d in range(0, cap + 1):
         rep1 = find_gf2_annihilators(n_vars, truth_fn, d, target_value=1, max_annihilators=4, verify=True)
         rep0 = find_gf2_annihilators(n_vars, truth_fn, d, target_value=0, max_annihilators=4, verify=True)
         per_deg.append({
@@ -294,7 +298,7 @@ def berlekamp_massey_gf2(bits: Sequence[int]) -> BerlekampMasseyResult:
                 m += 1
         else:
             m += 1
-        window = ((window << 1) | bit) & ((1 << (n + 1)) - 1)
+        window = (window << 1) | bit
 
     taps = tuple(k for k in range(1, L + 1) if (c_poly >> k) & 1)
     # Independently verify recurrence over all t in [L..n-1]
