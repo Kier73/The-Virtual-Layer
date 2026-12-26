@@ -578,3 +578,334 @@ pub unsafe extern "C" fn vl_wasm_rup_verify_at(
     arena_restore(mark);
     result
 }
+
+/// Validate a linear-time LRAT stream and return `(max_step_id, total_clause_lits)` if well-formed.
+fn scan_lrat_stream(
+    n_vars: u32,
+    n_formula: usize,
+    stream: &[i32],
+) -> Option<(usize, usize)> {
+    let mut pos = 0usize;
+    let total = stream.len();
+    let mut max_id = n_formula;
+    let mut total_lits = 0usize;
+    let mut steps = 0usize;
+    while pos < total {
+        let sid_i32 = stream[pos];
+        pos += 1;
+        if sid_i32 <= 0 {
+            return None;
+        }
+        let sid = sid_i32 as usize;
+        if sid <= max_id || sid > max_id.saturating_add(1_048_576) {
+            return None;
+        }
+        let mut saw_cl_z = false;
+        while pos < total {
+            let tok = stream[pos];
+            pos += 1;
+            if tok == 0 {
+                saw_cl_z = true;
+                break;
+            }
+            dimacs_to_lit(tok, n_vars)?;
+            total_lits = total_lits.checked_add(1)?;
+        }
+        if !saw_cl_z {
+            return None;
+        }
+        let mut saw_h_z = false;
+        while pos < total {
+            let tok = stream[pos];
+            pos += 1;
+            if tok == 0 {
+                saw_h_z = true;
+                break;
+            }
+            if tok <= 0 {
+                return None;
+            }
+        }
+        if !saw_h_z {
+            return None;
+        }
+        max_id = sid;
+        steps += 1;
+    }
+    if steps == 0 {
+        return None;
+    }
+    Some((max_id, total_lits))
+}
+
+/// Zero-import `no_std` WebAssembly linear-time LRAT proof verifier (`vl_wasm_lrat_verify_at`).
+///
+/// Mirrors `vl_core::cdcl_rup::lrat_verify` bit-for-bit with zero watch lists and zero host imports.
+///
+/// # Safety
+///
+/// `formula_ptr` must point to `formula_len` readable `i32`s and `lrat_ptr` to `lrat_len`
+/// readable `i32`s in linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn vl_wasm_lrat_verify_at(
+    n_vars: u32,
+    formula_ptr: *const i32,
+    formula_len: usize,
+    lrat_ptr: *const i32,
+    lrat_len: usize,
+) -> i32 {
+    if !validate_i32_region(formula_ptr, formula_len)
+        || !validate_i32_region(lrat_ptr, lrat_len)
+    {
+        return -1;
+    }
+    if n_vars > (i32::MAX as u32) {
+        return -2;
+    }
+    let fstream = if formula_len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(formula_ptr, formula_len)
+    };
+    let lstream = if lrat_len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(lrat_ptr, lrat_len)
+    };
+
+    let Some((f_clauses, f_lits)) = scan_stream(n_vars, fstream) else {
+        return -2;
+    };
+    if lstream.is_empty() {
+        return -4;
+    }
+    let Some((max_id, p_lits)) = scan_lrat_stream(n_vars, f_clauses, lstream) else {
+        return -3;
+    };
+
+    let total_lits = match f_lits.checked_add(p_lits) {
+        Some(v) => v,
+        None => return -8,
+    };
+    let db_slots = match max_id.checked_add(1) {
+        Some(v) => v,
+        None => return -8,
+    };
+    let n_vars_us = n_vars as usize;
+    let mark = arena_mark();
+
+    let result = (|| -> i32 {
+        let Some(lit_pool) = arena_alloc_u32(if total_lits == 0 { 1 } else { total_lits }) else {
+            return -8;
+        };
+        let Some(cl_off) = arena_alloc_u32(db_slots) else {
+            return -8;
+        };
+        let Some(cl_len) = arena_alloc_u32(db_slots) else {
+            return -8;
+        };
+        // `cl_valid[id] == 1` iff clause `id` is an active non-tautological clause
+        let Some(cl_valid) = arena_alloc_u32(db_slots) else {
+            return -8;
+        };
+        let Some(assigns) = arena_alloc_u32(if n_vars_us == 0 { 1 } else { n_vars_us }) else {
+            return -8;
+        };
+        let Some(trail) = arena_alloc_u32(if n_vars_us == 0 { 1 } else { n_vars_us }) else {
+            return -8;
+        };
+
+        let mut pool_pos: usize = 0;
+
+        // 1. Load formula clauses at 1-based IDs `1..=f_clauses`
+        let mut f_idx: usize = 0;
+        let mut cur_fid: usize = 1;
+        while f_idx < fstream.len() {
+            let start = pool_pos;
+            while fstream[f_idx] != 0 {
+                let Some(lit) = dimacs_to_lit(fstream[f_idx], n_vars) else {
+                    return -2;
+                };
+                lit_pool[pool_pos] = lit;
+                pool_pos += 1;
+                f_idx += 1;
+            }
+            f_idx += 1; // skip 0
+            if let Some(nlen) = normalize_in_place(&mut lit_pool[start..pool_pos]) {
+                pool_pos = start + nlen;
+                cl_off[cur_fid] = start as u32;
+                cl_len[cur_fid] = nlen as u32;
+                cl_valid[cur_fid] = 1;
+            } else {
+                pool_pos = start;
+                cl_valid[cur_fid] = 0;
+            }
+            cur_fid += 1;
+        }
+
+        // 2. Linearly verify each LRAT step
+        let mut pos: usize = 0;
+        let mut derived_empty = false;
+        while pos < lstream.len() {
+            if derived_empty {
+                return -7;
+            }
+            let sid = lstream[pos] as usize;
+            pos += 1;
+
+            let start = pool_pos;
+            while lstream[pos] != 0 {
+                let Some(lit) = dimacs_to_lit(lstream[pos], n_vars) else {
+                    return -3;
+                };
+                lit_pool[pool_pos] = lit;
+                pool_pos += 1;
+                pos += 1;
+            }
+            pos += 1; // skip clause 0
+
+            let hints_start = pos;
+            while lstream[pos] != 0 {
+                pos += 1;
+            }
+            let hints_end = pos;
+            pos += 1; // skip hints 0
+
+            let Some(nlen) = normalize_in_place(&mut lit_pool[start..pool_pos]) else {
+                pool_pos = start;
+                cl_valid[sid] = 0;
+                continue;
+            };
+            pool_pos = start + nlen;
+
+            // Seed ¬l for every l ∈ C
+            let mut trail_len: usize = 0;
+            let mut k: usize = 0;
+            while k < nlen {
+                let neg = lit_neg(lit_pool[start + k]);
+                let v = lit_var(neg);
+                if assigns[v] == A_UNDEF {
+                    assigns[v] = lit_sign_val(neg);
+                    trail[trail_len] = neg;
+                    trail_len += 1;
+                }
+                k += 1;
+            }
+
+            if hints_start == hints_end {
+                let mut u: usize = 0;
+                while u < trail_len {
+                    assigns[lit_var(trail[u])] = A_UNDEF;
+                    u += 1;
+                }
+                return -5;
+            }
+
+            let mut conflict = false;
+            let mut hp = hints_start;
+            while hp < hints_end {
+                if conflict {
+                    let mut u: usize = 0;
+                    while u < trail_len {
+                        assigns[lit_var(trail[u])] = A_UNDEF;
+                        u += 1;
+                    }
+                    return -5;
+                }
+                let hid_i32 = lstream[hp];
+                if hid_i32 <= 0 {
+                    let mut u: usize = 0;
+                    while u < trail_len {
+                        assigns[lit_var(trail[u])] = A_UNDEF;
+                        u += 1;
+                    }
+                    return -3;
+                }
+                let hid = hid_i32 as usize;
+                if hid >= db_slots || hid >= sid {
+                    let mut u: usize = 0;
+                    while u < trail_len {
+                        assigns[lit_var(trail[u])] = A_UNDEF;
+                        u += 1;
+                    }
+                    return -3;
+                }
+                if cl_valid[hid] == 0 {
+                    let mut u: usize = 0;
+                    while u < trail_len {
+                        assigns[lit_var(trail[u])] = A_UNDEF;
+                        u += 1;
+                    }
+                    return -5;
+                }
+                let hoff = cl_off[hid] as usize;
+                let hlen = cl_len[hid] as usize;
+                let mut unit_lit: u32 = NO_IDX;
+                let mut undef_cnt: usize = 0;
+                let mut satisfied = false;
+                let mut j: usize = 0;
+                while j < hlen {
+                    let lit = lit_pool[hoff + j];
+                    let lv = lit_val(assigns, lit);
+                    if lv == A_UNDEF {
+                        undef_cnt += 1;
+                        unit_lit = lit;
+                        if undef_cnt > 1 {
+                            break;
+                        }
+                    } else if lv == A_TRUE {
+                        satisfied = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if satisfied || undef_cnt > 1 {
+                    let mut u: usize = 0;
+                    while u < trail_len {
+                        assigns[lit_var(trail[u])] = A_UNDEF;
+                        u += 1;
+                    }
+                    return -5;
+                }
+                if undef_cnt == 0 {
+                    if hp + 1 != hints_end {
+                        let mut u: usize = 0;
+                        while u < trail_len {
+                            assigns[lit_var(trail[u])] = A_UNDEF;
+                            u += 1;
+                        }
+                        return -5;
+                    }
+                    conflict = true;
+                } else {
+                    assigns[lit_var(unit_lit)] = lit_sign_val(unit_lit);
+                    trail[trail_len] = unit_lit;
+                    trail_len += 1;
+                }
+                hp += 1;
+            }
+
+            let mut u: usize = 0;
+            while u < trail_len {
+                assigns[lit_var(trail[u])] = A_UNDEF;
+                u += 1;
+            }
+
+            if !conflict {
+                return -5;
+            }
+
+            cl_off[sid] = start as u32;
+            cl_len[sid] = nlen as u32;
+            cl_valid[sid] = 1;
+            if nlen == 0 {
+                derived_empty = true;
+            }
+        }
+
+        if derived_empty { 1 } else { -6 }
+    })();
+
+    arena_restore(mark);
+    result
+}

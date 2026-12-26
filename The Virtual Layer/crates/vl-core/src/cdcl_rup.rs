@@ -1225,9 +1225,703 @@ pub unsafe extern "C" fn vl_rup_verify_and_trim(
     1
 }
 
+/// Result of converting a RUP UNSAT proof into a minimal, strictly linear-time LRAT proof.
+pub struct LratEmitResult {
+    pub valid: bool,
+    pub error_code: i32,
+    pub core_formula_clauses: u64,
+    pub lrat_steps: u64,
+    pub total_hints: u64,
+    /// Flat `i32` LRAT stream: repeated `[step_id, lit_1, ..., lit_m, 0, hint_1, ..., hint_r, 0]`.
+    pub lrat_stream: Vec<i32>,
+}
+
+/// Independent strictly linear-time `O(sum |hints|)` zero-watch-list LRAT proof verifier.
+///
+/// Format of `lrat_stream`: repeated records
+///   `[step_id, lit_1, ..., lit_m, 0, hint_id_1, ..., hint_id_r, 0]`
+/// where original formula clauses occupy 1-based IDs `1..=n_formula` (preserving exact ID alignment
+/// even if a formula clause is tautological) and derived steps have strictly increasing IDs
+/// `> n_formula`. Every hint ID must reference an active existing non-tautological clause that is
+/// strictly unit (`1` unassigned literal, `0` satisfied literals) under the current step's negated
+/// assumptions + earlier hint propagations, except the FINAL hint which MUST be strictly falsified
+/// (`0` unassigned, `0` satisfied -> conflict!). The final step MUST derive the empty clause `[]`.
+///
+/// Return codes:
+/// -  `1`: VALID LRAT UNSAT proof deriving `[]` as final step
+/// - `-2`: malformed formula stream or `n_vars` out of range
+/// - `-3`: malformed LRAT stream (bad step_id, literal, hint_id, or unterminated record)
+/// - `-4`: empty LRAT proof
+/// - `-5`: LRAT step verification failed (non-unit/satisfied hint, missing conflict, or trailing hint)
+/// - `-6`: proof terminated without deriving empty clause `[]`
+/// - `-7`: trailing steps after empty clause `[]`
+pub fn lrat_verify(n_vars_u32: u32, formula_stream: &[i32], lrat_stream: &[i32]) -> i32 {
+    if n_vars_u32 > (i32::MAX as u32) {
+        return -2;
+    }
+    let Ok(formula_raw) = parse_dimacs_stream(n_vars_u32, formula_stream) else {
+        return -2;
+    };
+    if lrat_stream.is_empty() {
+        return -4;
+    }
+    let n_vars = n_vars_u32 as usize;
+
+    // 1-based clause database: index 0 unused; `None` means tautology or unallocated slot
+    let mut db: Vec<Option<Vec<u32>>> = Vec::with_capacity(formula_raw.len() + 64);
+    db.push(None); // ID 0 unused
+    for raw in &formula_raw {
+        db.push(normalize_clause(raw));
+    }
+    let mut max_id: usize = formula_raw.len();
+
+    let mut assigns: Vec<i8> = vec![UNDEF; n_vars];
+    let mut trail: Vec<u32> = Vec::with_capacity(n_vars);
+
+    let mut pos = 0usize;
+    let total = lrat_stream.len();
+    let mut derived_empty = false;
+
+    while pos < total {
+        if derived_empty {
+            return -7;
+        }
+        let step_id_i32 = lrat_stream[pos];
+        pos += 1;
+        if step_id_i32 <= 0 {
+            return -3;
+        }
+        let step_id = step_id_i32 as usize;
+        if step_id <= max_id {
+            return -3;
+        }
+        // Prevent sparse huge step_id OOM
+        if step_id > max_id.saturating_add(1_048_576) {
+            return -3;
+        }
+
+        // Read clause literals terminated by 0
+        let mut raw_lits: Vec<u32> = Vec::new();
+        let mut saw_cl_zero = false;
+        while pos < total {
+            let tok = lrat_stream[pos];
+            pos += 1;
+            if tok == 0 {
+                saw_cl_zero = true;
+                break;
+            }
+            let Some(lit) = dimacs_to_lit(tok, n_vars_u32) else {
+                return -3;
+            };
+            raw_lits.push(lit);
+        }
+        if !saw_cl_zero {
+            return -3;
+        }
+
+        // Read hint clause IDs terminated by 0
+        let mut hints: Vec<usize> = Vec::new();
+        let mut saw_hint_zero = false;
+        while pos < total {
+            let tok = lrat_stream[pos];
+            pos += 1;
+            if tok == 0 {
+                saw_hint_zero = true;
+                break;
+            }
+            if tok <= 0 {
+                return -3;
+            }
+            hints.push(tok as usize);
+        }
+        if !saw_hint_zero {
+            return -3;
+        }
+
+        let Some(norm_lits) = normalize_clause(&raw_lits) else {
+            // Tautological non-final clause is vacuously entailed, cannot be empty
+            if step_id >= db.len() {
+                db.resize(step_id + 1, None);
+            }
+            max_id = step_id;
+            continue;
+        };
+
+        // Assume ¬l for every l ∈ norm_lits
+        for &l in &norm_lits {
+            let neg = lit_neg(l);
+            let v = lit_var(neg);
+            let s = lit_sign(neg);
+            if assigns[v] == UNDEF {
+                assigns[v] = s;
+                trail.push(neg);
+            }
+        }
+
+        // Replay hints strictly linearly
+        if hints.is_empty() {
+            while let Some(tl) = trail.pop() {
+                assigns[lit_var(tl)] = UNDEF;
+            }
+            return -5;
+        }
+
+        let mut conflict = false;
+        for (h_idx, &hid) in hints.iter().enumerate() {
+            if conflict {
+                // Extra trailing hints after conflict -> reject!
+                while let Some(tl) = trail.pop() {
+                    assigns[lit_var(tl)] = UNDEF;
+                }
+                return -5;
+            }
+            if hid == 0 || hid >= db.len() {
+                while let Some(tl) = trail.pop() {
+                    assigns[lit_var(tl)] = UNDEF;
+                }
+                return -3;
+            }
+            let Some(ref cl) = db[hid] else {
+                while let Some(tl) = trail.pop() {
+                    assigns[lit_var(tl)] = UNDEF;
+                }
+                return -5;
+            };
+            let mut unit_lit: u32 = NO_REASON;
+            let mut undef_cnt: usize = 0;
+            let mut satisfied = false;
+            for &lit in cl {
+                let v = assigns[lit_var(lit)];
+                if v == UNDEF {
+                    undef_cnt += 1;
+                    unit_lit = lit;
+                    if undef_cnt > 1 {
+                        break;
+                    }
+                } else if v == lit_sign(lit) {
+                    satisfied = true;
+                    break;
+                }
+            }
+            if satisfied || undef_cnt > 1 {
+                while let Some(tl) = trail.pop() {
+                    assigns[lit_var(tl)] = UNDEF;
+                }
+                return -5;
+            }
+            if undef_cnt == 0 {
+                if h_idx + 1 != hints.len() {
+                    while let Some(tl) = trail.pop() {
+                        assigns[lit_var(tl)] = UNDEF;
+                    }
+                    return -5;
+                }
+                conflict = true;
+            } else {
+                let v = lit_var(unit_lit);
+                assigns[v] = lit_sign(unit_lit);
+                trail.push(unit_lit);
+            }
+        }
+
+        while let Some(tl) = trail.pop() {
+            assigns[lit_var(tl)] = UNDEF;
+        }
+
+        if !conflict {
+            return -5;
+        }
+
+        if step_id >= db.len() {
+            db.resize(step_id + 1, None);
+        }
+        let is_empty = norm_lits.is_empty();
+        db[step_id] = Some(norm_lits);
+        max_id = step_id;
+
+        if is_empty {
+            derived_empty = true;
+        }
+    }
+
+    if derived_empty { 1 } else { -6 }
+}
+
+/// Emit a strictly minimal, cone-pruned linear-time LRAT proof from any valid RUP proof,
+/// independently self-checking the emitted LRAT stream with `lrat_verify` before returning.
+pub fn lrat_emit_from_rup(
+    n_vars_u32: u32,
+    formula_stream: &[i32],
+    proof_stream: &[i32],
+) -> LratEmitResult {
+    let fail = |code: i32| LratEmitResult {
+        valid: false,
+        error_code: code,
+        core_formula_clauses: 0,
+        lrat_steps: 0,
+        total_hints: 0,
+        lrat_stream: Vec::new(),
+    };
+
+    let trim_res = rup_verify_and_trim(n_vars_u32, formula_stream, proof_stream);
+    if !trim_res.valid {
+        return fail(trim_res.error_code);
+    }
+
+    let Ok(formula_raw) = parse_dimacs_stream(n_vars_u32, formula_stream) else {
+        return fail(-2);
+    };
+    let Ok(trimmed_raw) = parse_dimacs_stream(n_vars_u32, &trim_res.trimmed_proof) else {
+        return fail(-3);
+    };
+
+    let n_vars = n_vars_u32 as usize;
+    let n_formula = formula_raw.len();
+
+    // 1-based clause DB: index 0 unused; 1..=n_formula are original formula clauses
+    let mut db: Vec<Option<Vec<u32>>> = Vec::with_capacity(n_formula + trimmed_raw.len() + 1);
+    db.push(None);
+    let mut watches: Vec<Vec<Watch>> = vec![Vec::new(); 2 * n_vars];
+    let mut unit_cids: Vec<u32> = Vec::new();
+    let mut empty_cid: Option<u32> = None;
+
+    for raw in &formula_raw {
+        let cid = db.len() as u32;
+        if let Some(lits) = normalize_clause(raw) {
+            if lits.is_empty() {
+                if empty_cid.is_none() {
+                    empty_cid = Some(cid);
+                }
+            } else if lits.len() == 1 {
+                unit_cids.push(cid);
+            } else {
+                let l0 = lits[0];
+                let l1 = lits[1];
+                watches[lit_neg(l0) as usize].push(Watch { blocker: l1, cid });
+                watches[lit_neg(l1) as usize].push(Watch { blocker: l0, cid });
+            }
+            db.push(Some(lits));
+        } else {
+            db.push(None);
+        }
+    }
+
+    let mut assigns: Vec<i8> = vec![UNDEF; n_vars];
+    let mut reason: Vec<u32> = vec![NO_REASON; n_vars];
+    let mut trail: Vec<u32> = Vec::with_capacity(n_vars);
+    let mut mark_var: Vec<bool> = vec![false; n_vars];
+
+    // Raw steps before final LRAT backward cone pruning: `(orig_cid, norm_lits, hints)`
+    let mut emitted_steps: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::with_capacity(trimmed_raw.len());
+
+    let lit_val = |assigns: &[i8], lit: u32| -> i8 {
+        let v = assigns[lit_var(lit)];
+        if v == UNDEF {
+            UNDEF
+        } else if v == lit_sign(lit) {
+            TRUE_V
+        } else {
+            FALSE_V
+        }
+    };
+
+    for raw in &trimmed_raw {
+        let Some(lits) = normalize_clause(raw) else {
+            continue;
+        };
+
+        let mut hints: Vec<u32> = Vec::new();
+        if let Some(ecid) = empty_cid {
+            hints.push(ecid);
+        } else {
+            // Seed ¬l for every l ∈ lits
+            for &l in &lits {
+                let neg = lit_neg(l);
+                let v = lit_var(neg);
+                if assigns[v] == UNDEF {
+                    assigns[v] = lit_sign(neg);
+                    reason[v] = NO_REASON;
+                    trail.push(neg);
+                }
+            }
+
+            let mut confl_cid: Option<u32> = None;
+
+            // Propagate all active unit clauses first
+            for &ucid in &unit_cids {
+                let u = db[ucid as usize].as_ref().unwrap()[0];
+                let lv = lit_val(&assigns, u);
+                if lv == FALSE_V {
+                    confl_cid = Some(ucid);
+                    break;
+                }
+                if lv == UNDEF {
+                    let v = lit_var(u);
+                    assigns[v] = lit_sign(u);
+                    reason[v] = ucid;
+                    trail.push(u);
+                }
+            }
+
+            // 2WL BCP from qhead = 0
+            let mut qhead: usize = 0;
+            while confl_cid.is_none() && qhead < trail.len() {
+                let p = trail[qhead];
+                qhead += 1;
+                let p_idx = p as usize;
+                let false_lit = lit_neg(p);
+                let mut ws = core::mem::take(&mut watches[p_idx]);
+                let wlen = ws.len();
+                let mut i = 0usize;
+                let mut j = 0usize;
+
+                while i < wlen {
+                    let w = ws[i];
+                    let cid = w.cid;
+                    if lit_val(&assigns, w.blocker) == TRUE_V {
+                        ws[j] = w;
+                        j += 1;
+                        i += 1;
+                        continue;
+                    }
+                    let cl = db[cid as usize].as_mut().unwrap();
+                    if cl[0] == false_lit {
+                        cl.swap(0, 1);
+                    }
+                    let first = cl[0];
+                    let new_w = Watch { blocker: first, cid };
+                    if lit_val(&assigns, first) == TRUE_V {
+                        ws[j] = new_w;
+                        j += 1;
+                        i += 1;
+                        continue;
+                    }
+                    let mut found = false;
+                    for k in 2..cl.len() {
+                        if lit_val(&assigns, cl[k]) != FALSE_V {
+                            cl.swap(1, k);
+                            let nw = cl[1];
+                            watches[lit_neg(nw) as usize].push(new_w);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        i += 1;
+                        continue;
+                    }
+                    ws[j] = new_w;
+                    j += 1;
+                    i += 1;
+                    if lit_val(&assigns, first) == FALSE_V {
+                        confl_cid = Some(cid);
+                        while i < wlen {
+                            ws[j] = ws[i];
+                            j += 1;
+                            i += 1;
+                        }
+                        break;
+                    } else {
+                        let v = lit_var(first);
+                        assigns[v] = lit_sign(first);
+                        reason[v] = cid;
+                        trail.push(first);
+                    }
+                }
+                ws.truncate(j);
+                watches[p_idx] = ws;
+            }
+
+            let Some(ccid) = confl_cid else {
+                while let Some(tl) = trail.pop() {
+                    let tv = lit_var(tl);
+                    assigns[tv] = UNDEF;
+                    reason[tv] = NO_REASON;
+                }
+                return fail(-5);
+            };
+
+            // Backward cone-of-influence marking from `ccid`
+            for &lit in db[ccid as usize].as_ref().unwrap() {
+                mark_var[lit_var(lit)] = true;
+            }
+            for &tlit in trail.iter().rev() {
+                let tv = lit_var(tlit);
+                if mark_var[tv] {
+                    let r = reason[tv];
+                    if r != NO_REASON {
+                        for &lit in db[r as usize].as_ref().unwrap() {
+                            mark_var[lit_var(lit)] = true;
+                        }
+                    }
+                }
+            }
+            // Emit hints in strict forward trail order, followed by `ccid`
+            for &tlit in &trail {
+                let tv = lit_var(tlit);
+                if mark_var[tv] {
+                    let r = reason[tv];
+                    if r != NO_REASON {
+                        hints.push(r);
+                    }
+                }
+            }
+            hints.push(ccid);
+
+            // Unwind trail & clear marks cleanly
+            while let Some(tl) = trail.pop() {
+                let tv = lit_var(tl);
+                assigns[tv] = UNDEF;
+                reason[tv] = NO_REASON;
+                mark_var[tv] = false;
+            }
+            for &lit in db[ccid as usize].as_ref().unwrap() {
+                mark_var[lit_var(lit)] = false;
+            }
+        }
+
+        let new_cid = db.len() as u32;
+        let is_empty = lits.is_empty();
+        if is_empty {
+            if empty_cid.is_none() {
+                empty_cid = Some(new_cid);
+            }
+        } else if lits.len() == 1 {
+            unit_cids.push(new_cid);
+        } else {
+            let l0 = lits[0];
+            let l1 = lits[1];
+            watches[lit_neg(l0) as usize].push(Watch { blocker: l1, cid: new_cid });
+            watches[lit_neg(l1) as usize].push(Watch { blocker: l0, cid: new_cid });
+        }
+        db.push(Some(lits.clone()));
+        emitted_steps.push((new_cid, lits, hints));
+        if is_empty {
+            break;
+        }
+    }
+
+    let Some(&(final_cid, _, _)) = emitted_steps.last() else {
+        return fail(-6);
+    };
+    if !emitted_steps.last().unwrap().1.is_empty() {
+        return fail(-6);
+    }
+
+    // Backward cone-of-influence pruning on emitted LRAT graph & compact ID remapping
+    let max_cid = db.len();
+    let mut used = vec![false; max_cid];
+    let mut step_by_cid: Vec<Option<usize>> = vec![None; max_cid];
+    for (idx, &(cid, _, _)) in emitted_steps.iter().enumerate() {
+        step_by_cid[cid as usize] = Some(idx);
+    }
+    let mut stack = vec![final_cid];
+    used[final_cid as usize] = true;
+    while let Some(cid) = stack.pop() {
+        if let Some(sidx) = step_by_cid[cid as usize] {
+            for &hid in &emitted_steps[sidx].2 {
+                if !used[hid as usize] {
+                    used[hid as usize] = true;
+                    stack.push(hid);
+                }
+            }
+        }
+    }
+
+    let mut core_formula_clauses: u64 = 0;
+    let mut remap: Vec<u32> = vec![0; max_cid];
+    for fid in 1..=n_formula {
+        remap[fid] = fid as u32;
+        if used[fid] {
+            core_formula_clauses += 1;
+        }
+    }
+    let mut next_id: u32 = (n_formula as u32) + 1;
+    let mut lrat_stream: Vec<i32> = Vec::new();
+    let mut lrat_steps: u64 = 0;
+    let mut total_hints: u64 = 0;
+
+    for &(old_cid, ref lits, ref hints) in &emitted_steps {
+        if !used[old_cid as usize] {
+            continue;
+        }
+        let mapped_id = next_id;
+        next_id += 1;
+        remap[old_cid as usize] = mapped_id;
+        lrat_steps += 1;
+        lrat_stream.push(mapped_id as i32);
+        for &l in lits {
+            lrat_stream.push(lit_to_dimacs(l));
+        }
+        lrat_stream.push(0);
+        for &hid in hints {
+            lrat_stream.push(remap[hid as usize] as i32);
+            total_hints += 1;
+        }
+        lrat_stream.push(0);
+    }
+
+    // Independent zero-trust self-check with `lrat_verify`
+    let vc = lrat_verify(n_vars_u32, formula_stream, &lrat_stream);
+    if vc != 1 {
+        return fail(vc);
+    }
+
+    LratEmitResult {
+        valid: true,
+        error_code: 0,
+        core_formula_clauses,
+        lrat_steps,
+        total_hints,
+        lrat_stream,
+    }
+}
+
+/// C-ABI export: Emit & independently verify a minimal linear-time LRAT proof from any RUP proof.
+///
+/// Returns `1` on success, `-8` if `lrat_out` buffer is smaller than `*lrat_len_out`, `< 0` on error.
+#[no_mangle]
+pub unsafe extern "C" fn vl_lrat_emit_from_rup(
+    n_vars: u32,
+    formula_ptr: *const i32,
+    formula_len: usize,
+    proof_ptr: *const i32,
+    proof_len: usize,
+    lrat_out: *mut i32,
+    lrat_cap: usize,
+    lrat_len_out: *mut usize,
+    core_clauses_out: *mut u64,
+    steps_out: *mut u64,
+    hints_out: *mut u64,
+) -> i32 {
+    if (formula_len > 0 && formula_ptr.is_null()) || (proof_len > 0 && proof_ptr.is_null()) {
+        return -1;
+    }
+    if formula_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+        || proof_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+    {
+        return -1;
+    }
+    let fslice = if formula_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(formula_ptr, formula_len)
+    };
+    let pslice = if proof_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(proof_ptr, proof_len)
+    };
+    let res = lrat_emit_from_rup(n_vars, fslice, pslice);
+    if !res.valid {
+        return res.error_code;
+    }
+    if !core_clauses_out.is_null() {
+        *core_clauses_out = res.core_formula_clauses;
+    }
+    if !steps_out.is_null() {
+        *steps_out = res.lrat_steps;
+    }
+    if !hints_out.is_null() {
+        *hints_out = res.total_hints;
+    }
+    let needed = res.lrat_stream.len();
+    if !lrat_len_out.is_null() {
+        *lrat_len_out = needed;
+    }
+    if !lrat_out.is_null() {
+        if needed > lrat_cap {
+            return -8;
+        }
+        if needed > 0 {
+            let oslice = slice::from_raw_parts_mut(lrat_out, needed);
+            oslice.copy_from_slice(&res.lrat_stream);
+        }
+    }
+    1
+}
+
+/// C-ABI export: Independent linear-time zero-watch-list LRAT proof verifier.
+#[no_mangle]
+pub unsafe extern "C" fn vl_lrat_verify(
+    n_vars: u32,
+    formula_ptr: *const i32,
+    formula_len: usize,
+    lrat_ptr: *const i32,
+    lrat_len: usize,
+) -> i32 {
+    if (formula_len > 0 && formula_ptr.is_null()) || (lrat_len > 0 && lrat_ptr.is_null()) {
+        return -1;
+    }
+    if formula_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+        || lrat_len.checked_mul(4).map_or(true, |b| b > isize::MAX as usize)
+    {
+        return -1;
+    }
+    let fslice = if formula_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(formula_ptr, formula_len)
+    };
+    let lslice = if lrat_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(lrat_ptr, lrat_len)
+    };
+    lrat_verify(n_vars, fslice, lslice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lrat_emit_and_verify_php43_and_adversarial_tamper() {
+        // Include a tautological clause [1, -1] in the formula to verify 1-based ID alignment!
+        let mut f: Vec<i32> = vec![1, -1, 0];
+        for p in 0..4 {
+            for h in 0..3 {
+                f.push((p * 3 + h + 1) as i32);
+            }
+            f.push(0);
+        }
+        for h in 0..3 {
+            for p1 in 0..4 {
+                for p2 in (p1 + 1)..4 {
+                    f.push(-((p1 * 3 + h + 1) as i32));
+                    f.push(-((p2 * 3 + h + 1) as i32));
+                    f.push(0);
+                }
+            }
+        }
+        let solved = cdcl_solve_with_rup(12, &f, 50_000).expect("solve ok");
+        assert_eq!(solved.status, 0);
+
+        let em = lrat_emit_from_rup(12, &f, &solved.rup_proof);
+        assert!(em.valid, "LRAT emission failed: {}", em.error_code);
+        assert!(em.lrat_steps > 0 && em.total_hints > 0);
+        assert_eq!(lrat_verify(12, &f, &em.lrat_stream), 1);
+
+        // Adversarial 1: tamper a hint ID to point to the tautology clause 1 -> MUST REJECT!
+        let mut bad_hint = em.lrat_stream.clone();
+        // Find first clause terminator 0, then next int is first hint ID
+        let z0 = bad_hint.iter().position(|&x| x == 0).unwrap();
+        bad_hint[z0 + 1] = 1;
+        assert_ne!(lrat_verify(12, &f, &bad_hint), 1);
+
+        // Adversarial 2: empty hint list on final empty clause -> MUST REJECT!
+        assert_ne!(lrat_verify(12, &f, &[100, 0, 0]), 1);
+
+        // Adversarial 3: non-monotonic step ID -> MUST REJECT!
+        let mut bad_id = em.lrat_stream.clone();
+        bad_id[0] = 1;
+        assert_ne!(lrat_verify(12, &f, &bad_id), 1);
+
+        // Adversarial 4: trailing unverified step after empty clause -> MUST REJECT!
+        let mut trailing = em.lrat_stream.clone();
+        trailing.extend_from_slice(&[9999, 0, 1, 0]);
+        assert_ne!(lrat_verify(12, &f, &trailing), 1);
+    }
 
     #[test]
     fn test_cdcl_rup_php43_and_tamper_rejection() {

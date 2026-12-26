@@ -9,7 +9,9 @@
 use std::slice;
 
 pub mod cdcl_rup;
-pub use cdcl_rup::{vl_cdcl_solve_rup, vl_rup_verify_and_trim};
+pub use cdcl_rup::{
+    vl_cdcl_solve_rup, vl_lrat_emit_from_rup, vl_lrat_verify, vl_rup_verify_and_trim,
+};
 pub mod q16_rup;
 pub use q16_rup::{universal_q16_rup_block, vl_universal_q16_rup_block};
 

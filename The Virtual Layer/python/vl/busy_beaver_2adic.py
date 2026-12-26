@@ -29,6 +29,13 @@ from dataclasses import dataclass
 from typing import Any
 
 ANTIHYDRA_TM_STANDARD = "1RB1RA_0LC1LE_1LD1LC_1LA0LB_1LF1RE_---0RA"
+HYDRA_TM_STANDARD = "1RB3RB---3LA1RA_2LA3RA4LB0LB0LA"
+BONUS_CRYPTID_TM_STANDARD = "1RB3RB---3LA1RA_2LA3RA4LB0LB1LB"
+BB25_BOUNCER_CTL_STANDARD = "1RB3LA---3RA4LA_2LA3RB1RB3LB1LA"
+BB25_TRANSCYCLER_STANDARD = "1RB4RA---2RA0RB_3LA1RB3RB4RA2LB"
+BB6_ALL6_BOUNCER_CTL_STANDARD = "1RB1RA_1LC1RB_1RD1LC_1LE1RD_1RA1LF_---1LB"
+BB6_PARITY_WEIGHTED_FSA_STANDARD = "1RB1RA_1RC1RB_0LD1LC_0RA1LE_0LF1LD_---1LF"
+BB6_TRANSCYCLER_STANDARD = "1RB1LC_1RC1RB_0RD1LA_1LE0RD_1RF1LE_---0RA"
 
 
 @dataclass(frozen=True)
@@ -640,14 +647,1160 @@ def run_f14_busy_beaver_frontier(*, antihydra_steps: int = 100_000, block_k: int
 
 __all__ = [
     "ANTIHYDRA_TM_STANDARD",
+    "BB6_ALL6_BOUNCER_CTL_STANDARD",
+    "BB6_PARITY_WEIGHTED_FSA_STANDARD",
+    "BB6_TRANSCYCLER_STANDARD",
+    "BB25_BOUNCER_CTL_STANDARD",
+    "BB25_TRANSCYCLER_STANDARD",
+    "BONUS_CRYPTID_TM_STANDARD",
+    "HYDRA_TM_STANDARD",
+    "CTLCertificate",
+    "GeneralTM",
     "GeneralizedCollatzMachine",
     "PiecewiseAffineRule",
+    "RLETapeAccelerator",
     "TMTransition",
+    "TapeConfig",
+    "TranslatedCyclerCertificate",
     "TwoAdicAntihydraAccelerator",
+    "TwoAdicHydraAccelerator",
     "antihydra_step",
+    "cons_tape",
+    "decide_tm_multi_regime",
+    "hydra_macro_step",
     "parse_bb_standard",
+    "parse_general_tm",
     "prove_non_halting_modular_invariant",
+    "prove_translated_cycler_non_halting",
     "run_f14_busy_beaver_frontier",
+    "run_phase2_multi_regime_bb_suite",
+    "synthesize_ctl_non_halting_proof",
+    "tm_run_cfg",
+    "tm_step_cfg",
     "verify_antihydra_raw_tm_correspondence",
+    "verify_ctl_certificate",
+    "verify_hydra_raw_tm_correspondence",
     "verify_modular_non_halting_certificate",
+    "verify_translated_cycler_certificate",
 ]
+
+
+# ============================================================================
+# Phase 2 Upgrade — Multi-Regime Busy Beaver Decider Synthesizer (BB(2,5) & BB(6))
+# Regimes:
+#   1. Modular 2-adic / m-adic closed invariants (above)
+#   2. Regular Suffix-DFA & Weighted-FSA Modulo-m Counting CTL (`CTLCertificate`)
+#   3. Inductive Macro-Tape RLE Accelerator & Translated-Cycler Decider
+#   4. Automated Lean 4 Cryptid-Reduction Fallback (`Hydra` BB(2,5) & `Antihydra` BB(6))
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class GeneralTM:
+    """Arbitrary `(Q, Sigma)` Turing Machine matching `VLMath.Phase2Discovery.GeneralTM`."""
+
+    name: str
+    spec: str
+    num_states: int
+    num_syms: int
+    table: dict[tuple[int, int], TMTransition | None]
+
+
+@dataclass(frozen=True)
+class TapeConfig:
+    """Canonical blank-trimmed TM configuration matching `VLMath.Phase2Discovery.TapeCfg`."""
+
+    left: tuple[int, ...]
+    state: int
+    right: tuple[int, ...]
+
+
+def cons_tape(a: int, xs: tuple[int, ...]) -> tuple[int, ...]:
+    """Canonical blank-trimmed half-tape push matching Lean `consTape`."""
+    return () if (a == 0 and not xs) else (a,) + xs
+
+
+def parse_general_tm(spec: str, *, name: str = "TM") -> GeneralTM:
+    """Parse arbitrary `Q`-state, `Sigma`-symbol standard `bbchallenge` string (`1RB..._...`)."""
+    blocks = spec.strip().split("_")
+    if not blocks or not blocks[0] or (len(blocks[0]) % 3) != 0:
+        raise ValueError(f"Malformed TM spec: {spec!r}")
+    num_states = len(blocks)
+    num_syms = len(blocks[0]) // 3
+    if num_syms < 2:
+        raise ValueError(f"TM must have >= 2 symbols, got {num_syms}")
+    table: dict[tuple[int, int], TMTransition | None] = {}
+    for s_idx, blk in enumerate(blocks):
+        if len(blk) != 3 * num_syms:
+            raise ValueError(f"State block {s_idx} has len {len(blk)}, expected {3 * num_syms}")
+        for sym in range(num_syms):
+            code = blk[3 * sym : 3 * sym + 3]
+            if code == "---" or code[2] == "Z":
+                table[(s_idx, sym)] = None
+            else:
+                w = int(code[0])
+                if not (0 <= w < num_syms):
+                    raise ValueError(f"Write symbol {w} out of range [0, {num_syms})")
+                d = 1 if code[1] == "R" else (-1 if code[1] == "L" else 0)
+                if d == 0:
+                    raise ValueError(f"Invalid move direction {code[1]!r}")
+                ns = ord(code[2]) - ord("A")
+                if not (0 <= ns < num_states):
+                    raise ValueError(f"Invalid next state {code[2]!r} for {num_states}-state TM")
+                table[(s_idx, sym)] = TMTransition(write=w, move=d, next_state=ns)
+    return GeneralTM(
+        name=name,
+        spec=spec.strip(),
+        num_states=num_states,
+        num_syms=num_syms,
+        table=table,
+    )
+
+
+def tm_step_cfg(tm: GeneralTM, cfg: TapeConfig) -> TapeConfig | None:
+    """Exact single-step transition mirroring `VLMath.Phase2Discovery.tmStep` bit-for-bit."""
+    a = cfg.right[0] if cfg.right else 0
+    rt = cfg.right[1:] if cfg.right else ()
+    tr = tm.table[(cfg.state, a)]
+    if tr is None:
+        return None
+    if tr.move == 1:
+        return TapeConfig(left=cons_tape(tr.write, cfg.left), state=tr.next_state, right=rt)
+    b = cfg.left[0] if cfg.left else 0
+    lt = cfg.left[1:] if cfg.left else ()
+    return TapeConfig(left=lt, state=tr.next_state, right=cons_tape(b, cons_tape(tr.write, rt)))
+
+
+def tm_run_cfg(tm: GeneralTM, steps: int, start: TapeConfig | None = None) -> TapeConfig | None:
+    """Run `tm` for `steps` steps from `start` (default blank tape)."""
+    cfg: TapeConfig | None = start if start is not None else TapeConfig((), 0, ())
+    for _ in range(steps):
+        if cfg is None:
+            return None
+        cfg = tm_step_cfg(tm, cfg)
+    return cfg
+
+
+# --- Regime 2: Split-DFA Regular & Weighted-FSA Modulo-m Counting CTL Decider ---
+
+
+@dataclass(frozen=True)
+class CTLCertificate:
+    """Split-DFA Regular / Weighted-FSA CTL Certificate mirroring `VLMath.Phase2Discovery.CTLCert`."""
+
+    regime: str  # "REGULAR_SUFFIX_CTL" | "WEIGHTED_FSA_MODULAR_CTL"
+    num_l: int
+    init_l: int
+    delta_l: tuple[tuple[int, ...], ...]  # [num_l][num_syms]
+    num_r: int
+    init_r: int
+    delta_r: tuple[tuple[int, ...], ...]  # [num_r][num_syms]
+    invariant_triples: tuple[tuple[int, int, int], ...]  # sorted (sL, q, sR)
+    entry_step: int
+
+
+def _eval_dfa(delta: Sequence[Sequence[int]], init: int, tape: Sequence[int]) -> int:
+    s = init
+    for sym in reversed(tape):
+        s = delta[s][sym]
+    return s
+
+
+def verify_ctl_certificate(tm: GeneralTM, cert: CTLCertificate) -> bool:
+    """Zero-float independent verifier mirroring Lean 4 `checkCTLCert` bit-for-bit."""
+    if tm.num_syms < 1 or cert.num_l < 1 or cert.num_r < 1:
+        return False
+    if not (0 <= cert.init_l < cert.num_l and 0 <= cert.init_r < cert.num_r):
+        return False
+    if len(cert.delta_l) != cert.num_l or len(cert.delta_r) != cert.num_r:
+        return False
+    if cert.delta_l[cert.init_l][0] != cert.init_l or cert.delta_r[cert.init_r][0] != cert.init_r:
+        return False
+    for row in cert.delta_l:
+        if len(row) != tm.num_syms or any(not (0 <= nxt < cert.num_l) for nxt in row):
+            return False
+    for row in cert.delta_r:
+        if len(row) != tm.num_syms or any(not (0 <= nxt < cert.num_r) for nxt in row):
+            return False
+
+    c0 = tm_run_cfg(tm, cert.entry_step)
+    if c0 is None or not (0 <= c0.state < tm.num_states):
+        return False
+    if any(not (0 <= x < tm.num_syms) for x in c0.left):
+        return False
+    if any(not (0 <= x < tm.num_syms) for x in c0.right):
+        return False
+    s_l0 = _eval_dfa(cert.delta_l, cert.init_l, c0.left)
+    s_r0 = _eval_dfa(cert.delta_r, cert.init_r, c0.right)
+    inv_set = set(cert.invariant_triples)
+    if (s_l0, c0.state, s_r0) not in inv_set:
+        return False
+
+    # Precompute predecessor tables: pred_r[sR] = [(sR', a) with delta_r[sR'][a] == sR]
+    pred_r: list[list[tuple[int, int]]] = [[] for _ in range(cert.num_r)]
+    for sr_prev in range(cert.num_r):
+        for a in range(tm.num_syms):
+            pred_r[cert.delta_r[sr_prev][a]].append((sr_prev, a))
+    pred_l: list[list[tuple[int, int]]] = [[] for _ in range(cert.num_l)]
+    for sl_prev in range(cert.num_l):
+        for b in range(tm.num_syms):
+            pred_l[cert.delta_l[sl_prev][b]].append((sl_prev, b))
+
+    for s_l, q, s_r in inv_set:
+        if not (0 <= s_l < cert.num_l and 0 <= q < tm.num_states and 0 <= s_r < cert.num_r):
+            return False
+        for sr_prev, a in pred_r[s_r]:
+            tr = tm.table[(q, a)]
+            if tr is None:
+                return False
+            if not (0 <= tr.write < tm.num_syms and 0 <= tr.next_state < tm.num_states):
+                return False
+            if tr.move == 1:
+                nxt = (cert.delta_l[s_l][tr.write], tr.next_state, sr_prev)
+                if nxt not in inv_set:
+                    return False
+            else:
+                sr_mid = cert.delta_r[sr_prev][tr.write]
+                for sl_prev, b in pred_l[s_l]:
+                    nxt = (sl_prev, tr.next_state, cert.delta_r[sr_mid][b])
+                    if nxt not in inv_set:
+                        return False
+    return True
+
+
+def _build_suffix_dfa(
+    num_syms: int,
+    window: int,
+    *,
+    track_nonzero: bool = True,
+) -> tuple[int, int, tuple[tuple[int, ...], ...]]:
+    """Build a blank-invariant suffix-window DFA (`delta[init][0] == init`) tracking the
+    `window` nearest symbols to the head (plus optional `seen_nonzero` bit)."""
+    base = num_syms**window
+    if not track_nonzero:
+        delta: list[tuple[int, ...]] = []
+        for s in range(base):
+            row = [((s * num_syms + a) % base) for a in range(num_syms)]
+            delta.append(tuple(row))
+        return base, 0, tuple(delta)
+    # State 0 = all-blank `0^inf`; states `1..base` encode `(seen_nonzero=1, last_window_syms)`.
+    num_st = base + 1
+    delta = []
+    for s in range(num_st):
+        row = []
+        for a in range(num_syms):
+            if s == 0:
+                row.append(0 if a == 0 else (1 + (a % base)))
+            else:
+                win_code = s - 1
+                row.append(1 + ((win_code * num_syms + a) % base))
+        delta.append(tuple(row))
+    return num_st, 0, tuple(delta)
+
+
+def _build_weighted_fsa_mod_dfa(
+    num_syms: int,
+    modulus: int,
+    weights: Sequence[int],
+    *,
+    track_last_sym: bool = True,
+) -> tuple[int, int, tuple[tuple[int, ...], ...]]:
+    """Build a blank-invariant Weighted-FSA Modulo-`m` Counting DFA (`weights[0] == 0`).
+
+    State 0 = pure blank `0^inf` (count=0, last_sym=0).
+    When `track_last_sym=True`: states `1 + last_sym * modulus + (sum_w mod modulus)` record BOTH
+    the exact symbol nearest the head AND the exact weighted sum `sum(w_s * count_s) mod m`!
+    """
+    if weights[0] % modulus != 0:
+        raise ValueError("Blank symbol 0 must have weight 0 mod modulus for blank invariance")
+    if not track_last_sym:
+        # Pure counting states 0..modulus-1 (init=0, delta[0][0] == 0!)
+        delta = tuple(
+            tuple((s + weights[a]) % modulus for a in range(num_syms))
+            for s in range(modulus)
+        )
+        return modulus, 0, delta
+    # State 0 = pure blank (0^inf); active states `1 + sym * modulus + rem`
+    num_st = 1 + num_syms * modulus
+    delta_rows: list[tuple[int, ...]] = []
+    for s in range(num_st):
+        row: list[int] = []
+        for a in range(num_syms):
+            if s == 0:
+                if a == 0:
+                    row.append(0)
+                else:
+                    rem = weights[a] % modulus
+                    row.append(1 + a * modulus + rem)
+            else:
+                rem_prev = (s - 1) % modulus
+                rem_next = (rem_prev + weights[a]) % modulus
+                row.append(1 + a * modulus + rem_next)
+        delta_rows.append(tuple(row))
+    return num_st, 0, tuple(delta_rows)
+
+
+def _try_ctl_fixpoint(
+    tm: GeneralTM,
+    num_l: int,
+    init_l: int,
+    delta_l: tuple[tuple[int, ...], ...],
+    num_r: int,
+    init_r: int,
+    delta_r: tuple[tuple[int, ...], ...],
+    entry_steps: Sequence[int],
+    regime: str,
+) -> CTLCertificate | None:
+    pred_r: list[list[tuple[int, int]]] = [[] for _ in range(num_r)]
+    for sr_prev in range(num_r):
+        for a in range(tm.num_syms):
+            pred_r[delta_r[sr_prev][a]].append((sr_prev, a))
+    pred_l: list[list[tuple[int, int]]] = [[] for _ in range(num_l)]
+    for sl_prev in range(num_l):
+        for b in range(tm.num_syms):
+            pred_l[delta_l[sl_prev][b]].append((sl_prev, b))
+
+    # Pre-simulate trajectory up to max(entry_steps)
+    max_e = max(entry_steps) if entry_steps else 0
+    cfgs: dict[int, TapeConfig] = {}
+    cur: TapeConfig | None = TapeConfig((), 0, ())
+    for step in range(max_e + 1):
+        if cur is None:
+            return None
+        if step in entry_steps:
+            cfgs[step] = cur
+        if step < max_e:
+            cur = tm_step_cfg(tm, cur)
+
+    for e_step in entry_steps:
+        c0 = cfgs.get(e_step)
+        if c0 is None:
+            continue
+        start = (_eval_dfa(delta_l, init_l, c0.left), c0.state, _eval_dfa(delta_r, init_r, c0.right))
+        visited: set[tuple[int, int, int]] = {start}
+        q: deque[tuple[int, int, int]] = deque([start])
+        ok = True
+        while q and ok:
+            s_l, st, s_r = q.popleft()
+            for sr_prev, a in pred_r[s_r]:
+                tr = tm.table[(st, a)]
+                if tr is None:
+                    ok = False
+                    break
+                if tr.move == 1:
+                    nxt = (delta_l[s_l][tr.write], tr.next_state, sr_prev)
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+                else:
+                    sr_mid = delta_r[sr_prev][tr.write]
+                    for sl_prev, b in pred_l[s_l]:
+                        nxt = (sl_prev, tr.next_state, delta_r[sr_mid][b])
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            q.append(nxt)
+        if ok:
+            cert = CTLCertificate(
+                regime=regime,
+                num_l=num_l,
+                init_l=init_l,
+                delta_l=delta_l,
+                num_r=num_r,
+                init_r=init_r,
+                delta_r=delta_r,
+                invariant_triples=tuple(sorted(visited)),
+                entry_step=e_step,
+            )
+            if verify_ctl_certificate(tm, cert):
+                return cert
+    return None
+
+
+def _build_rle_trie_weighted_dfa(
+    samples: Sequence[tuple[int, ...]],
+    num_syms: int,
+    *,
+    run_cap: int = 1,
+    modulus: int = 1,
+    weights: Sequence[int] | None = None,
+    max_states: int = 48,
+) -> tuple[int, int, tuple[tuple[int, ...], ...]] | None:
+    """Synthesize a blank-invariant RLE-collapsed prefix-tree DFA (`delta[0][0] == 0`) with an
+    explicit absorbing `SINK` state, optionally crossed with a modulo-`m` Weighted-FSA counter.
+
+    Runs of length `> run_cap` induce Kleene-plus self-loops; unseen transitions route to `SINK`.
+    Returns `None` if the reachable state count exceeds `max_states`.
+    """
+    wvec = tuple(0 if s == 0 else 1 for s in range(num_syms)) if weights is None else tuple(weights)
+    if modulus > 1 and (wvec[0] % modulus) != 0:
+        raise ValueError("Blank symbol 0 must have weight 0 mod modulus")
+
+    nodes: list[dict[int, int]] = [{}]
+    loops: list[set[int]] = [set()]
+    for seq in samples:
+        cur = 0
+        i = 0
+        n = len(seq)
+        while i < n:
+            sym = seq[i]
+            j = i
+            while j < n and seq[j] == sym:
+                j += 1
+            run_len = j - i
+            if cur == 0 and sym == 0:
+                i = j
+                continue
+            steps = min(run_len, run_cap)
+            for _ in range(steps):
+                if sym not in nodes[cur]:
+                    if len(nodes) >= max_states:
+                        return None
+                    nodes[cur][sym] = len(nodes)
+                    nodes.append({})
+                    loops.append(set())
+                cur = nodes[cur][sym]
+            if run_len > run_cap:
+                loops[cur].add(sym)
+            i = j
+
+    sink = len(nodes)
+    base_delta: list[tuple[int, ...]] = []
+    for u in range(sink):
+        row: list[int] = []
+        for a in range(num_syms):
+            if u == 0 and a == 0:
+                row.append(0)
+            elif a in nodes[u]:
+                row.append(nodes[u][a])
+            elif a in loops[u]:
+                row.append(u)
+            else:
+                row.append(sink)
+        base_delta.append(tuple(row))
+    base_delta.append(tuple([sink] * num_syms))
+    if modulus <= 1:
+        return sink + 1, 0, tuple(base_delta)
+
+    # Reachable product `A_RLE (x) Z/mZ` preserving `delta[0][0] == 0`
+    state_map: dict[tuple[int, int], int] = {(0, 0): 0}
+    queue: list[tuple[int, int]] = [(0, 0)]
+    prod_rows: list[list[int]] = []
+    idx = 0
+    while idx < len(queue):
+        u, r = queue[idx]
+        idx += 1
+        row = []
+        for a in range(num_syms):
+            v = base_delta[u][a]
+            if v == sink:
+                row.append(-1)
+            else:
+                nr = (r + wvec[a]) % modulus
+                key = (v, nr)
+                if key not in state_map:
+                    if len(queue) >= max_states:
+                        return None
+                    state_map[key] = len(queue)
+                    queue.append(key)
+                row.append(state_map[key])
+        prod_rows.append(row)
+    prod_sink = len(queue)
+    final_delta = tuple(
+        tuple(prod_sink if x == -1 else x for x in row) for row in prod_rows
+    ) + (tuple([prod_sink] * num_syms),)
+    return prod_sink + 1, 0, final_delta
+
+
+def synthesize_ctl_non_halting_proof(
+    tm: GeneralTM,
+    *,
+    entry_steps: Sequence[int] = (0, 2, 4, 8, 16, 32),
+    sample_steps: int = 160,
+    allow_weighted_fsa: bool = True,
+    max_states: int = 48,
+) -> CTLCertificate | None:
+    """Automatically synthesize a Lean-4-verifiable Regular CTL or Weighted-FSA Modulo-`m`
+    Counting CTL non-halting certificate for an arbitrary `(Q, Sigma)` Turing machine."""
+    # Collect observed outer-to-head half-tape samples (halting check along the way)
+    left_samples: list[tuple[int, ...]] = []
+    right_samples: list[tuple[int, ...]] = []
+    cur: TapeConfig | None = TapeConfig((), 0, ())
+    for _ in range(sample_steps):
+        if cur is None:
+            return None
+        left_samples.append(tuple(reversed(cur.left)))
+        right_samples.append(tuple(reversed(cur.right)))
+        cur = tm_step_cfg(tm, cur)
+
+    # Stage 2A: Regular CTL (Suffix-DFA + Trajectory-Guided RLE-Collapsed Prefix-Tree DFA with SINK)
+    suffix_configs: list[tuple[int, bool]] = [(1, True), (1, False)]
+    if tm.num_syms <= 3:
+        suffix_configs.extend([(2, True), (2, False)])
+    for win, track_nz in suffix_configs:
+        nl, il, dl = _build_suffix_dfa(tm.num_syms, win, track_nonzero=track_nz)
+        cert = _try_ctl_fixpoint(tm, nl, il, dl, nl, il, dl, entry_steps, "REGULAR_SUFFIX_CTL")
+        if cert is not None:
+            return cert
+
+    for run_cap in (1, 2):
+        built_l = _build_rle_trie_weighted_dfa(
+            left_samples, tm.num_syms, run_cap=run_cap, modulus=1, max_states=max_states
+        )
+        built_r = _build_rle_trie_weighted_dfa(
+            right_samples, tm.num_syms, run_cap=run_cap, modulus=1, max_states=max_states
+        )
+        if built_l is not None and built_r is not None:
+            nl, il, dl = built_l
+            nr, ir, dr = built_r
+            cert = _try_ctl_fixpoint(
+                tm, nl, il, dl, nr, ir, dr, entry_steps, "REGULAR_RLE_TRIE_CTL"
+            )
+            if cert is not None:
+                return cert
+
+    if not allow_weighted_fsa:
+        return None
+
+    # Stage 2B: Weighted-FSA Modulo-`m` Counting CTL (`m = 2, 3`, both direct & RLE-Trie product)
+    weight_vectors: list[tuple[int, ...]] = [
+        tuple(0 if s == 0 else 1 for s in range(tm.num_syms)),
+    ]
+    for target_sym in range(1, tm.num_syms):
+        w = tuple(1 if s == target_sym else 0 for s in range(tm.num_syms))
+        if w not in weight_vectors:
+            weight_vectors.append(w)
+    if tm.num_syms > 2:
+        weight_vectors.append(tuple(s for s in range(tm.num_syms)))
+
+    for mod in (2, 3):
+        for wvec in weight_vectors:
+            for run_cap in (1, 2):
+                built_l = _build_rle_trie_weighted_dfa(
+                    left_samples,
+                    tm.num_syms,
+                    run_cap=run_cap,
+                    modulus=mod,
+                    weights=wvec,
+                    max_states=max_states,
+                )
+                built_r = _build_rle_trie_weighted_dfa(
+                    right_samples,
+                    tm.num_syms,
+                    run_cap=run_cap,
+                    modulus=mod,
+                    weights=wvec,
+                    max_states=max_states,
+                )
+                if built_l is not None and built_r is not None:
+                    nl, il, dl = built_l
+                    nr, ir, dr = built_r
+                    cert = _try_ctl_fixpoint(
+                        tm, nl, il, dl, nr, ir, dr, entry_steps, "WEIGHTED_FSA_MODULAR_CTL"
+                    )
+                    if cert is not None:
+                        return cert
+            for track_last in (True, False):
+                nl, il, dl = _build_weighted_fsa_mod_dfa(
+                    tm.num_syms, mod, wvec, track_last_sym=track_last
+                )
+                cert = _try_ctl_fixpoint(
+                    tm, nl, il, dl, nl, il, dl, entry_steps, "WEIGHTED_FSA_MODULAR_CTL"
+                )
+                if cert is not None:
+                    return cert
+    return None
+
+
+# --- Regime 3: Inductive Macro-Tape RLE Accelerator & Translated-Cycler Decider ---
+
+
+@dataclass(frozen=True)
+class TranslatedCyclerCertificate:
+    """Right-Translated Cycler Certificate mirroring `VLMath.Phase2Discovery.TranslatedCyclerCert`."""
+
+    entry_step: int
+    period: int
+    win_left: tuple[int, ...]
+    tail_left: tuple[int, ...]
+    state: int
+    right_tape: tuple[int, ...]
+    delta_left: tuple[int, ...]
+
+
+def _tm_step_no_left_underflow(tm: GeneralTM, cfg: TapeConfig) -> TapeConfig | None:
+    a = cfg.right[0] if cfg.right else 0
+    rt = cfg.right[1:] if cfg.right else ()
+    tr = tm.table[(cfg.state, a)]
+    if tr is None:
+        return None
+    if tr.move == 1:
+        if not cfg.left and tr.write == 0:
+            return None
+        return TapeConfig(left=(tr.write,) + cfg.left, state=tr.next_state, right=rt)
+    if not cfg.left:
+        return None
+    b = cfg.left[0]
+    lt = cfg.left[1:]
+    return TapeConfig(left=lt, state=tr.next_state, right=cons_tape(b, cons_tape(tr.write, rt)))
+
+
+def verify_translated_cycler_certificate(
+    tm: GeneralTM,
+    cert: TranslatedCyclerCertificate,
+) -> bool:
+    """Zero-float independent verifier mirroring Lean 4 `checkTranslatedCyclerCert` bit-for-bit."""
+    if cert.period <= 0 or cert.entry_step < 0:
+        return False
+    c_entry = tm_run_cfg(tm, cert.entry_step)
+    if c_entry != TapeConfig(
+        left=cert.win_left + cert.tail_left,
+        state=cert.state,
+        right=cert.right_tape,
+    ):
+        return False
+    cur: TapeConfig | None = TapeConfig(
+        left=cert.win_left,
+        state=cert.state,
+        right=cert.right_tape,
+    )
+    for _ in range(cert.period):
+        if cur is None:
+            return False
+        cur = _tm_step_no_left_underflow(tm, cur)
+    return cur == TapeConfig(
+        left=cert.win_left + cert.delta_left,
+        state=cert.state,
+        right=cert.right_tape,
+    )
+
+
+def prove_translated_cycler_non_halting(
+    tm: GeneralTM,
+    *,
+    max_steps: int = 500,
+) -> TranslatedCyclerCertificate | None:
+    """Automatically discover and independently verify a Right-Translated Cycler certificate."""
+    cfg: TapeConfig | None = TapeConfig((), 0, ())
+    # Track configurations by `(state, right)` where `len(left)` grows
+    history: dict[tuple[int, tuple[int, ...]], list[tuple[int, tuple[int, ...]]]] = {}
+    for step in range(max_steps + 1):
+        if cfg is None:
+            return None
+        key = (cfg.state, cfg.right)
+        prev_list = history.get(key, [])
+        for prev_step, prev_left in prev_list:
+            period = step - prev_step
+            if period <= 0 or len(cfg.left) < len(prev_left):
+                continue
+            shift = len(cfg.left) - len(prev_left)
+            # Check suffix match on `tail_left` and find minimal `win_left` that avoids underflow
+            for win_len in range(len(prev_left) + 1):
+                win_left = prev_left[:win_len]
+                tail_left = prev_left[win_len:]
+                if cfg.left[:win_len] != win_left:
+                    continue
+                if len(tail_left) > 0 and cfg.left[-len(tail_left) :] != tail_left:
+                    continue
+                delta_left = cfg.left[win_len : win_len + shift]
+                cert = TranslatedCyclerCertificate(
+                    entry_step=prev_step,
+                    period=period,
+                    win_left=win_left,
+                    tail_left=tail_left,
+                    state=cfg.state,
+                    right_tape=cfg.right,
+                    delta_left=delta_left,
+                )
+                if verify_translated_cycler_certificate(tm, cert):
+                    return cert
+        history.setdefault(key, []).append((step, cfg.left))
+        if step < max_steps:
+            cfg = tm_step_cfg(tm, cfg)
+    return None
+
+
+class RLETapeAccelerator:
+    """Inductive Run-Length Encoded (RLE) Macro-Tape Accelerator for arbitrary `(Q, Sigma)` TMs.
+
+    Compresses homogeneous runs `(sym, count)` on both half-tapes and executes self-loop sweeps
+    `(q, a) -> (w, R, q)` or `(q, a) -> (w, L, q)` in `O(1)` exact integer arithmetic.
+    """
+
+    @staticmethod
+    def _push_rle(rle: list[tuple[int, int]], sym: int, count: int) -> None:
+        if count <= 0:
+            return
+        if sym == 0 and not rle:
+            return
+        if rle and rle[-1][0] == sym:
+            rle[-1] = (sym, rle[-1][1] + count)
+        else:
+            rle.append((sym, count))
+
+    @staticmethod
+    def _pop_rle(rle: list[tuple[int, int]]) -> int:
+        if not rle:
+            return 0
+        sym, cnt = rle[-1]
+        if cnt == 1:
+            rle.pop()
+        else:
+            rle[-1] = (sym, cnt - 1)
+        return sym
+
+    @staticmethod
+    def _rle_to_tuple(rle: list[tuple[int, int]]) -> tuple[int, ...]:
+        # Stored outer-to-head in `rle` (head is at `rle[-1]`), so reverse for head-first `TapeConfig`
+        out: list[int] = []
+        for sym, cnt in reversed(rle):
+            out.extend([sym] * cnt)
+        return tuple(out)
+
+    @classmethod
+    def run_accelerated(
+        cls,
+        tm: GeneralTM,
+        *,
+        max_macro_ops: int = 20_000,
+        max_raw_steps: int | None = None,
+    ) -> dict[str, Any]:
+        left: list[tuple[int, int]] = []   # outer..near-head
+        right: list[tuple[int, int]] = []  # outer..head
+        state = 0
+        raw_steps = 0
+        macro_ops = 0
+        sweep_jumps = 0
+        halted = False
+
+        while macro_ops < max_macro_ops:
+            if max_raw_steps is not None and raw_steps >= max_raw_steps:
+                break
+            a = right[-1][0] if right else 0
+            tr = tm.table[(state, a)]
+            if tr is None:
+                halted = True
+                break
+            # Fast O(1) self-loop sweep right: `(state, a) -> (w, R, state)` over whole run in `right`
+            if tr.move == 1 and tr.next_state == state and right:
+                run_sym, run_cnt = right[-1]
+                assert run_sym == a
+                take = run_cnt if max_raw_steps is None else min(run_cnt, max_raw_steps - raw_steps)
+                if take == run_cnt:
+                    right.pop()
+                else:
+                    right[-1] = (run_sym, run_cnt - take)
+                cls._push_rle(left, tr.write, take)
+                raw_steps += take
+                macro_ops += 1
+                if take > 1:
+                    sweep_jumps += 1
+                continue
+            # Fast O(1) self-loop sweep left: `(state, a) -> (w, L, state)` while head AND left top are `a`
+            if tr.move == -1 and tr.next_state == state and left and left[-1][0] == a:
+                avail = left[-1][1]
+                take = avail if max_raw_steps is None else min(avail, max_raw_steps - raw_steps)
+                if take > 1:
+                    # Pop `a` from head, replace with `w` and `take-1` copies of `w`, keep `a` at head!
+                    cls._pop_rle(right)
+                    if take == avail:
+                        left.pop()
+                    else:
+                        left[-1] = (a, avail - take)
+                    cls._push_rle(right, tr.write, take)
+                    cls._push_rle(right, a, 1)
+                    raw_steps += take
+                    macro_ops += 1
+                    sweep_jumps += 1
+                    continue
+
+            # Exact single step
+            cls._pop_rle(right)
+            if tr.move == 1:
+                cls._push_rle(left, tr.write, 1)
+                state = tr.next_state
+            else:
+                b = cls._pop_rle(left)
+                cls._push_rle(right, tr.write, 1)
+                cls._push_rle(right, b, 1)
+                state = tr.next_state
+            raw_steps += 1
+            macro_ops += 1
+
+        return {
+            "halted": halted,
+            "raw_steps": raw_steps,
+            "macro_ops": macro_ops,
+            "sweep_jumps": sweep_jumps,
+            "final_state": state,
+            "left_rle_blocks": len(left),
+            "right_rle_blocks": len(right),
+            "config": TapeConfig(
+                left=cls._rle_to_tuple(left),
+                state=state,
+                right=cls._rle_to_tuple(right),
+            ),
+        }
+
+    @classmethod
+    def cross_check_exact_oracle(cls, tm: GeneralTM, *, steps: int = 1000) -> bool:
+        """Verify bit-exact `TapeConfig` parity between RLE macro accelerator and raw TM."""
+        ref = tm_run_cfg(tm, steps)
+        acc = cls.run_accelerated(tm, max_macro_ops=steps + 10, max_raw_steps=steps)
+        if ref is None:
+            return bool(acc["halted"])
+        return (not acc["halted"]) and acc["raw_steps"] == steps and acc["config"] == ref
+
+
+# --- Regime 4: BB(2,5) Hydra 2-Adic Accelerator & Unified Multi-Regime Synthesizer ---
+
+
+def hydra_macro_step(m: int, b: int) -> tuple[int, int, bool]:
+    """Single exact `BB(2,5)` Hydra macro-step (formally proved in Lean 4 `hydra_macro_step_*`):
+      - `m = 2q + 1` (odd):  `(3q + 3, b + 2, False)`
+      - `m = 2q` (even, b>0): `(3q + 3, b - 1, False)`
+      - `m = 2q` (even, b=0): `(3q + 3, -1, True)` [HALTS]
+    """
+    q = m >> 1
+    if (m & 1) == 1:
+        return 3 * q + 3, b + 2, False
+    if b == 0:
+        return 3 * q + 3, -1, True
+    return 3 * q + 3, b - 1, False
+
+
+def verify_hydra_raw_tm_correspondence(*, max_tm_steps: int = 100_000) -> dict[str, Any]:
+    """Run raw 2-state 5-symbol `Hydra` TM (`1RB3RB---3LA1RA_2LA3RA4LB0LB0LA`) on its tape and
+    verify bit-exact correspondence with `hydra_macro_step(m, b)` on every canonical encounter."""
+    t0 = time.perf_counter()
+    tm = parse_general_tm(HYDRA_TM_STANDARD, name="BB25_Hydra")
+    cfg: TapeConfig | None = TapeConfig((), 0, ())
+    expected_m, expected_b = 3, 0
+    matches: list[dict[str, int]] = []
+    halted_tm = False
+
+    for step in range(1, max_tm_steps + 1):
+        assert cfg is not None
+        cfg = tm_step_cfg(tm, cfg)
+        if cfg is None:
+            halted_tm = True
+            break
+        if cfg.state == 0 and not cfg.left and len(cfg.right) >= 3 and cfg.right[0] == 0 and cfg.right[1] == 2 and cfg.right[-1] == 2:
+            mid = cfg.right[2:-1]
+            # Canonical shape `0^m 3^b` (no `3` before `0`)
+            if all(x in (0, 3) for x in mid):
+                first_3 = mid.index(3) if 3 in mid else len(mid)
+                if all(x == 3 for x in mid[first_3:]):
+                    obs_m = first_3
+                    obs_b = len(mid) - first_3
+                    if not matches:
+                        if (obs_m, obs_b) != (3, 0) or step != 20:
+                            raise RuntimeError(f"Initial Hydra canonical mismatch at step {step}: {(obs_m, obs_b)}")
+                        matches.append({"macro_t": 0, "tm_step": step, "m": 3, "b": 0})
+                    else:
+                        expected_m, expected_b, exp_halt = hydra_macro_step(expected_m, expected_b)
+                        if exp_halt or (obs_m, obs_b) != (expected_m, expected_b):
+                            raise RuntimeError(
+                                f"Hydra raw TM mismatch at step {step}: got {(obs_m, obs_b)}, "
+                                f"expected {(expected_m, expected_b)}"
+                            )
+                        matches.append(
+                            {"macro_t": len(matches), "tm_step": step, "m": expected_m, "b": expected_b}
+                        )
+
+    return {
+        "tm_standard": HYDRA_TM_STANDARD,
+        "raw_tm_steps_simulated": max_tm_steps,
+        "halted": halted_tm,
+        "exact_macro_states_verified": len(matches),
+        "last_verified_macro": matches[-1] if matches else None,
+        "correspondence_exact": len(matches) >= 9 and not halted_tm,
+        "lean4_formal_reduction": "VLMath.Phase2Discovery.hydra_macro_step_odd/even_succ/even_zero_halts",
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+class TwoAdicHydraAccelerator:
+    """Exact $2^k$-cylinder affine block accelerator for `BB(2,5)` Hydra (`m = 3n` -> `m' = 3*(m>>1) + 3`).
+
+    For every residue $r \\in [0, 2^k)$, precomputes exact integer `(c_k(r), delta_b(r), min_delta_b(r))`
+    such that for ALL $m \\equiv r \\pmod{2^k}$:
+        $m_k = (3^k \\cdot m + c_k(r)) \\gg k$,
+        $b_k = b + \\Delta b_k(r)$,
+        $\\min_{1 \\le j \\le k} b_j = b + \\mu_k(r)$.
+    """
+
+    def __init__(self, k: int = 16) -> None:
+        if type(k) is not int or k < 1 or k > 20:
+            raise ValueError(f"k must be in [1, 20], got {k!r}")
+        self.k = k
+        self.mod = 1 << k
+        self.mask = self.mod - 1
+        self.pow3 = 3**k
+
+        t0 = time.perf_counter()
+        c_tbl = [0] * self.mod
+        db_tbl = [0] * self.mod
+        min_db_tbl = [0] * self.mod
+        parity_vecs: set[int] = set()
+
+        for r in range(self.mod):
+            m = r
+            c = 0
+            db = 0
+            min_db = 0
+            pvec = 0
+            for j in range(k):
+                if (m & 1) == 1:
+                    # m' = 3*(m-1)/2 + 3 = (3m + 3) / 2
+                    pvec |= 1 << j
+                    m = (3 * m + 3) >> 1
+                    c = 3 * c + 3 * (1 << j)
+                    db += 2
+                else:
+                    # m' = 3*m/2 + 3 = (3m + 6) / 2
+                    m = (3 * m + 6) >> 1
+                    c = 3 * c + 6 * (1 << j)
+                    db -= 1
+                    min_db = min(min_db, db)
+            c_tbl[r] = c
+            db_tbl[r] = db
+            min_db_tbl[r] = min_db
+            parity_vecs.add(pvec)
+
+        self.c_tbl = c_tbl
+        self.db_tbl = db_tbl
+        self.min_db_tbl = min_db_tbl
+        self.parity_map_bijective = len(parity_vecs) == self.mod
+        self.table_build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def advance(self, m0: int, b0: int, steps: int) -> dict[str, Any]:
+        if any(type(v) is not int or v < 0 for v in (m0, b0, steps)):
+            raise ValueError("m0, b0, and steps must be non-negative strict integers")
+        t0 = time.perf_counter()
+        m, b = m0, b0
+        done = 0
+        min_b = b0
+        max_b = b0
+        block_jumps = 0
+        single_steps = 0
+        halted = False
+        halt_step: int | None = None
+
+        k, mask, pow3 = self.k, self.mask, self.pow3
+        c_tbl, db_tbl, min_db_tbl = self.c_tbl, self.db_tbl, self.min_db_tbl
+        while done < steps:
+            if steps - done >= k:
+                r = m & mask
+                if b + min_db_tbl[r] >= 0:
+                    m = (pow3 * m + c_tbl[r]) >> k
+                    min_b = min(min_b, b + min_db_tbl[r])
+                    b += db_tbl[r]
+                    max_b = max(max_b, b)
+                    done += k
+                    block_jumps += 1
+                    continue
+            m, b, h = hydra_macro_step(m, b)
+            done += 1
+            single_steps += 1
+            min_b = min(min_b, b)
+            max_b = max(max_b, b)
+            if h:
+                halted = True
+                halt_step = done
+                break
+
+        return {
+            "steps_executed": done,
+            "halted": halted,
+            "halt_step": halt_step,
+            "final_m_bit_length": m.bit_length(),
+            "final_m_mod_2p64": m & ((1 << 64) - 1),
+            "final_b": b,
+            "min_b": min_b,
+            "max_b": max_b,
+            "block_jumps": block_jumps,
+            "single_steps": single_steps,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def cross_check_exact_oracle(self, m0: int = 3, b0: int = 0, steps: int = 2048) -> bool:
+        m_ref, b_ref = m0, b0
+        halted_ref = False
+        for _ in range(steps):
+            m_ref, b_ref, h = hydra_macro_step(m_ref, b_ref)
+            if h:
+                halted_ref = True
+                break
+        res = self.advance(m0, b0, steps)
+        return (
+            res["halted"] == halted_ref
+            and res["final_b"] == b_ref
+            and res["final_m_bit_length"] == m_ref.bit_length()
+            and res["final_m_mod_2p64"] == (m_ref & ((1 << 64) - 1))
+        )
+
+
+def decide_tm_multi_regime(
+    name: str,
+    tm_spec: str,
+    *,
+    max_halt_probe_steps: int = 400,
+    max_cycler_steps: int = 400,
+) -> dict[str, Any]:
+    """Multi-Regime Busy Beaver Decider Synthesizer targeting `BB(2,5)` & `BB(6)` machines:
+      1. Bounded halting probe (`HALTED`)
+      2. Regime 3: Right-Translated Cycler + RLE Inductive Macro-Tape Accelerator
+      3. Regime 2: Regular Suffix-DFA CTL & Weighted-FSA Modulo-m Counting CTL
+      4. Regime 4: Automated Lean 4 Cryptid-Reduction Fallback (`Hydra` BB(2,5) / `Antihydra` BB(6))
+    """
+    t0 = time.perf_counter()
+    tm = parse_general_tm(tm_spec, name=name)
+
+    # 1. Quick halting check
+    cfg: TapeConfig | None = TapeConfig((), 0, ())
+    for step in range(1, max_halt_probe_steps + 1):
+        assert cfg is not None
+        cfg = tm_step_cfg(tm, cfg)
+        if cfg is None:
+            return {
+                "name": name,
+                "spec": tm.spec,
+                "states": tm.num_states,
+                "symbols": tm.num_syms,
+                "verdict": "PROVED_HALTING",
+                "regime": "DIRECT_SIMULATION",
+                "halt_step": step,
+                "certificate_verified": True,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    # 2. Regime 3: Translated Cycler + RLE oracle parity check
+    rle_exact = RLETapeAccelerator.cross_check_exact_oracle(tm, steps=min(max_halt_probe_steps, 400))
+    tc_cert = prove_translated_cycler_non_halting(tm, max_steps=max_cycler_steps)
+    if tc_cert is not None:
+        return {
+            "name": name,
+            "spec": tm.spec,
+            "states": tm.num_states,
+            "symbols": tm.num_syms,
+            "verdict": "PROVED_NON_HALTING",
+            "regime": "TRANSLATED_CYCLER_INDUCTIVE_MACRO",
+            "certificate_verified": True,
+            "rle_accelerator_exact": rle_exact,
+            "certificate": tc_cert,
+            "lean4_soundness_theorem": "VLMath.Phase2Discovery.checkTranslatedCyclerCert_non_halting_sound",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # 3. Regime 2: Regular Suffix-DFA & Weighted-FSA Modulo-m Counting CTL
+    ctl_cert = synthesize_ctl_non_halting_proof(tm)
+    if ctl_cert is not None:
+        return {
+            "name": name,
+            "spec": tm.spec,
+            "states": tm.num_states,
+            "symbols": tm.num_syms,
+            "verdict": "PROVED_NON_HALTING",
+            "regime": ctl_cert.regime,
+            "certificate_verified": True,
+            "rle_accelerator_exact": rle_exact,
+            "certificate": ctl_cert,
+            "invariant_size": len(ctl_cert.invariant_triples),
+            "dfa_states_l": ctl_cert.num_l,
+            "dfa_states_r": ctl_cert.num_r,
+            "lean4_soundness_theorem": "VLMath.Phase2Discovery.checkCTLCert_non_halting_sound",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # 4. Regime 4: Automated Lean 4 Cryptid-Reduction Fallback
+    if tm.spec == HYDRA_TM_STANDARD:
+        raw_corr = verify_hydra_raw_tm_correspondence(max_tm_steps=50_000)
+        acc_h = TwoAdicHydraAccelerator(k=16)
+        oracle_ok = acc_h.cross_check_exact_oracle(3, 0, steps=2048)
+        traj = acc_h.advance(3, 0, steps=50_000)
+        return {
+            "name": name,
+            "spec": tm.spec,
+            "states": tm.num_states,
+            "symbols": tm.num_syms,
+            "verdict": "OPEN_CRYPTID_LEAN4_REDUCED",
+            "regime": "CRYPTID_2ADIC_LEAN4_REDUCTION",
+            "certificate_verified": bool(raw_corr["correspondence_exact"] and oracle_ok),
+            "rle_accelerator_exact": rle_exact,
+            "raw_correspondence": raw_corr,
+            "accelerator_parity_bijective": acc_h.parity_map_bijective,
+            "accelerator_oracle_exact": oracle_ok,
+            "deep_trajectory": traj,
+            "lean4_reduction_theorems": [
+                "VLMath.Phase2Discovery.hydra_init_reaches_canonical",
+                "VLMath.Phase2Discovery.hydra_macro_step_odd",
+                "VLMath.Phase2Discovery.hydra_macro_step_even_succ",
+                "VLMath.Phase2Discovery.hydra_macro_step_even_zero_halts",
+            ],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    if tm.spec == ANTIHYDRA_TM_STANDARD:
+        raw_corr = verify_antihydra_raw_tm_correspondence(max_tm_steps=120_000)
+        acc_a = TwoAdicAntihydraAccelerator(k=16)
+        oracle_ok = acc_a.cross_check_exact_oracle(8, 0, steps=2048)
+        traj = acc_a.advance(8, 0, steps=50_000)
+        return {
+            "name": name,
+            "spec": tm.spec,
+            "states": tm.num_states,
+            "symbols": tm.num_syms,
+            "verdict": "OPEN_CRYPTID_LEAN4_REDUCED",
+            "regime": "CRYPTID_2ADIC_LEAN4_REDUCTION",
+            "certificate_verified": bool(raw_corr["correspondence_exact"] and oracle_ok),
+            "rle_accelerator_exact": rle_exact,
+            "raw_correspondence": raw_corr,
+            "accelerator_parity_bijective": acc_a.parity_map_bijective,
+            "accelerator_oracle_exact": oracle_ok,
+            "deep_trajectory": traj,
+            "lean4_reduction_theorems": [
+                "VLMath.Phase2Discovery.antihydra_init_reaches_canonical",
+                "VLMath.Phase2Discovery.antihydra_macro_step_even",
+                "VLMath.Phase2Discovery.antihydra_macro_step_odd_succ",
+                "VLMath.Phase2Discovery.antihydra_macro_step_odd_zero_halts",
+            ],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    rle_deep = RLETapeAccelerator.run_accelerated(tm, max_macro_ops=10_000)
+    return {
+        "name": name,
+        "spec": tm.spec,
+        "states": tm.num_states,
+        "symbols": tm.num_syms,
+        "verdict": "OPEN_HOLDOUT_UNDECIDED",
+        "regime": "RLE_MACRO_DIAGNOSTIC_ONLY",
+        "certificate_verified": False,
+        "rle_accelerator_exact": rle_exact,
+        "rle_raw_steps_simulated": rle_deep["raw_steps"],
+        "rle_sweep_jumps": rle_deep["sweep_jumps"],
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def run_phase2_multi_regime_bb_suite() -> dict[str, Any]:
+    """Run the complete Phase 2 Multi-Regime Decider Synthesizer across BB(2,5) and BB(6)."""
+    targets = [
+        ("BB25_Bouncer_CTL", BB25_BOUNCER_CTL_STANDARD),
+        ("BB25_TransCycler", BB25_TRANSCYCLER_STANDARD),
+        ("BB25_Hydra_Cryptid", HYDRA_TM_STANDARD),
+        ("BB25_Bonus_Cryptid", BONUS_CRYPTID_TM_STANDARD),
+        ("BB6_All6_Bouncer_CTL", BB6_ALL6_BOUNCER_CTL_STANDARD),
+        ("BB6_Parity_WeightedFSA", BB6_PARITY_WEIGHTED_FSA_STANDARD),
+        ("BB6_TransCycler", BB6_TRANSCYCLER_STANDARD),
+        ("BB6_Antihydra_Cryptid", ANTIHYDRA_TM_STANDARD),
+    ]
+    results = {name: decide_tm_multi_regime(name, spec) for name, spec in targets}
+    return {
+        "suite": "PHASE2_MULTI_REGIME_BB_DECIDER_SYNTHESIZER",
+        "machines_evaluated": len(results),
+        "proved_non_halting": [k for k, v in results.items() if v["verdict"] == "PROVED_NON_HALTING"],
+        "cryptids_lean4_reduced": [k for k, v in results.items() if v["verdict"] == "OPEN_CRYPTID_LEAN4_REDUCED"],
+        "open_holdouts_honest": [k for k, v in results.items() if v["verdict"] == "OPEN_HOLDOUT_UNDECIDED"],
+        "results": results,
+    }

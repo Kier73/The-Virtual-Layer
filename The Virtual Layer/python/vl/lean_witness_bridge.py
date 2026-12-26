@@ -28,8 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from vl.busy_beaver_2adic import (
+    CTLCertificate,
     GeneralizedCollatzMachine,
+    GeneralTM,
+    TranslatedCyclerCertificate,
+    verify_ctl_certificate,
     verify_modular_non_halting_certificate,
+    verify_translated_cycler_certificate,
 )
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -885,14 +890,328 @@ def verify_lean_module_live(
     }
 
 
+def _lean_balanced_lrat_tree(step_exprs: Sequence[str]) -> str:
+    """Arrange LRAT step expressions into a balanced `LRATTree` of depth `O(log |steps|)`."""
+    if not step_exprs:
+        return "LRATTree.nil"
+    if len(step_exprs) == 1:
+        return f"(LRATTree.one {step_exprs[0]})"
+    mid = len(step_exprs) // 2
+    left = _lean_balanced_lrat_tree(step_exprs[:mid])
+    right = _lean_balanced_lrat_tree(step_exprs[mid:])
+    return f"(LRATTree.seq {left} {right})"
+
+
+def emit_lean_lrat_tree_unsat_block(
+    *,
+    def_prefix: str,
+    theorem_name: str,
+    clauses: Sequence[Sequence[int]],
+    lrat_steps: Sequence[tuple[int, Sequence[int], Sequence[int]]],
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Emit a pure-kernel `rfl` Lean 4 proof block via `VLMath.Phase2Discovery.checkLRATTree_unsat_sound`.
+
+    Each entry of `lrat_steps` is `(clause_id_1based, clause_dimacs_lits, hint_ids_1based)`.
+    IDs `1..len(clauses)` correspond to original formula clauses (`BinIdx` addresses `0..len(clauses)-1`).
+    """
+    _validate_ident(def_prefix, "def_prefix")
+    _validate_ident(theorem_name, "theorem_name")
+    max_var = 0
+    for cl in clauses:
+        for lit in cl:
+            max_var = max(max_var, abs(int(lit)))
+    for _, cl, _ in lrat_steps:
+        for lit in cl:
+            max_var = max(max_var, abs(int(lit)))
+    fuel = max(1, (max(max_var, 1)).bit_length())
+
+    tree_expr = _render_clause_tree_from_clauses(clauses)
+    step_exprs: list[str] = []
+    total_hints = 0
+    for cid_1, cl, hints_1 in lrat_steps:
+        if cid_1 <= 0:
+            raise LeanWitnessBridgeError(f"LRAT clause_id must be >= 1, got {cid_1}")
+        for h in hints_1:
+            if h <= 0:
+                raise LeanWitnessBridgeError(f"LRAT hint_id must be >= 1, got {h}")
+        total_hints += len(hints_1)
+        hints_str = "[" + ", ".join(_lean_bin_idx(int(h) - 1) for h in hints_1) + "]"
+        step_exprs.append(
+            f"⟨{_lean_bin_idx(int(cid_1) - 1)}, {_lean_clause(cl)}, {hints_str}⟩"
+        )
+
+    lrat_tree_expr = _lean_balanced_lrat_tree(step_exprs)
+    lines: list[str] = []
+    if doc_comment:
+        lines.append(f"/-- {doc_comment} -/")
+    lines.extend(
+        [
+            f"def {def_prefix}Tree : ClauseTree :=",
+            f"  {tree_expr}",
+            "",
+            f"def {def_prefix}Steps : LRATTree :=",
+            f"  {lrat_tree_expr}",
+            "",
+            f"theorem {theorem_name} : ¬ Satisfiable {def_prefix}Tree.toCNF :=",
+            (f"  checkLRATTree_unsat_sound (fuel := {fuel}) (T := {def_prefix}Tree)"
+            f" (steps := {def_prefix}Steps) rfl"),
+        ]
+    )
+    return "\n".join(lines), {
+        "theorem_name": theorem_name,
+        "clause_count": len(clauses),
+        "lrat_step_count": len(lrat_steps),
+        "total_hints": total_hints,
+        "fuel": fuel,
+    }
+
+
+def _emit_general_tm_lean_def(def_name: str, tm: GeneralTM) -> str:
+    """Emit a pure-core `VLMath.Phase2Discovery.GeneralTM` Lean 4 definition."""
+    _validate_ident(def_name, "def_name")
+    arms: list[str] = []
+    for s in range(tm.num_states):
+        for a in range(tm.num_syms):
+            tr = tm.table[(s, a)]
+            if tr is None:
+                arms.append(f"    | {s}, {a} => none")
+            else:
+                d_str = ".R" if tr.move == 1 else ".L"
+                arms.append(f"    | {s}, {a} => some ⟨{tr.write}, {d_str}, {tr.next_state}⟩")
+    arms.append("    | _, _ => none")
+    return "\n".join(
+        [
+            f"def {def_name} : GeneralTM where",
+            f"  numStates := {tm.num_states}",
+            f"  numSyms := {tm.num_syms}",
+            "  delta := fun q a =>",
+            "    match q, a with",
+            *arms,
+        ]
+    )
+
+
+def emit_lean_ctl_non_halting_block(
+    *,
+    def_prefix: str,
+    theorem_name: str,
+    tm: GeneralTM,
+    cert: CTLCertificate,
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Emit a pure-kernel `rfl` Lean 4 non-halting proof block via `checkCTLCert_non_halting_sound`."""
+    _validate_ident(def_prefix, "def_prefix")
+    _validate_ident(theorem_name, "theorem_name")
+    if not verify_ctl_certificate(tm, cert):
+        raise LeanWitnessBridgeError(f"CTLCertificate failed pre-emission verification for {tm.name}")
+
+    def _emit_delta(rows: Sequence[Sequence[int]]) -> str:
+        arms: list[str] = []
+        for s_idx, row in enumerate(rows):
+            for a_idx, nxt in enumerate(row):
+                arms.append(f"      | {s_idx}, {a_idx} => {nxt}")
+        arms.append("      | _, _ => 0")
+        return "\n".join(arms)
+
+    inv_arms = [f"      | {sl}, {q}, {sr} => true" for sl, q, sr in cert.invariant_triples]
+    inv_arms.append("      | _, _, _ => false")
+
+    lines: list[str] = []
+    if doc_comment:
+        lines.append(f"/-- {doc_comment} -/")
+    lines.extend(
+        [
+            _emit_general_tm_lean_def(f"{def_prefix}TM", tm),
+            "",
+            f"def {def_prefix}Cert : CTLCert where",
+            f"  numL := {cert.num_l}",
+            f"  initL := {cert.init_l}",
+            "  deltaL := fun s a =>",
+            "    match s, a with",
+            _emit_delta(cert.delta_l),
+            f"  numR := {cert.num_r}",
+            f"  initR := {cert.init_r}",
+            "  deltaR := fun s a =>",
+            "    match s, a with",
+            _emit_delta(cert.delta_r),
+            "  inv := fun sL q sR =>",
+            "    match sL, q, sR with",
+            *inv_arms,
+            f"  entryStep := {cert.entry_step}",
+            "",
+            f"theorem {theorem_name} : ∀ t : Nat, tmRun {def_prefix}TM t ≠ none :=",
+            f"  checkCTLCert_non_halting_sound {def_prefix}TM {def_prefix}Cert rfl",
+        ]
+    )
+    return "\n".join(lines), {
+        "theorem_name": theorem_name,
+        "regime": cert.regime,
+        "num_l": cert.num_l,
+        "num_r": cert.num_r,
+        "invariant_size": len(cert.invariant_triples),
+        "entry_step": cert.entry_step,
+    }
+
+
+def emit_lean_translated_cycler_non_halting_block(
+    *,
+    def_prefix: str,
+    theorem_name: str,
+    tm: GeneralTM,
+    cert: TranslatedCyclerCertificate,
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Emit a pure-kernel `rfl` Lean 4 non-halting proof block via `checkTranslatedCyclerCert_non_halting_sound`."""
+    _validate_ident(def_prefix, "def_prefix")
+    _validate_ident(theorem_name, "theorem_name")
+    if not verify_translated_cycler_certificate(tm, cert):
+        raise LeanWitnessBridgeError(
+            f"TranslatedCyclerCertificate failed pre-emission verification for {tm.name}"
+        )
+
+    def _nat_list(xs: Sequence[int]) -> str:
+        return "[" + ", ".join(str(int(x)) for x in xs) + "]"
+
+    lines: list[str] = []
+    if doc_comment:
+        lines.append(f"/-- {doc_comment} -/")
+    lines.extend(
+        [
+            _emit_general_tm_lean_def(f"{def_prefix}TM", tm),
+            "",
+            f"def {def_prefix}Cert : TranslatedCyclerCert where",
+            f"  entryStep := {cert.entry_step}",
+            f"  period := {cert.period}",
+            f"  winLeft := {_nat_list(cert.win_left)}",
+            f"  tailLeft := {_nat_list(cert.tail_left)}",
+            f"  state := {cert.state}",
+            f"  rightTape := {_nat_list(cert.right_tape)}",
+            f"  deltaLeft := {_nat_list(cert.delta_left)}",
+            "",
+            f"theorem {theorem_name} : ∀ t : Nat, tmRun {def_prefix}TM t ≠ none :=",
+            f"  checkTranslatedCyclerCert_non_halting_sound {def_prefix}TM {def_prefix}Cert rfl",
+        ]
+    )
+    return "\n".join(lines), {
+        "theorem_name": theorem_name,
+        "entry_step": cert.entry_step,
+        "period": cert.period,
+        "delta_len": len(cert.delta_left),
+    }
+
+
+def emit_lean_dmono_lower_block(
+    *,
+    def_prefix: str,
+    theorem_name: str,
+    n: int,
+    parity: int,
+    points: Sequence[tuple[int, int]],
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Emit a pure-kernel `rfl` Lean 4 primal lower-bound proof block (`ValidDMonoSet n parity pts`)."""
+    _validate_ident(def_prefix, "def_prefix")
+    _validate_ident(theorem_name, "theorem_name")
+    pts_str = "[" + ", ".join(f"({int(x)}, {int(y)})" for x, y in points) + "]"
+    lines: list[str] = []
+    if doc_comment:
+        lines.append(f"/-- {doc_comment} -/")
+    lines.extend(
+        [
+            f"def {def_prefix}Pts : List GridPt :=",
+            f"  {pts_str}",
+            "",
+            f"theorem {theorem_name} : ValidDMonoSet {n} {parity} {def_prefix}Pts ∧ {def_prefix}Pts.length = {len(points)} :=",
+            f"  ⟨checkDMonoLowerCert_sound {n} {parity} {def_prefix}Pts rfl, rfl⟩",
+        ]
+    )
+    return "\n".join(lines), {
+        "theorem_name": theorem_name,
+        "n": n,
+        "parity": parity,
+        "lower_bound": len(points),
+    }
+
+
+def _line_abc_to_dir_intercept(a: int, b: int, c: int) -> tuple[int, int]:
+    """Map canonical 4-direction line `a*x + b*y == c` to Lean `DualLine (dir, intercept)`."""
+    if a == 0 and b == 1:
+        return 0, c
+    if a == 1 and b == 0:
+        return 1, c
+    if a == 1 and b == -1:
+        return 2, c
+    if a == 1 and b == 1:
+        return 3, c
+    raise LeanWitnessBridgeError(
+        f"DualLine in Phase2DiscoveryDefs supports 4 cardinal/diagonal directions, got {(a, b, c)}"
+    )
+
+
+def emit_lean_dmono_upper_block(
+    *,
+    def_prefix: str,
+    theorem_name: str,
+    n: int,
+    parity: int,
+    scale: int,
+    lines_abcw: Sequence[tuple[int, int, int, int]],
+    doc_comment: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Emit a pure-kernel `rfl` Lean 4 whole-number dual upper-bound proof block via `checkDMonoUpperCert_sound`."""
+    _validate_ident(def_prefix, "def_prefix")
+    _validate_ident(theorem_name, "theorem_name")
+    if scale <= 0:
+        raise LeanWitnessBridgeError(f"Dual scale must be positive, got {scale}")
+
+    dl_exprs: list[str] = []
+    total_w = 0
+    for a, b, c, w in lines_abcw:
+        if w < 0:
+            raise LeanWitnessBridgeError(f"Dual weight must be non-negative, got {w}")
+        d, intercept = _line_abc_to_dir_intercept(int(a), int(b), int(c))
+        ic_str = f"({intercept} : Int)" if intercept < 0 else str(intercept)
+        dl_exprs.append(f"⟨{d}, {ic_str}, {int(w)}⟩")
+        total_w += int(w)
+    ub = (2 * total_w) // scale
+
+    lines_out: list[str] = []
+    if doc_comment:
+        lines_out.append(f"/-- {doc_comment} -/")
+    lines_out.extend(
+        [
+            f"def {def_prefix}Lines : List DualLine :=",
+            "  [" + ", ".join(dl_exprs) + "]",
+            "",
+            f"theorem {theorem_name} : ∀ pts : List GridPt, ValidDMonoSet {n} {parity} pts → pts.length ≤ {ub} :=",
+            f"  checkDMonoUpperCert_sound {n} {parity} {scale} {def_prefix}Lines rfl",
+        ]
+    )
+    return "\n".join(lines_out), {
+        "theorem_name": theorem_name,
+        "n": n,
+        "parity": parity,
+        "scale": scale,
+        "line_count": len(lines_abcw),
+        "total_weight": total_w,
+        "upper_bound": ub,
+    }
+
+
 __all__ = [
     "ALLOWED_STANDARD_AXIOMS",
     "DEFAULT_VLMATH_DIR",
     "HintStep",
     "LeanWitnessBridgeError",
     "emit_combined_lean_witness_module",
+    "emit_lean_ctl_non_halting_block",
+    "emit_lean_dmono_lower_block",
+    "emit_lean_dmono_upper_block",
+    "emit_lean_lrat_tree_unsat_block",
     "emit_lean_modular_non_halting_module",
     "emit_lean_rup_unsat_module",
+    "emit_lean_translated_cycler_non_halting_block",
     "emit_lean_tree_rup_unsat_module",
     "extract_rup_hints",
     "verify_lean_module_live",

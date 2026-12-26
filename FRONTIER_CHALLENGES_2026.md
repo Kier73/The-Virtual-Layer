@@ -253,3 +253,35 @@ Curated from real late-2026 computational, mathematical, quantum, and formal-ver
   - `Virtual-Layer-Dynamics` (`vld.chronovl`): Full Project ChronoVL + Chrono-Rosetta v2 package (`poly_algebra`, `poincare_smatrix`, `rule110_ether`, `bisim_navigator`, `ecpu_monoid_scan`, `chrono_rosetta_v2`) hardened with exact signed self-coefficient tracking in `analyze_acyclic_mul_polynomiality` (blocking `SUB`-doubling bypasses), strict outer RG opcode whitelisting, RAM bounds/alphabet guards, and loop-variable closure binding.
   - `E-CPU` ([monoid_prefix_scan.py](file:///c:/Users/kross/Downloads/VL-E/E-CPU-main/mailcpu/monoid_prefix_scan.py)): Strict zero-float associative monoid prefix-scan segment tree (`FSM`, `AFF_MOD`, `TROP`) with $O(B + \log P)$ live incremental tape edits and fail-closed `REFUSED_MEMORY_ALIASING` guard on `LOAD`+`STORE` blocks.
   - `In-Formation-Space` ([snsi_core.py](file:///c:/Users/kross/Downloads/VL-E/In-Formation-Space-main/ifs_verify/snsi_core.py)): Hardened data-free, Alien-Cipher bijection-invariant SNSI Laws II–V (`ScaleInvariantRoleClassifier`, `LogStabilizedDirectedGW` with partial-GW slack & matched-effort null gate, generalized $k \ge 2$ `H1ObstructionLifter`, and `PredicateAlgebraInducer` wired into `HardenedUniversalQ16Transformer`).
+
+---
+
+## 9. Phase 2 — Leap 2: Autonomous Open Math Discovery (`2026-12-26`)
+
+- **Frozen Lean 4.36.0 Discovery Soundness Spine (`VL-Math`, 14 Frozen Theorems + 22 Concrete `rfl` Certificates, 0 `sorry`, 0 `native_decide`, 0 Custom Axioms):**
+  - Immutable frozen challenge spec [FrozenPhase2DiscoverySpecs.lean](file:///c:/Users/kross/Downloads/VL-E/VL-Math/specs/FrozenPhase2DiscoverySpecs.lean) + [Phase2DiscoveryDefs.lean](file:///c:/Users/kross/Downloads/VL-E/VL-Math/VLMath/Core/Phase2DiscoveryDefs.lean) + [Phase2DiscoverySoundness.lean](file:///c:/Users/kross/Downloads/VL-E/VL-Math/VLMath/Core/Phase2DiscoverySoundness.lean) registered in Phase 0 Gödel TCB Release Gate (`godel_tcb_gate.yaml`, `phase2_autonomous_discovery`) and verified across all **6 independent kernels** (`Lean default`, `leanchecker-paranoid`, `lean4lean`, `nanoda_bin`, `con-leche --verified`, `con-ron --verified`) via `bwrap` `lake comparator --paranoid`:
+    - Cube-and-Conquer & linear-time `LRATTree` soundness (`cube_and_conquer_unsat_sound`, `checkLRATTree_unsat_sound`)
+    - Multi-Regime Busy Beaver non-halting soundness (`checkCTLCert_non_halting_sound`, `checkTranslatedCyclerCert_non_halting_sound`)
+    - Exact raw-TM Cryptid reductions for `BB(2,5)` **Hydra** (`hydra_init_reaches_canonical`, `hydra_macro_step_odd`, `hydra_macro_step_even_succ`, `hydra_macro_step_even_zero_halts`) and `BB(6)` **Antihydra** (`antihydra_init_reaches_canonical`, `antihydra_macro_step_even`, `antihydra_macro_step_odd_succ`, `antihydra_macro_step_odd_zero_halts`, proving $a \ge 6$ invariance)
+    - Monochromatic Checkerboard No-Three-in-Line (`D_mono(n)`) exact integer primal & 4-direction LP dual soundness (`checkDMonoLowerCert_sound`, `checkDMonoUpperCert_sound`)
+  - Concrete pure-kernel (`rfl`, subtraction-free GMP `Nat`) certificate library [Phase2DiscoveryCertificates.lean](file:///c:/Users/kross/Downloads/VL-E/VL-Math/VLMath/Examples/Phase2DiscoveryCertificates.lean) (`22` concrete theorems).
+- **Stage-0 Calibration Track (Strictly Tagged `STAGE0_CALIBRATION_NOT_DISCOVERY` — Rust `vl-core` + 0-Import `vl_wasm.wasm` + Python + `P-NP`):**
+  - Linear-time LRAT emission & verification added natively to `vl-core` (`vl_lrat_emit_from_rup`, `vl_lrat_verify`), 0-import `vl_wasm.wasm` (`vl_wasm_lrat_verify_at`, `44,787 B`, `WebAssembly.Module.imports(mod).length === 0`), and `vl.rup_proof` (`emit_and_certify_lrat_3way`, parallel `cube_and_conquer_certify_3way` with mandatory tautological partition certification).
+  - **`W(2;3,7)=46`**: `n=45` SAT raw-verified; `n=46` UNSAT 3-way verified via RUP, linear-time LRAT (`779` steps, `10,254` hints), and 8-cube parallel Cube-and-Conquer + LRAT (`1,179` combined steps), with adversarial hint tamper rejected on all 3 substrates.
+  - **`R(3,7)=23`**: vertex-0 degree-7 red-neighborhood cube `C4` (`[e(0,1),...,e(0,7)]`) refuted UNSAT in `1` conflict (3-way RUP verified); honest symmetry-breaking frontier documented on remaining degree $\le 6$ cubes `C1..C3`.
+  - **`P-NP` K3 Ground Navigation** (`pnp_k3_bridge.py`): zero-float `CERTIFIED_NO` receipt cross-verified on calibration `PHP(4,3)`.
+- **Leap 2A — Multi-Regime Busy Beaver Decider Synthesizer (`BB(2,5)` & `BB(6)`):**
+  - [busy_beaver_2adic.py](file:///c:/Users/kross/Downloads/VL-E/The%20Virtual%20Layer/python/vl/busy_beaver_2adic.py): 4-regime synthesizer (2-adic/modular invariants, Regular Suffix & RLE-Trie CTL + Weighted-FSA Modulo-$m$ Counting CTL, Translated-Cycler inductive macro + exact RLE tape accelerator, and Lean 4 Cryptid reduction fallback).
+  - Certified across 8 benchmark machines: `5` `PROVED_NON_HALTING` (all 5 kernel-proved in `Phase2DiscoveryCertificates.lean`), `2` `OPEN_CRYPTID_LEAN4_REDUCED` (`BB(2,5)` `Hydra` + `BB(6)` `Antihydra`, both formally reduced in Lean 4 + bit-exact $2^{16}$-cylinder acceleration), and `1` honest `OPEN_HOLDOUT_UNDECIDED` (`BB(2,5)` `Bonus`).
+  - Verified strict capability separation: `BB6_Parity_WeightedFSA` (`1RB1RA_1RC1RB_0LD1LC_0RA1LE_0LF1LD_---1LF`) defeats Regular-only CTL (`allow_weighted_fsa=False -> None`) and is closed exclusively by `WEIGHTED_FSA_MODULAR_CTL` (`numL=4, numR=6, |inv|=11`).
+- **Leap 2B — Open `D_mono(n >= 32)` Monochromatic Checkerboard Exact Certified Brackets (`algosolve` + `VL-Math`):**
+  - [dmono_checkerboard.py](file:///c:/Users/kross/Downloads/VL-E/algosolve/algosolve/dmono_checkerboard.py): zero-float primal verifier, exact whole-number 4-direction LP dual extractor (HiGHS untrusted oracle $\to$ exact integer verification over every cell in $B_{n,p}$), and parity-preserving $C_2$-centrosymmetric Valid-Space LNS constructor.
+  - Stage-0 calibration exact upper bounds match known literature values: $D_{\text{mono}}(26) \le 40$ (known $40$) and $D_{\text{mono}}(31) \le 48$ (known $48$, both parities).
+  - **Open frontier (`n = 32..36`) Lean-4-kernel-certified brackets** (both parities certified explicitly for odd $n \in \{33, 35\}$; even $n$ parities are isomorphic via $(x,y) \mapsto (n-1-x, y)$):
+    - $46 \le D_{\text{mono}}(32) \le 50$ (gap $4$)
+    - $48 \le D_{\text{mono}}(33) \le 52$ ($46 \le D_{\text{even}}(33) \le 51$, $48 \le D_{\text{odd}}(33) \le 52$, gap $4$)
+    - $48 \le D_{\text{mono}}(34) \le 53$ (gap $5$)
+    - $50 \le D_{\text{mono}}(35) \le 55$ ($50 \le D_{\text{even}}(35) \le 55$, $48 \le D_{\text{odd}}(35) \le 55$, gap $5$)
+    - $52 \le D_{\text{mono}}(36) \le 56$ (gap $4$)
+- **Unified Pipeline & Test Suites:**
+  - [phase2_autonomous_discovery.py](file:///c:/Users/kross/Downloads/VL-E/The%20Virtual%20Layer/adapters/ecosystem_bridge/phase2_autonomous_discovery.py), [test_phase2_autonomous_discovery.py](file:///c:/Users/kross/Downloads/VL-E/The%20Virtual%20Layer/tests/test_phase2_autonomous_discovery.py), [test_dmono_checkerboard.py](file:///c:/Users/kross/Downloads/VL-E/algosolve/tests/test_dmono_checkerboard.py).

@@ -4,7 +4,7 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 pub mod rup_verify;
-pub use rup_verify::vl_wasm_rup_verify_at;
+pub use rup_verify::{vl_wasm_lrat_verify_at, vl_wasm_rup_verify_at};
 pub mod q16_rup;
 pub use q16_rup::vl_wasm_universal_q16_rup_block_at;
 

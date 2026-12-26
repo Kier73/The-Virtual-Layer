@@ -78,6 +78,40 @@ frozen_spec_challenges:
       - VLMath.Phase1Hardening.universal_q16_block_i32_no_overflow
       - VLMath.Phase1Hardening.block_diag_q16_linear_zero_interference
 
+  - id: phase2_autonomous_discovery
+    spec_file: "VL-Math/specs/FrozenPhase2DiscoverySpecs.lean"
+    spec_sha256: "9b103731d6dcb6c6e2c100913af901eaf51b2ba305047f70df5a8ed57b049720"
+    comparator_config: "VL-Math/specs/comparator_phase2_discovery.json"
+    comparator_config_sha256: "a29d45c9096014fa8715b0fc555bd5e6a00bb2607b90980d7497ff3e0a8093fd"
+    challenge_module: "FrozenPhase2DiscoverySpecs"
+    solution_module: "VLMath.Core.Phase2DiscoverySoundness"
+    solution_file: "VL-Math/VLMath/Core/Phase2DiscoverySoundness.lean"
+    frozen_dependency_files:
+      - path: "VL-Math/VLMath/Core/Stage30ComputationSoundness.lean"
+        module: "VLMath.Core.Stage30ComputationSoundness"
+        sha256: "951b94ef5f9bd5ab4ec72e95b2e1523d7e7ff7b71b7bf9de98b47cad3edd98da"
+      - path: "VL-Math/VLMath/Core/Stage30WitnessBridge.lean"
+        module: "VLMath.Core.Stage30WitnessBridge"
+        sha256: "43291ad5939c49e473950a166e8d81f4d31692f51c9d0ddb3e36daf7098b987f"
+      - path: "VL-Math/VLMath/Core/Phase2DiscoveryDefs.lean"
+        module: "VLMath.Core.Phase2DiscoveryDefs"
+        sha256: "481c83e05e99781995e0e41b852afb54322c21998dc12284974c27f3f1159b10"
+    theorem_names:
+      - VLMath.Phase2Discovery.cube_and_conquer_unsat_sound
+      - VLMath.Phase2Discovery.checkLRATTree_unsat_sound
+      - VLMath.Phase2Discovery.checkCTLCert_non_halting_sound
+      - VLMath.Phase2Discovery.checkTranslatedCyclerCert_non_halting_sound
+      - VLMath.Phase2Discovery.hydra_init_reaches_canonical
+      - VLMath.Phase2Discovery.hydra_macro_step_odd
+      - VLMath.Phase2Discovery.hydra_macro_step_even_succ
+      - VLMath.Phase2Discovery.hydra_macro_step_even_zero_halts
+      - VLMath.Phase2Discovery.antihydra_init_reaches_canonical
+      - VLMath.Phase2Discovery.antihydra_macro_step_even
+      - VLMath.Phase2Discovery.antihydra_macro_step_odd_succ
+      - VLMath.Phase2Discovery.antihydra_macro_step_odd_zero_halts
+      - VLMath.Phase2Discovery.checkDMonoLowerCert_sound
+      - VLMath.Phase2Discovery.checkDMonoUpperCert_sound
+
 additional_lean_modules:
   - module: "VLMath.Auto.ChronoVLLoopSoundness"
     source_file: "VL-Math/VLMath/Auto/ChronoVLLoopSoundness.lean"
