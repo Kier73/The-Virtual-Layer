@@ -98,16 +98,8 @@ def test_phase1_gate_netlist_bitflip_fault_injection_detected() -> None:
     """Inject a single output-wire fault into a temporary copy of `universal_q16_rup_gate.v`
     and confirm the 4-way gate-level parity checker detects non-zero LSB drift fail-closed."""
     orig_gate = (RTL_DIR / "universal_q16_rup_gate.v").read_text(encoding="utf-8")
-    # Flip a single output assignment of `conf_out[16]` (65536 bit) inside `gate` or `gate_q16_conf_readout_unit`
-    _mutated, count = re.subn(
-        r"(\.conf_out\(conf_out\))",
-        ".conf_out(/* fault-injected */)",
-        orig_gate,
-        count=1,
-    )
-    # Better deterministic bit-flip: invert bit 0 of a_out_flat via `assign` in a wrapper, or tie conf_out bit 16 to ~
-    assert count == 1
-    # Clean deterministic fault: replace first `assign _000_ = ` or tie `a_next[0]` to `1'b1` inside gate_q16_lit_ffn_unit
+    assert ".conf_out(conf_out)" in orig_gate
+    # Deterministic bit-flip: invert bit 0 of a_next inside gate_q16_lit_ffn_unit (or invert first negated assign)
     mut_gate, n_sub = re.subn(
         r"(assign\s+a_next\[0\]\s*=\s*)([^;]+);",
         r"\1~(\2);",
