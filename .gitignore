@@ -19,6 +19,7 @@ Pure Math/
 
 # Dedicated local development documentation and agent communication
 dev-docs/
+Agent Improv/
 
 # Standard build, cache, environment, and temporary artifacts
 __pycache__/

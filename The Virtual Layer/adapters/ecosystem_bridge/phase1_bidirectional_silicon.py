@@ -49,22 +49,22 @@ for _p in (
     if _p.exists() and sp not in sys.path:
         sys.path.insert(0, sp)
 
-from vl.accel import BRIDGE
-from vl.canonical import domain_digest
-from adapters.ecosystem_bridge.online_compounding import bf16_u16_to_q16
 from tempsynth.q16 import Q16_SCALE, canonical_zero_float_json
 from tempsynth.q16_neural_rup import (
     HardenedUniversalQ16Transformer,
     Q16NeuralRUPVerifier,
     verify_prompt_encoded_drat,
 )
+from vl.accel import BRIDGE
+from vl.canonical import domain_digest
 from vld.compiler import IntentExpr, ProofProducingEGraph
 from vld.independent_audit import verify_rewrite_proof_chain_standalone
 from vli.universal_q16_rup_transformer import (
-    UniversalBinaryAttentionQ16Verifier,
     bipolar_kronecker_attention_gate,
     parse_and_verify_prompt_rup,
 )
+
+from adapters.ecosystem_bridge.online_compounding import bf16_u16_to_q16
 
 PHASE1_SILICON_SCHEMA: str = "vl.phase1-bidirectional-silicon.v1"
 REAL_EG2_SAFETENSORS: Path = WORKSPACE_ROOT / "embeddinggemma-2" / "model.safetensors"
@@ -244,10 +244,8 @@ def run_real_eg2_orthogonal_gtnd_graft_benchmark(
 
         diff = int(np.max(np.abs(y_base - y_hyb_sem)))
         alg_diff = int(np.max(np.abs(y_alg_ref - y_hyb_alg)))
-        if diff > max_lsb_err:
-            max_lsb_err = diff
-        if alg_diff > alg_lane_max_lsb_err:
-            alg_lane_max_lsb_err = alg_diff
+        max_lsb_err = max(max_lsb_err, diff)
+        alg_lane_max_lsb_err = max(alg_lane_max_lsb_err, alg_diff)
         checked += b
 
     # Simultaneously verify a real PHP(3,2) RUP proof runs cleanly in the orthogonal algorithmic lane

@@ -45,10 +45,8 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +65,7 @@ for _p in (VL_ROOT / "python", VL_ROOT):
         sys.path.insert(0, sp)
 
 from vl.canonical import domain_digest
+
 from adapters.ecosystem_bridge.online_compounding import IStar8CausalHolonomyChain
 from adapters.ecosystem_bridge.phase1_bidirectional_silicon import (
     run_phase1_full_verification,

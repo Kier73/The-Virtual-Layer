@@ -99,7 +99,7 @@ def test_phase1_gate_netlist_bitflip_fault_injection_detected() -> None:
     and confirm the 4-way gate-level parity checker detects non-zero LSB drift fail-closed."""
     orig_gate = (RTL_DIR / "universal_q16_rup_gate.v").read_text(encoding="utf-8")
     # Flip a single output assignment of `conf_out[16]` (65536 bit) inside `gate` or `gate_q16_conf_readout_unit`
-    mutated, count = re.subn(
+    _mutated, count = re.subn(
         r"(\.conf_out\(conf_out\))",
         ".conf_out(/* fault-injected */)",
         orig_gate,
