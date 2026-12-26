@@ -773,6 +773,8 @@ def tm_step_cfg(tm: GeneralTM, cfg: TapeConfig) -> TapeConfig | None:
 
 def tm_run_cfg(tm: GeneralTM, steps: int, start: TapeConfig | None = None) -> TapeConfig | None:
     """Run `tm` for `steps` steps from `start` (default blank tape)."""
+    if type(steps) is not int or steps < 0:
+        raise ValueError(f"steps must be a non-negative strict int, got {steps!r}")
     cfg: TapeConfig | None = start if start is not None else TapeConfig((), 0, ())
     for _ in range(steps):
         if cfg is None:
@@ -808,7 +810,15 @@ def _eval_dfa(delta: Sequence[Sequence[int]], init: int, tape: Sequence[int]) ->
 
 def verify_ctl_certificate(tm: GeneralTM, cert: CTLCertificate) -> bool:
     """Zero-float independent verifier mirroring Lean 4 `checkCTLCert` bit-for-bit."""
-    if tm.num_syms < 1 or cert.num_l < 1 or cert.num_r < 1:
+    if (
+        type(cert.num_l) is not int
+        or type(cert.num_r) is not int
+        or type(cert.init_l) is not int
+        or type(cert.init_r) is not int
+        or type(cert.entry_step) is not int
+    ):
+        return False
+    if tm.num_syms < 1 or cert.num_l < 1 or cert.num_r < 1 or cert.entry_step < 0:
         return False
     if not (0 <= cert.init_l < cert.num_l and 0 <= cert.init_r < cert.num_r):
         return False
@@ -817,10 +827,10 @@ def verify_ctl_certificate(tm: GeneralTM, cert: CTLCertificate) -> bool:
     if cert.delta_l[cert.init_l][0] != cert.init_l or cert.delta_r[cert.init_r][0] != cert.init_r:
         return False
     for row in cert.delta_l:
-        if len(row) != tm.num_syms or any(not (0 <= nxt < cert.num_l) for nxt in row):
+        if len(row) != tm.num_syms or any(type(nxt) is not int or not (0 <= nxt < cert.num_l) for nxt in row):
             return False
     for row in cert.delta_r:
-        if len(row) != tm.num_syms or any(not (0 <= nxt < cert.num_r) for nxt in row):
+        if len(row) != tm.num_syms or any(type(nxt) is not int or not (0 <= nxt < cert.num_r) for nxt in row):
             return False
 
     c0 = tm_run_cfg(tm, cert.entry_step)
@@ -1249,8 +1259,17 @@ def verify_translated_cycler_certificate(
     cert: TranslatedCyclerCertificate,
 ) -> bool:
     """Zero-float independent verifier mirroring Lean 4 `checkTranslatedCyclerCert` bit-for-bit."""
-    if cert.period <= 0 or cert.entry_step < 0:
+    if (
+        type(cert.period) is not int
+        or type(cert.entry_step) is not int
+        or type(cert.state) is not int
+    ):
         return False
+    if cert.period <= 0 or cert.entry_step < 0 or not (0 <= cert.state < tm.num_states):
+        return False
+    for seq in (cert.win_left, cert.tail_left, cert.right_tape, cert.delta_left):
+        if any(type(sym) is not int or not (0 <= sym < tm.num_syms) for sym in seq):
+            return False
     c_entry = tm_run_cfg(tm, cert.entry_step)
     if c_entry != TapeConfig(
         left=cert.win_left + cert.tail_left,
@@ -1541,6 +1560,7 @@ class TwoAdicHydraAccelerator:
         c_tbl = [0] * self.mod
         db_tbl = [0] * self.mod
         min_db_tbl = [0] * self.mod
+        max_db_tbl = [0] * self.mod
         parity_vecs: set[int] = set()
 
         for r in range(self.mod):
@@ -1548,6 +1568,7 @@ class TwoAdicHydraAccelerator:
             c = 0
             db = 0
             min_db = 0
+            max_db = 0
             pvec = 0
             for j in range(k):
                 if (m & 1) == 1:
@@ -1556,6 +1577,7 @@ class TwoAdicHydraAccelerator:
                     m = (3 * m + 3) >> 1
                     c = 3 * c + 3 * (1 << j)
                     db += 2
+                    max_db = max(max_db, db)
                 else:
                     # m' = 3*m/2 + 3 = (3m + 6) / 2
                     m = (3 * m + 6) >> 1
@@ -1565,11 +1587,13 @@ class TwoAdicHydraAccelerator:
             c_tbl[r] = c
             db_tbl[r] = db
             min_db_tbl[r] = min_db
+            max_db_tbl[r] = max_db
             parity_vecs.add(pvec)
 
         self.c_tbl = c_tbl
         self.db_tbl = db_tbl
         self.min_db_tbl = min_db_tbl
+        self.max_db_tbl = max_db_tbl
         self.parity_map_bijective = len(parity_vecs) == self.mod
         self.table_build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -1587,15 +1611,20 @@ class TwoAdicHydraAccelerator:
         halt_step: int | None = None
 
         k, mask, pow3 = self.k, self.mask, self.pow3
-        c_tbl, db_tbl, min_db_tbl = self.c_tbl, self.db_tbl, self.min_db_tbl
+        c_tbl, db_tbl, min_db_tbl, max_db_tbl = (
+            self.c_tbl,
+            self.db_tbl,
+            self.min_db_tbl,
+            self.max_db_tbl,
+        )
         while done < steps:
             if steps - done >= k:
                 r = m & mask
                 if b + min_db_tbl[r] >= 0:
                     m = (pow3 * m + c_tbl[r]) >> k
                     min_b = min(min_b, b + min_db_tbl[r])
+                    max_b = max(max_b, b + max_db_tbl[r])
                     b += db_tbl[r]
-                    max_b = max(max_b, b)
                     done += k
                     block_jumps += 1
                     continue
@@ -1625,16 +1654,24 @@ class TwoAdicHydraAccelerator:
 
     def cross_check_exact_oracle(self, m0: int = 3, b0: int = 0, steps: int = 2048) -> bool:
         m_ref, b_ref = m0, b0
+        min_b_ref, max_b_ref = b0, b0
         halted_ref = False
-        for _ in range(steps):
+        halt_step_ref: int | None = None
+        for s in range(1, steps + 1):
             m_ref, b_ref, h = hydra_macro_step(m_ref, b_ref)
+            min_b_ref = min(min_b_ref, b_ref)
+            max_b_ref = max(max_b_ref, b_ref)
             if h:
                 halted_ref = True
+                halt_step_ref = s
                 break
         res = self.advance(m0, b0, steps)
         return (
             res["halted"] == halted_ref
+            and res["halt_step"] == halt_step_ref
             and res["final_b"] == b_ref
+            and res["min_b"] == min_b_ref
+            and res["max_b"] == max_b_ref
             and res["final_m_bit_length"] == m_ref.bit_length()
             and res["final_m_mod_2p64"] == (m_ref & ((1 << 64) - 1))
         )

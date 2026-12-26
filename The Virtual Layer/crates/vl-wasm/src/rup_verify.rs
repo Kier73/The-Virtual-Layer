@@ -745,6 +745,7 @@ pub unsafe extern "C" fn vl_wasm_lrat_verify_at(
 
         // 2. Linearly verify each LRAT step
         let mut pos: usize = 0;
+        let mut cur_max_id: usize = f_clauses;
         let mut derived_empty = false;
         while pos < lstream.len() {
             if derived_empty {
@@ -772,8 +773,18 @@ pub unsafe extern "C" fn vl_wasm_lrat_verify_at(
             pos += 1; // skip hints 0
 
             let Some(nlen) = normalize_in_place(&mut lit_pool[start..pool_pos]) else {
+                // Even on a tautological non-final clause, reject out-of-range/forward/gap hint IDs fail-closed.
+                let mut hp = hints_start;
+                while hp < hints_end {
+                    let hid_i32 = lstream[hp];
+                    if hid_i32 <= 0 || (hid_i32 as usize) > cur_max_id {
+                        return -3;
+                    }
+                    hp += 1;
+                }
                 pool_pos = start;
                 cl_valid[sid] = 0;
+                cur_max_id = sid;
                 continue;
             };
             pool_pos = start + nlen;
@@ -822,7 +833,7 @@ pub unsafe extern "C" fn vl_wasm_lrat_verify_at(
                     return -3;
                 }
                 let hid = hid_i32 as usize;
-                if hid >= db_slots || hid >= sid {
+                if hid == 0 || hid > cur_max_id || hid >= db_slots {
                     let mut u: usize = 0;
                     while u < trail_len {
                         assigns[lit_var(trail[u])] = A_UNDEF;
@@ -898,6 +909,7 @@ pub unsafe extern "C" fn vl_wasm_lrat_verify_at(
             cl_off[sid] = start as u32;
             cl_len[sid] = nlen as u32;
             cl_valid[sid] = 1;
+            cur_max_id = sid;
             if nlen == 0 {
                 derived_empty = true;
             }

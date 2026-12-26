@@ -917,28 +917,49 @@ def emit_lean_lrat_tree_unsat_block(
     """
     _validate_ident(def_prefix, "def_prefix")
     _validate_ident(theorem_name, "theorem_name")
+    if not lrat_steps:
+        raise LeanWitnessBridgeError("LRAT proof must contain at least one step")
     max_var = 0
     for cl in clauses:
         for lit in cl:
-            max_var = max(max_var, abs(int(lit)))
-    for _, cl, _ in lrat_steps:
+            if type(lit) is not int or lit == 0:
+                raise LeanWitnessBridgeError(f"Invalid DIMACS formula literal {lit!r}")
+            max_var = max(max_var, abs(lit))
+    flat_lrat: list[int] = []
+    for cid_1, cl, hints_1 in lrat_steps:
+        if type(cid_1) is not int or cid_1 <= 0:
+            raise LeanWitnessBridgeError(f"LRAT clause_id must be positive int, got {cid_1!r}")
+        flat_lrat.append(cid_1)
         for lit in cl:
-            max_var = max(max_var, abs(int(lit)))
+            if type(lit) is not int or lit == 0:
+                raise LeanWitnessBridgeError(f"Invalid DIMACS LRAT literal {lit!r}")
+            max_var = max(max_var, abs(lit))
+            flat_lrat.append(lit)
+        flat_lrat.append(0)
+        for h in hints_1:
+            if type(h) is not int or h <= 0:
+                raise LeanWitnessBridgeError(f"LRAT hint_id must be positive int, got {h!r}")
+            flat_lrat.append(h)
+        flat_lrat.append(0)
+
+    from vl.rup_proof import verify_lrat_python
+
+    lrat_check = verify_lrat_python(max_var, clauses, flat_lrat)
+    if not lrat_check.get("valid", False):
+        raise LeanWitnessBridgeError(
+            f"LRAT witness failed pre-emission verification: {lrat_check.get('error', 'invalid')}"
+        )
+
     fuel = max(1, (max(max_var, 1)).bit_length())
 
     tree_expr = _render_clause_tree_from_clauses(clauses)
     step_exprs: list[str] = []
     total_hints = 0
     for cid_1, cl, hints_1 in lrat_steps:
-        if cid_1 <= 0:
-            raise LeanWitnessBridgeError(f"LRAT clause_id must be >= 1, got {cid_1}")
-        for h in hints_1:
-            if h <= 0:
-                raise LeanWitnessBridgeError(f"LRAT hint_id must be >= 1, got {h}")
         total_hints += len(hints_1)
-        hints_str = "[" + ", ".join(_lean_bin_idx(int(h) - 1) for h in hints_1) + "]"
+        hints_str = "[" + ", ".join(_lean_bin_idx(h - 1) for h in hints_1) + "]"
         step_exprs.append(
-            f"⟨{_lean_bin_idx(int(cid_1) - 1)}, {_lean_clause(cl)}, {hints_str}⟩"
+            f"⟨{_lean_bin_idx(cid_1 - 1)}, {_lean_clause(cl)}, {hints_str}⟩"
         )
 
     lrat_tree_expr = _lean_balanced_lrat_tree(step_exprs)
@@ -1113,7 +1134,36 @@ def emit_lean_dmono_lower_block(
     """Emit a pure-kernel `rfl` Lean 4 primal lower-bound proof block (`ValidDMonoSet n parity pts`)."""
     _validate_ident(def_prefix, "def_prefix")
     _validate_ident(theorem_name, "theorem_name")
-    pts_str = "[" + ", ".join(f"({int(x)}, {int(y)})" for x, y in points) + "]"
+    if type(n) is not int or n <= 0:
+        raise LeanWitnessBridgeError(f"D_mono board size n must be positive int, got {n!r}")
+    if type(parity) is not int or parity not in (0, 1):
+        raise LeanWitnessBridgeError(f"D_mono parity must be 0 or 1, got {parity!r}")
+    seen: set[tuple[int, int]] = set()
+    clean_pts: list[tuple[int, int]] = []
+    for pt in points:
+        if len(pt) != 2 or type(pt[0]) is not int or type(pt[1]) is not int:
+            raise LeanWitnessBridgeError(f"Invalid D_mono point {pt!r}")
+        x, y = pt
+        if not (0 <= x < n and 0 <= y < n):
+            raise LeanWitnessBridgeError(f"D_mono point {(x, y)} out of bounds for n={n}")
+        if (x + y) % 2 != parity:
+            raise LeanWitnessBridgeError(f"D_mono point {(x, y)} has wrong parity for parity={parity}")
+        if (x, y) in seen:
+            raise LeanWitnessBridgeError(f"Duplicate D_mono point {(x, y)}")
+        seen.add((x, y))
+        clean_pts.append((x, y))
+    m_pts = len(clean_pts)
+    for i in range(m_pts):
+        x1, y1 = clean_pts[i]
+        for j in range(i + 1, m_pts):
+            dx12, dy12 = clean_pts[j][0] - x1, clean_pts[j][1] - y1
+            for k in range(j + 1, m_pts):
+                if dx12 * (clean_pts[k][1] - y1) == dy12 * (clean_pts[k][0] - x1):
+                    raise LeanWitnessBridgeError(
+                        f"Collinear triple detected pre-emission: {clean_pts[i]}, {clean_pts[j]}, {clean_pts[k]}"
+                    )
+
+    pts_str = "[" + ", ".join(f"({x}, {y})" for x, y in clean_pts) + "]"
     lines: list[str] = []
     if doc_comment:
         lines.append(f"/-- {doc_comment} -/")
@@ -1122,7 +1172,7 @@ def emit_lean_dmono_lower_block(
             f"def {def_prefix}Pts : List GridPt :=",
             f"  {pts_str}",
             "",
-            f"theorem {theorem_name} : ValidDMonoSet {n} {parity} {def_prefix}Pts ∧ {def_prefix}Pts.length = {len(points)} :=",
+            f"theorem {theorem_name} : ValidDMonoSet {n} {parity} {def_prefix}Pts ∧ {def_prefix}Pts.length = {m_pts} :=",
             f"  ⟨checkDMonoLowerCert_sound {n} {parity} {def_prefix}Pts rfl, rfl⟩",
         ]
     )
@@ -1130,7 +1180,7 @@ def emit_lean_dmono_lower_block(
         "theorem_name": theorem_name,
         "n": n,
         "parity": parity,
-        "lower_bound": len(points),
+        "lower_bound": m_pts,
     }
 
 
@@ -1162,18 +1212,39 @@ def emit_lean_dmono_upper_block(
     """Emit a pure-kernel `rfl` Lean 4 whole-number dual upper-bound proof block via `checkDMonoUpperCert_sound`."""
     _validate_ident(def_prefix, "def_prefix")
     _validate_ident(theorem_name, "theorem_name")
-    if scale <= 0:
-        raise LeanWitnessBridgeError(f"Dual scale must be positive, got {scale}")
+    if type(n) is not int or n <= 0:
+        raise LeanWitnessBridgeError(f"D_mono board size n must be positive int, got {n!r}")
+    if type(parity) is not int or parity not in (0, 1):
+        raise LeanWitnessBridgeError(f"D_mono parity must be 0 or 1, got {parity!r}")
+    if type(scale) is not int or scale <= 0:
+        raise LeanWitnessBridgeError(f"Dual scale must be positive int, got {scale!r}")
 
     dl_exprs: list[str] = []
+    parsed_lines: list[tuple[int, int, int, int]] = []
     total_w = 0
-    for a, b, c, w in lines_abcw:
+    for row in lines_abcw:
+        if len(row) != 4 or any(type(v) is not int for v in row):
+            raise LeanWitnessBridgeError(f"Invalid DualLine tuple {row!r}")
+        a, b, c, w = row
         if w < 0:
             raise LeanWitnessBridgeError(f"Dual weight must be non-negative, got {w}")
-        d, intercept = _line_abc_to_dir_intercept(int(a), int(b), int(c))
+        d, intercept = _line_abc_to_dir_intercept(a, b, c)
         ic_str = f"({intercept} : Int)" if intercept < 0 else str(intercept)
-        dl_exprs.append(f"⟨{d}, {ic_str}, {int(w)}⟩")
-        total_w += int(w)
+        dl_exprs.append(f"⟨{d}, {ic_str}, {w}⟩")
+        parsed_lines.append((a, b, c, w))
+        total_w += w
+
+    # Fail-closed exact integer coverage check across every point in B_{n, parity}
+    for x in range(n):
+        for y in range(n):
+            if (x + y) % 2 != parity:
+                continue
+            cov = sum(w for a, b, c, w in parsed_lines if a * x + b * y == c)
+            if cov < scale:
+                raise LeanWitnessBridgeError(
+                    f"Dual cover under-covered at {(x, y)}: cov={cov} < scale={scale}"
+                )
+
     ub = (2 * total_w) // scale
 
     lines_out: list[str] = []

@@ -699,14 +699,20 @@ def decode_lrat_stream(lrat_stream: Sequence[int]) -> list[tuple[int, list[int],
     pos = 0
     total = len(lrat_stream)
     while pos < total:
-        sid = int(lrat_stream[pos])
+        raw_sid = lrat_stream[pos]
+        if isinstance(raw_sid, bool):
+            raise RupProofError(f"Invalid boolean LRAT step_id {raw_sid!r}")
+        sid = int(raw_sid)
         pos += 1
         if sid <= 0:
             raise RupProofError(f"Invalid LRAT step_id {sid}")
         cl: list[int] = []
         saw_cl_z = False
         while pos < total:
-            tok = int(lrat_stream[pos])
+            raw_tok = lrat_stream[pos]
+            if isinstance(raw_tok, bool):
+                raise RupProofError(f"Invalid boolean LRAT literal {raw_tok!r}")
+            tok = int(raw_tok)
             pos += 1
             if tok == 0:
                 saw_cl_z = True
@@ -717,7 +723,10 @@ def decode_lrat_stream(lrat_stream: Sequence[int]) -> list[tuple[int, list[int],
         hints: list[int] = []
         saw_h_z = False
         while pos < total:
-            tok = int(lrat_stream[pos])
+            raw_tok = lrat_stream[pos]
+            if isinstance(raw_tok, bool):
+                raise RupProofError(f"Invalid boolean LRAT hint_id {raw_tok!r}")
+            tok = int(raw_tok)
             pos += 1
             if tok == 0:
                 saw_h_z = True
@@ -774,6 +783,15 @@ def verify_lrat_python(
                 }
             lits = _normalize_lits_py(raw_cl, n_vars)
             if lits is None:
+                # Even on a tautological non-final clause, reject out-of-range/forward/gap hint IDs fail-closed.
+                for hid in hints:
+                    if hid <= 0 or hid > max_id:
+                        return {
+                            "valid": False,
+                            "error": "invalid_hint_id",
+                            "failed_step": step_idx,
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        }
                 db[sid] = None
                 max_id = sid
                 continue
@@ -798,7 +816,7 @@ def verify_lrat_python(
             conflict = False
             for h_idx, hid in enumerate(hints):
                 total_hints += 1
-                if conflict or hid not in db or hid >= sid:
+                if conflict or hid not in db or hid > max_id:
                     while trail:
                         assigns[trail.pop() >> 1] = -1
                     return {
@@ -1155,8 +1173,18 @@ def cube_and_conquer_certify_3way(
         raise RupProofError("Cube-and-Conquer requires at least one cube")
     t0 = time.perf_counter()
 
+    # Validate cube literals strictly up front
+    validated_cubes: list[list[int]] = []
+    for c_idx, cube in enumerate(cubes):
+        clean_cube: list[int] = []
+        for lit in cube:
+            if type(lit) is not int or lit == 0 or abs(lit) > n_vars:
+                raise RupProofError(f"Invalid literal {lit!r} in cube {c_idx} for n_vars={n_vars}")
+            clean_cube.append(lit)
+        validated_cubes.append(clean_cube)
+
     # Step 1: Certify tautological cover (`negated_cubes` MUST be UNSAT!)
-    negated_cubes = [[-int(lit) for lit in cube] for cube in cubes]
+    negated_cubes = [[-lit for lit in cube] for cube in validated_cubes]
     top_res = solve_cnf_rup_rust(n_vars, negated_cubes, max_conflicts=50_000)
     if top_res["status"] != "UNSAT" or top_res["rup_stream"] is None:
         raise RupProofError(
@@ -1168,14 +1196,14 @@ def cube_and_conquer_certify_3way(
     base_clauses = [list(cl) for cl in clauses]
 
     def _solve_leaf(idx: int) -> tuple[int, list[int], dict[str, Any]]:
-        cube = [int(lit) for lit in cubes[idx]]
+        cube = validated_cubes[idx]
         leaf_clauses = base_clauses + [[lit] for lit in cube]
         res = solve_cnf_rup_rust(n_vars, leaf_clauses, max_conflicts=max_conflicts_per_cube)
         return idx, cube, res
 
-    workers = max(1, min(int(max_workers), len(cubes)))
+    workers = max(1, min(int(max_workers), len(validated_cubes)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        leaf_results = list(ex.map(_solve_leaf, range(len(cubes))))
+        leaf_results = list(ex.map(_solve_leaf, range(len(validated_cubes))))
 
     total_conflicts = sum(int(r["conflicts"]) for _, _, r in leaf_results)
     total_props = sum(int(r["propagations"]) for _, _, r in leaf_results)
@@ -1193,7 +1221,7 @@ def cube_and_conquer_certify_3way(
                 "certified": True,
                 "winning_cube_index": idx,
                 "winning_cube": cube,
-                "cubes_total": len(cubes),
+                "cubes_total": len(validated_cubes),
                 "total_conflicts": total_conflicts,
                 "total_propagations": total_props,
                 "model": model,
@@ -1203,6 +1231,7 @@ def cube_and_conquer_certify_3way(
     refuted_indices: list[int] = []
     open_indices: list[int] = []
     unified_rup_clauses: list[list[int]] = []
+    direct_empty_proof: list[list[int]] | None = None
     for idx, cube, res in leaf_results:
         if res["status"] == "UNSAT" and res["rup_stream"] is not None:
             refuted_indices.append(idx)
@@ -1212,7 +1241,12 @@ def cube_and_conquer_certify_3way(
             if not leaf_trim["valid"]:
                 raise RupProofError(f"Leaf cube {idx} RUP verification failed: {leaf_trim}")
             leaf_trimmed_cls = decode_stream_to_clauses(leaf_trim["trimmed_stream"])
-            unified_rup_clauses.extend(_weaken_rup_clauses_by_cube(leaf_trimmed_cls, cube))
+            if not cube:
+                # Empty cube `[]` already proves `F |- []` directly with zero weakening!
+                if direct_empty_proof is None:
+                    direct_empty_proof = leaf_trimmed_cls
+            elif direct_empty_proof is None:
+                unified_rup_clauses.extend(_weaken_rup_clauses_by_cube(leaf_trimmed_cls, cube))
         else:
             open_indices.append(idx)
 
@@ -1221,7 +1255,7 @@ def cube_and_conquer_certify_3way(
             "status": "PARTIAL_FRONTIER",
             "certified": False,
             "tautological_partition_certified": True,
-            "cubes_total": len(cubes),
+            "cubes_total": len(validated_cubes),
             "cubes_refuted": len(refuted_indices),
             "cubes_open": len(open_indices),
             "refuted_cube_indices": refuted_indices,
@@ -1231,8 +1265,11 @@ def cube_and_conquer_certify_3way(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
-    # Step 3: All cubes refuted -> append top-level partition refutation and 3-way certify unified proof!
-    unified_rup_clauses.extend(top_rup_clauses)
+    # Step 3: All cubes refuted -> append top-level partition refutation (unless an empty cube already proved `F |- []`)
+    if direct_empty_proof is not None:
+        unified_rup_clauses = direct_empty_proof
+    else:
+        unified_rup_clauses.extend(top_rup_clauses)
     fstream = encode_clauses_to_stream(n_vars, clauses)
     unified_stream = encode_clauses_to_stream(n_vars, unified_rup_clauses)
 

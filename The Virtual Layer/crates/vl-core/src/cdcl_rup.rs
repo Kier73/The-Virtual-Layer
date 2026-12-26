@@ -1339,7 +1339,12 @@ pub fn lrat_verify(n_vars_u32: u32, formula_stream: &[i32], lrat_stream: &[i32])
         }
 
         let Some(norm_lits) = normalize_clause(&raw_lits) else {
-            // Tautological non-final clause is vacuously entailed, cannot be empty
+            // Even on a tautological non-final clause, reject out-of-range/forward/gap hint IDs fail-closed.
+            for &hid in &hints {
+                if hid == 0 || hid >= db.len() {
+                    return -3;
+                }
+            }
             if step_id >= db.len() {
                 db.resize(step_id + 1, None);
             }
@@ -1921,6 +1926,24 @@ mod tests {
         let mut trailing = em.lrat_stream.clone();
         trailing.extend_from_slice(&[9999, 0, 1, 0]);
         assert_ne!(lrat_verify(12, &f, &trailing), 1);
+
+        // Adversarial 5: gap hint, self-ref hint, future hint, i32::MIN, truncated, taut-bad-hint, n_vars=0
+        let f2 = vec![1, 2, 0, -1, 2, 0, 1, -2, 0, -1, -2, 0];
+        assert_eq!(lrat_verify(2, &f2, &[10, 0, 7, 0]), -3); // gap hint (4 < 7 < 10)
+        assert_eq!(lrat_verify(2, &f2, &[5, 0, 5, 0]), -3); // self-ref hint
+        assert_eq!(lrat_verify(2, &f2, &[5, 0, 6, 0]), -3); // future hint
+        assert_eq!(lrat_verify(2, &f2, &[i32::MIN, 0, 1, 0]), -3); // i32::MIN step_id
+        assert_eq!(lrat_verify(2, &f2, &[5, i32::MIN, 0, 1, 0]), -3); // i32::MIN literal
+        assert_eq!(lrat_verify(2, &f2, &[5, 0, i32::MIN, 0]), -3); // i32::MIN hint
+        assert_eq!(lrat_verify(2, &f2, &[5, 3, 0, 1, 0]), -3); // out-of-range literal
+        assert_eq!(lrat_verify(2, &f2, &[5, 1]), -3); // truncated clause
+        assert_eq!(lrat_verify(2, &f2, &[5, 1, 0, 1]), -3); // truncated hints
+        assert_eq!(lrat_verify(2, &f2, &[]), -4); // empty proof
+        assert_eq!(
+            lrat_verify(2, &f2, &[5, 1, -1, 0, 9999, 0, 6, 2, 0, 1, 2, 0, 7, 0, 6, 3, 4, 0]),
+            -3
+        ); // tautological step with bogus hint ID MUST fail closed
+        assert_eq!(lrat_verify(0, &[0], &[2, 0, 1, 0]), 1); // n_vars=0 empty formula clause valid
     }
 
     #[test]

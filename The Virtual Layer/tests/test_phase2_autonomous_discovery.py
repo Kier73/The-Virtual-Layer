@@ -48,6 +48,7 @@ from vl.busy_beaver_2adic import (
     CTLCertificate,
     RLETapeAccelerator,
     TranslatedCyclerCertificate,
+    TwoAdicHydraAccelerator,
     parse_general_tm,
     prove_translated_cycler_non_halting,
     run_phase2_multi_regime_bb_suite,
@@ -113,6 +114,34 @@ def test_lrat_3way_and_adversarial_hint_tamper_rejected_all_substrates() -> None
     assert verify_lrat_python(nv, clauses, tampered)["valid"] is False
     assert verify_lrat_wasm(nv, f_stream, tampered)["valid"] is False
 
+    # Adversarial LRAT 3-way exact error-code parity (Rust == 0-import WASM == Python)
+    f2 = [[1, 2], [-1, 2], [1, -2], [-1, -2]]
+    fs2 = encode_clauses_to_stream(2, f2)
+    adversarial_cases = [
+        (2, f2, fs2, [], False, -4),  # empty proof
+        (2, f2, fs2, [4, 0, 1, 0], False, -3),  # non-monotonic step ID
+        (2, f2, fs2, [5, 0, 5, 0], False, -3),  # self-referential hint
+        (2, f2, fs2, [5, 0, 6, 0], False, -3),  # future hint
+        (2, f2, fs2, [10, 0, 7, 0], False, -3),  # gap hint (4 < 7 < 10)
+        (2, f2, fs2, [-2147483648, 0, 1, 0], False, -3),  # i32::MIN step_id
+        (2, f2, fs2, [5, -2147483648, 0, 1, 0], False, -3),  # i32::MIN literal
+        (2, f2, fs2, [5, 0, -2147483648, 0], False, -3),  # i32::MIN hint
+        (2, f2, fs2, [5, 3, 0, 1, 0], False, -3),  # out-of-range variable literal
+        (2, f2, fs2, [5, 1], False, -3),  # truncated clause
+        (2, f2, fs2, [5, 1, 0, 1], False, -3),  # truncated hints
+        (2, f2, fs2, [5, 0, 0], False, -5),  # empty hint list
+        (2, f2, fs2, [5, 1, -1, 0, 9999, 0, 6, 2, 0, 1, 2, 0, 7, 0, 6, 3, 4, 0], False, -3),  # bogus hint on tautology
+        (0, [[]], encode_clauses_to_stream(0, [[]]), [2, 0, 1, 0], True, 1),  # valid n_vars=0 empty clause
+    ]
+    for a_nv, a_cl, a_fs, lvec, exp_valid, exp_rc in adversarial_cases:
+        ls = array.array("i", lvec)
+        r_ru = verify_lrat_rust(a_nv, a_fs, ls)
+        r_wa = verify_lrat_wasm(a_nv, a_fs, ls)
+        r_py = verify_lrat_python(a_nv, a_cl, ls)
+        assert r_ru["valid"] is exp_valid and r_ru["rc"] == exp_rc
+        assert r_wa["valid"] is exp_valid and r_wa["rc"] == exp_rc
+        assert r_py["valid"] is exp_valid
+
 
 def test_cube_and_conquer_rejects_non_tautological_partition() -> None:
     nv, clauses = make_vdw_cnf(18, 3, 4)
@@ -130,6 +159,18 @@ def test_cube_and_conquer_rejects_non_tautological_partition() -> None:
         cube_and_conquer_certify_3way(
             nv, clauses, incomplete_cubes, max_workers=2, include_wasm=False
         )
+
+    # Edge cases: empty cube covers `[[]]`, `[[], [1]]`, `[[1], []]`, and `n_vars=0` empty clause
+    f2 = [[1, 2], [-1, 2], [1, -2], [-1, -2]]
+    for edge_cubes in ([[]], [[], [1]], [[1], []]):
+        edge_res = cube_and_conquer_certify_3way(2, f2, edge_cubes, max_workers=2, include_wasm=True)
+        assert edge_res["status"] == "UNSAT"
+        assert edge_res["rup_verified_3way"] is True
+        assert edge_res["lrat"]["lrat_verified_3way"] is True
+    n0_res = cube_and_conquer_certify_3way(0, [[]], [[]], max_workers=1, include_wasm=True)
+    assert n0_res["status"] == "UNSAT" and n0_res["lrat"]["lrat_verified_3way"] is True
+    with pytest.raises(RupProofError, match="Invalid literal"):
+        cube_and_conquer_certify_3way(2, f2, [[99]], max_workers=1, include_wasm=False)
 
 
 def test_multi_regime_bb_weighted_fsa_strict_separation_and_tamper_rejection() -> None:
@@ -172,6 +213,27 @@ def test_multi_regime_bb_weighted_fsa_strict_separation_and_tamper_rejection() -
         entry_step=wfsa_cert.entry_step,
     )
     assert verify_ctl_certificate(tm_par, tampered_blank) is False
+
+    # Adversarial CTL tamper 3: negative entry_step MUST be rejected (not silently treated as 0!)
+    tampered_neg_entry = CTLCertificate(
+        regime=wfsa_cert.regime,
+        num_l=wfsa_cert.num_l,
+        init_l=wfsa_cert.init_l,
+        delta_l=wfsa_cert.delta_l,
+        num_r=wfsa_cert.num_r,
+        init_r=wfsa_cert.init_r,
+        delta_r=wfsa_cert.delta_r,
+        invariant_triples=wfsa_cert.invariant_triples,
+        entry_step=-1,
+    )
+    assert verify_ctl_certificate(tm_par, tampered_neg_entry) is False
+    with pytest.raises(ValueError):
+        tm_run_cfg(tm_par, -1)
+
+    # Hydra 2-adic accelerator exact oracle parity (including intra-block max_b peaks & halting!)
+    acc_h = TwoAdicHydraAccelerator(k=16)
+    for m0, b0, st in ((3, 0, 2048), (4, 1, 50), (15, 5, 500), (2, 0, 50)):
+        assert acc_h.cross_check_exact_oracle(m0, b0, steps=st) is True
 
     # Translated Cycler valid & adversarial tamper rejection
     tm_tc = parse_general_tm(BB6_TRANSCYCLER_STANDARD, name="BB6_TransCycler")
@@ -284,6 +346,32 @@ def test_lean_witness_bridge_phase2_emitters_zero_sorry_and_fail_closed() -> Non
     assert meta_lb["lower_bound"] == 46 and "checkDMonoLowerCert_sound" in src_lb
     assert meta_ub["upper_bound"] == 50 and "checkDMonoUpperCert_sound" in src_ub
     assert "sorry" not in src_lb and "sorry" not in src_ub
+
+    # 5. Fail-closed pre-emission rejection on invalid LRAT, D_mono lower, and D_mono upper witnesses
+    with pytest.raises(LeanWitnessBridgeError):
+        emit_lean_lrat_tree_unsat_block(
+            def_prefix="badLrat",
+            theorem_name="bad_lrat",
+            clauses=[[1, 2], [-1, 2]],
+            lrat_steps=[(3, [], [1])],
+        )
+    with pytest.raises(LeanWitnessBridgeError):
+        emit_lean_dmono_lower_block(
+            def_prefix="badDmL",
+            theorem_name="bad_dm_l",
+            n=10,
+            parity=0,
+            points=[(0, 0), (2, 2), (4, 4)],
+        )
+    with pytest.raises(LeanWitnessBridgeError):
+        emit_lean_dmono_upper_block(
+            def_prefix="badDmU",
+            theorem_name="bad_dm_u",
+            n=4,
+            parity=0,
+            scale=2,
+            lines_abcw=[(1, 0, 0, 1)],
+        )
 
 
 def test_phase2_autonomous_discovery_end_to_end_zero_float_receipt() -> None:
