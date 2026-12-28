@@ -27,10 +27,14 @@ from __future__ import annotations
 
 import itertools
 import time
+import weakref
+from array import array
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any
+from typing import Any, Self
+
+from vl.accel import BRIDGE
 
 from adapters.algosolve_bridge.bqp_obstruction import QSqrt2
 
@@ -608,6 +612,102 @@ def verify_qpg6_magic_identity() -> bool:
     return True
 
 
+_GATE_OPCODE_MAP: dict[str, int] = {
+    "I": 0,
+    "H": 1,
+    "S": 2,
+    "SDG": 3,
+    "S_DAG": 3,
+    "S^DG": 3,
+    "Z": 4,
+    "X": 5,
+    "Y": 6,
+    "CX": 7,
+    "CNOT": 7,
+    "CZ": 8,
+    "SWAP": 9,
+    "T": 10,
+    "TDG": 11,
+    "T_DAG": 11,
+    "T^DG": 11,
+}
+
+
+def _validate_and_normalize_gates(
+    n_qubits: int,
+    gates: Sequence[tuple[str, Sequence[int]]],
+) -> tuple[list[tuple[str, tuple[int, ...]]], int]:
+    if type(n_qubits) is not int or n_qubits < 1:
+        raise ValueError("n_qubits must be a positive integer")
+    single_q_gates = {"H", "S", "SDG", "S_DAG", "S^DG", "Z", "X", "Y", "T", "TDG", "T_DAG", "T^DG"}
+    two_q_gates = {"CX", "CNOT", "CZ", "SWAP"}
+    normalized_gates: list[tuple[str, tuple[int, ...]]] = []
+    t_count = 0
+    for gname, qs in gates:
+        if not isinstance(gname, str):
+            raise TypeError(f"Gate name must be a string, got {gname!r}")
+        gu = gname.upper()
+        q_list = tuple(qs)
+        for q in q_list:
+            if type(q) is not int or q < 0 or q >= n_qubits:
+                raise ValueError(
+                    f"Gate {gname!r} targets out-of-range qubit {q!r} for n_qubits={n_qubits}"
+                )
+        if gu in single_q_gates:
+            if len(q_list) != 1:
+                raise ValueError(f"Gate {gname!r} expects 1 qubit, got {len(q_list)}")
+            if gu in ("T", "TDG", "T_DAG", "T^DG"):
+                t_count += 1
+        elif gu in two_q_gates:
+            if len(q_list) != 2:
+                raise ValueError(f"Gate {gname!r} expects 2 qubits, got {len(q_list)}")
+            if gu != "SWAP" and q_list[0] == q_list[1]:
+                raise ValueError(f"Gate {gname!r} requires distinct qubits, got {q_list}")
+        elif gu == "I":
+            pass
+        else:
+            raise ValueError(f"Unsupported Clifford+T gate: {gname!r}")
+        normalized_gates.append((gu, q_list))
+    return normalized_gates, t_count
+
+
+def _pack_gates_u32(normalized_gates: Sequence[tuple[str, tuple[int, ...]]]) -> array:
+    packed = array("I")
+    for gu, q_list in normalized_gates:
+        if gu == "I":
+            continue
+        op = _GATE_OPCODE_MAP[gu]
+        q0 = q_list[0]
+        q1 = q_list[1] if len(q_list) > 1 else 0
+        packed.append(op)
+        packed.append(q0)
+        packed.append(q1)
+    return packed
+
+
+def _pack_x_masks_u64(n_qubits: int, x_masks: Sequence[int]) -> tuple[array, int]:
+    x_words = (n_qubits + 63) // 64
+    limit = 1 << n_qubits
+    mask64 = (1 << 64) - 1
+    packed = array("Q", [0]) * (len(x_masks) * x_words)
+    for idx, x in enumerate(x_masks):
+        if type(x) is not int or x < 0 or x >= limit:
+            raise ValueError(f"x_mask out of [0, 2^{n_qubits})")
+        base = idx * x_words
+        rem = x
+        for w in range(x_words):
+            packed[base + w] = rem & mask64
+            rem >>= 64
+    return packed, x_words
+
+
+def _release_native_handle(handle_box: list[int]) -> None:
+    handle = handle_box[0]
+    if handle:
+        handle_box[0] = 0
+        BRIDGE.stabilizer_free(handle)
+
+
 @dataclass(frozen=True)
 class StabilizerRankDecomposition:
     """Compiled exact stabilizer-rank representation of a Clifford+T circuit."""
@@ -620,11 +720,43 @@ class StabilizerRankDecomposition:
     compression_ratio_milli: int
     terms: tuple[tuple[Cyclotomic8, CHStabilizerState], ...]
     compile_ms: float
+    backend: str = "python"
+    _native_handle_box: list[int] | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._native_handle_box is not None:
+            weakref.finalize(self, _release_native_handle, self._native_handle_box)
+
+    def close(self) -> None:
+        """Release any underlying native Rust stabilizer-rank handle idempotently."""
+        if self._native_handle_box is not None:
+            _release_native_handle(self._native_handle_box)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+    def amplitudes(self, x_masks: Sequence[int]) -> list[Cyclotomic8]:
+        """Compute exact `<x | U | 0^n>` in `Z[zeta_8, 1/sqrt(2)]` for a batch of basis states."""
+        if self._native_handle_box is not None:
+            handle = self._native_handle_box[0]
+            if not handle:
+                raise RuntimeError("StabilizerRankDecomposition native handle is closed.")
+            x_arr, x_words = _pack_x_masks_u64(self.n_qubits, x_masks)
+            if len(x_masks) == 0:
+                return []
+            raw = BRIDGE.stabilizer_query_batch(handle, x_arr, len(x_masks), x_words)
+            return [Cyclotomic8(a0, a1, a2, a3, k) for (a0, a1, a2, a3, k) in raw]
+        return [self.amplitude(x) for x in x_masks]
 
     def amplitude(self, x_mask: int) -> Cyclotomic8:
         """Compute exact <x | U | 0^n> in Z[zeta_8, 1/sqrt(2)] in O(n_branches * (n+t)^2)."""
         if type(x_mask) is not int or x_mask < 0 or x_mask >= (1 << self.n_qubits):
             raise ValueError("x_mask out of [0, 2^n)")
+        if self._native_handle_box is not None:
+            return self.amplitudes((x_mask,))[0]
         # Ancillas are post-selected on |0^t>, which live in high bit positions [n..n+t-1] -> bits are 0!
         acc = Cyclotomic8.zero()
         for coeff, st in self.terms:
@@ -642,51 +774,59 @@ def compile_clifford_t_stabilizer_rank(
     gates: Sequence[tuple[str, Sequence[int]]],
     *,
     max_branches: int | None = 4096,
+    backend: str = "auto",
+    n_threads: int = 0,
 ) -> StabilizerRankDecomposition:
     """Compile an arbitrary-width n-qubit Clifford+T circuit into exact stabilizer-rank branches.
 
     Uses magic-state injection:
         T_q |psi>   = sqrt(2) <0_anc| CNOT_{q->anc} (|psi> x |T>_anc)
-        Tdg_q |psi> = S_q^dg Z_q? Wait: T^dg = T^7 = Z * S^dg * T -> apply T_q then S_q^dg then Z_q!
-          Check: Z * S^dg * T = diag(1, -1) * diag(1, -i) * diag(1, w) = diag(1, i*w) = diag(1, w^3)?
-          NO! Check: S^dg * T = diag(1, -i * w) = diag(1, w^{-2} * w) = diag(1, w^{-1}) = T^dg!!
-          EXACT IDENTITY: T^dg = S^dg * T (since (-i) * e^{i pi/4} = e^{-i pi/4} = omega^{-1})!!
+        Tdg_q |psi> = S_q^dg * T_q |psi>  (since (-i) * omega = omega^{-1} = T^dg).
+
+    `backend`:
+      - `"auto"`: uses native Rust `vl-core` CH-form engine when loaded, else pure Python.
+      - `"rust"`: requires native Rust `vl-core` (fail-closed if unavailable).
+      - `"python"`: executes the pure-Python reference engine (populates `.terms`).
     """
     t0 = time.perf_counter()
-    if type(n_qubits) is not int or n_qubits < 1:
-        raise ValueError("n_qubits must be a positive integer")
+    if backend not in ("auto", "rust", "python"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'rust', or 'python'.")
     if max_branches is not None and (type(max_branches) is not int or max_branches < 1):
         raise ValueError("max_branches must be a positive integer or None")
+    if type(n_threads) is not int or n_threads < 0:
+        raise ValueError("n_threads must be a non-negative integer")
 
-    # Validate all user-supplied gates and qubit indices against [0, n_qubits)
-    # BEFORE allocating internal magic-state ancillas [n_qubits .. n_qubits + t_count - 1].
-    single_q_gates = {"H", "S", "SDG", "S_DAG", "S^DG", "Z", "X", "Y", "T", "TDG", "T_DAG", "T^DG"}
-    two_q_gates = {"CX", "CNOT", "CZ", "SWAP"}
-    normalized_gates: list[tuple[str, tuple[int, ...]]] = []
-    t_count = 0
-    for gname, qs in gates:
-        if not isinstance(gname, str):
-            raise TypeError(f"Gate name must be a string, got {gname!r}")
-        gu = gname.upper()
-        q_list = tuple(qs)
-        for q in q_list:
-            if type(q) is not int or q < 0 or q >= n_qubits:
-                raise ValueError(f"Gate {gname!r} targets out-of-range qubit {q!r} for n_qubits={n_qubits}")
-        if gu in single_q_gates:
-            if len(q_list) != 1:
-                raise ValueError(f"Gate {gname!r} expects 1 qubit, got {len(q_list)}")
-            if gu in ("T", "TDG", "T_DAG", "T^DG"):
-                t_count += 1
-        elif gu in two_q_gates:
-            if len(q_list) != 2:
-                raise ValueError(f"Gate {gname!r} expects 2 qubits, got {len(q_list)}")
-            if gu != "SWAP" and q_list[0] == q_list[1]:
-                raise ValueError(f"Gate {gname!r} requires distinct qubits, got {q_list}")
-        elif gu == "I":
-            pass
-        else:
-            raise ValueError(f"Unsupported Clifford+T gate: {gname!r}")
-        normalized_gates.append((gu, q_list))
+    normalized_gates, t_count = _validate_and_normalize_gates(n_qubits, gates)
+
+    use_rust = backend == "rust" or (backend == "auto" and BRIDGE.has_stabilizer_rank)
+    if use_rust:
+        if not BRIDGE.has_stabilizer_rank:
+            raise RuntimeError("backend='rust' requested, but native vl-core stabilizer-rank is unavailable.")
+        packed_gates = _pack_gates_u32(normalized_gates)
+        native_max_br = 0 if (max_branches is None or max_branches >= (1 << 64)) else max_branches
+        handle, stats = BRIDGE.stabilizer_compile(
+            n_qubits,
+            packed_gates,
+            max_branches=native_max_br,
+            n_threads=n_threads,
+        )
+        n_branches = stats["n_branches"]
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        naive = 1 << t_count
+        comp_milli = (naive * 1000) // max(n_branches, 1)
+        return StabilizerRankDecomposition(
+            n_qubits=n_qubits,
+            t_count=t_count,
+            n_ancillas=t_count,
+            n_branches=n_branches,
+            naive_2t_branches=naive,
+            compression_ratio_milli=comp_milli,
+            terms=(),
+            compile_ms=elapsed_ms,
+            backend="rust",
+            _native_handle_box=[handle],
+        )
+
     # Partition the t_count ancillas into blocks of 6 (QPG rank-6), pairs of 2 (rank-2), singles (rank-2)
     blocks: list[tuple[tuple[int, ...], tuple[tuple[Cyclotomic8, Any], ...]]] = []
     anc_offset = n_qubits
@@ -769,13 +909,189 @@ def compile_clifford_t_stabilizer_rank(
         compression_ratio_milli=comp_milli,
         terms=tuple(branch_terms),
         compile_ms=elapsed_ms,
+        backend="python",
     )
+
+
+def eval_clifford_t_amplitudes(
+    n_qubits: int,
+    gates: Sequence[tuple[str, Sequence[int]]],
+    x_masks: Sequence[int],
+    *,
+    max_branches: int | None = None,
+    n_threads: int = 0,
+    backend: str = "auto",
+) -> tuple[list[Cyclotomic8], dict[str, Any]]:
+    """Streaming zero-materialization exact cyclotomic amplitude batch evaluator.
+
+    Evaluates `<x | U | 0^n>` in `Z[zeta_8, 1/sqrt(2)]` for every `x` in `x_masks` without
+    materializing all stabilizer branches in RAM (supports 100q / 30+ T-gates in ~KB per thread).
+    """
+    t0 = time.perf_counter()
+    if backend not in ("auto", "rust", "python"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'rust', or 'python'.")
+    if max_branches is not None and (type(max_branches) is not int or max_branches < 1):
+        raise ValueError("max_branches must be a positive integer or None")
+    if type(n_threads) is not int or n_threads < 0:
+        raise ValueError("n_threads must be a non-negative integer")
+
+    normalized_gates, t_count = _validate_and_normalize_gates(n_qubits, gates)
+    x_arr, x_words = _pack_x_masks_u64(n_qubits, x_masks)
+
+    use_rust = backend == "rust" or (backend == "auto" and BRIDGE.has_stabilizer_rank)
+    if use_rust:
+        if not BRIDGE.has_stabilizer_rank:
+            raise RuntimeError("backend='rust' requested, but native vl-core stabilizer-rank is unavailable.")
+        packed_gates = _pack_gates_u32(normalized_gates)
+        native_max_br = 0 if (max_branches is None or max_branches >= (1 << 64)) else max_branches
+        raw, stats = BRIDGE.stabilizer_eval_amplitudes(
+            n_qubits,
+            packed_gates,
+            x_arr,
+            len(x_masks),
+            x_words,
+            max_branches=native_max_br,
+            n_threads=n_threads,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        amps = [Cyclotomic8(a0, a1, a2, a3, k) for (a0, a1, a2, a3, k) in raw]
+        naive = 1 << stats["t_count"]
+        meta = {
+            "backend": "rust",
+            "n_qubits": n_qubits,
+            "t_count": stats["t_count"],
+            "total_qubits": stats["total_qubits"],
+            "n_branches": stats["n_branches"],
+            "naive_2t_branches": naive,
+            "segments": stats["segments"],
+            "compression_ratio_milli": (naive * 1000) // max(stats["n_branches"], 1),
+            "elapsed_ms": elapsed_ms,
+        }
+        return amps, meta
+
+    decomp = compile_clifford_t_stabilizer_rank(
+        n_qubits,
+        gates,
+        max_branches=max_branches,
+        backend="python",
+    )
+    amps = [decomp.amplitude(x) for x in x_masks]
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    meta = {
+        "backend": "python",
+        "n_qubits": n_qubits,
+        "t_count": t_count,
+        "total_qubits": n_qubits + t_count,
+        "n_branches": decomp.n_branches,
+        "naive_2t_branches": decomp.naive_2t_branches,
+        "segments": 1,
+        "compression_ratio_milli": decomp.compression_ratio_milli,
+        "elapsed_ms": elapsed_ms,
+    }
+    return amps, meta
+
+
+def benchmark_f12_rust_vs_python(*, include_36t: bool = True) -> dict[str, Any]:
+    """Reproducible non-toy F12 QPG-6 CH-form benchmark comparing Rust `vl-core` vs pure Python."""
+    import random
+
+    def _brickwork(
+        n_q: int,
+        t_per_layer: int,
+        t_layers: tuple[int, ...],
+        n_layers: int,
+    ) -> list[tuple[str, tuple[int, ...]]]:
+        gates: list[tuple[str, tuple[int, ...]]] = [("H", (q,)) for q in range(n_q)]
+        for layer in range(n_layers):
+            for q in range(layer % 2, n_q - 1, 2):
+                gates.append(("CX" if (layer + q) % 2 == 0 else "CZ", (q, q + 1)))
+            if layer in t_layers:
+                stride = max(1, n_q // t_per_layer)
+                for idx in range(t_per_layer):
+                    q = (layer * 11 + idx * stride) % n_q
+                    gates.append(("T" if idx % 2 == 0 else "TDG", (q,)))
+            for q in range(0, n_q, 4):
+                gates.append(("H" if (q + layer) % 2 == 0 else "S", (q,)))
+        return gates
+
+    rng = random.Random(3100)
+    # Warm up native bridge
+    if BRIDGE.has_stabilizer_rank:
+        eval_clifford_t_amplitudes(6, [("H", (0,)), ("T", (0,))], [0], backend="rust")
+
+    cases: list[tuple[str, int, int, tuple[int, ...], int, bool]] = [
+        ("connected_16q_12t", 16, 4, (0, 1, 2), 4, True),
+        ("connected_50q_12t", 50, 4, (0, 1, 2), 4, True),
+        ("connected_100q_18t", 100, 6, (0, 1, 2), 4, True),
+        ("connected_100q_24t", 100, 6, (0, 1, 2, 3), 5, True),
+        ("connected_100q_30t", 100, 6, (0, 1, 2, 3, 4), 6, False),
+    ]
+    if include_36t:
+        cases.append(("connected_100q_36t", 100, 6, (0, 1, 2, 3, 4, 5), 7, False))
+
+    results: dict[str, Any] = {}
+    for label, n_q, tpl, tl, nl, run_py in cases:
+        gates = _brickwork(n_q, tpl, tl, nl)
+        queries = [0, 1, (1 << (n_q - 1)) | 1, rng.getrandbits(n_q)]
+        py_ms: float | None = None
+        py_amps: list[Cyclotomic8] | None = None
+        if run_py:
+            t0 = time.perf_counter()
+            py_dec = compile_clifford_t_stabilizer_rank(
+                n_q, gates, max_branches=None, backend="python"
+            )
+            py_amps = [py_dec.amplitude(x) for x in queries]
+            py_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        t1 = time.perf_counter()
+        rs1_amps, meta1 = eval_clifford_t_amplitudes(
+            n_q, gates, queries, max_branches=None, n_threads=1, backend="rust"
+        )
+        rs1_ms = round((time.perf_counter() - t1) * 1000.0, 3)
+
+        t2 = time.perf_counter()
+        rs_mt_amps, _ = eval_clifford_t_amplitudes(
+            n_q, gates, queries, max_branches=None, n_threads=0, backend="rust"
+        )
+        rs_mt_ms = round((time.perf_counter() - t2) * 1000.0, 3)
+
+        if rs1_amps != rs_mt_amps:
+            raise AssertionError(f"Rust 1T vs auto-MT mismatch on {label}")
+        if py_amps is not None and rs_mt_amps != py_amps:
+            raise AssertionError(f"Rust vs Python bit-exact mismatch on {label}")
+
+        results[label] = {
+            "n_qubits": n_q,
+            "gate_count": len(gates),
+            "t_count": meta1["t_count"],
+            "n_branches": meta1["n_branches"],
+            "naive_2t_branches": meta1["naive_2t_branches"],
+            "python_ms": py_ms,
+            "rust_1t_ms": rs1_ms,
+            "rust_auto_ms": rs_mt_ms,
+            "speedup_1t": round(py_ms / max(rs1_ms, 1e-6), 2) if py_ms is not None else None,
+            "speedup_auto": round(py_ms / max(rs_mt_ms, 1e-6), 2) if py_ms is not None else None,
+            "exact_parity": True,
+        }
+    return {
+        "schema": "vl.stage31-f12-rust-benchmark.v1",
+        "native_loaded": BRIDGE.has_stabilizer_rank,
+        "benchmarks": results,
+    }
 
 
 __all__ = [
     "CHStabilizerState",
     "Cyclotomic8",
     "StabilizerRankDecomposition",
+    "benchmark_f12_rust_vs_python",
     "compile_clifford_t_stabilizer_rank",
+    "eval_clifford_t_amplitudes",
     "verify_qpg6_magic_identity",
 ]
+
+
+if __name__ == "__main__":
+    import json
+
+    print(json.dumps(benchmark_f12_rust_vs_python(include_36t=True), indent=2))

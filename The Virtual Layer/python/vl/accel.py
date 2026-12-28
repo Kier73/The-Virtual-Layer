@@ -231,6 +231,49 @@ class NativeCoreBridge:
                 ctypes.c_size_t,
             ]
             lib.vl_fab16m_hrw_select.restype = ctypes.c_int32
+        if hasattr(lib, "vl_stabilizer_eval_amplitudes"):
+            c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+            lib.vl_stabilizer_eval_amplitudes.argtypes = [
+                ctypes.c_uint32,
+                c_u32_p,
+                ctypes.c_size_t,
+                c_u64_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                c_u8_p,
+                ctypes.c_size_t,
+                c_sz_p,
+                c_u64_p,
+            ]
+            lib.vl_stabilizer_eval_amplitudes.restype = ctypes.c_int32
+        if hasattr(lib, "vl_stabilizer_compile"):
+            lib.vl_stabilizer_compile.argtypes = [
+                ctypes.c_uint32,
+                c_u32_p,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_void_p),
+                c_u64_p,
+            ]
+            lib.vl_stabilizer_compile.restype = ctypes.c_int32
+        if hasattr(lib, "vl_stabilizer_query_batch"):
+            c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+            lib.vl_stabilizer_query_batch.argtypes = [
+                ctypes.c_void_p,
+                c_u64_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                c_u8_p,
+                ctypes.c_size_t,
+                c_sz_p,
+            ]
+            lib.vl_stabilizer_query_batch.restype = ctypes.c_int32
+        if hasattr(lib, "vl_stabilizer_free"):
+            lib.vl_stabilizer_free.argtypes = [ctypes.c_void_p]
+            lib.vl_stabilizer_free.restype = None
 
     def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
         if modulus < 2:
@@ -1869,6 +1912,249 @@ class NativeCoreBridge:
                 best_weight = weight
                 best_peer = peer
         return best_idx
+
+    @property
+    def has_stabilizer_rank(self) -> bool:
+        return (
+            self._lib is not None
+            and hasattr(self._lib, "vl_stabilizer_eval_amplitudes")
+            and hasattr(self._lib, "vl_stabilizer_compile")
+            and hasattr(self._lib, "vl_stabilizer_query_batch")
+            and hasattr(self._lib, "vl_stabilizer_free")
+        )
+
+    @staticmethod
+    def _decode_cyclotomic8_wire(
+        buf: bytearray | memoryview,
+        length: int,
+        n_queries: int,
+    ) -> list[tuple[int, int, int, int, int]]:
+        mv = memoryview(buf)[:length]
+        out: list[tuple[int, int, int, int, int]] = []
+        off = 0
+        for _ in range(n_queries):
+            if off + 20 > length:
+                raise RuntimeError("Truncated cyclotomic amplitude header from vl-core.")
+            k, l0, l1, l2, l3 = struct.unpack_from("<iIIII", mv, off)
+            off += 20
+            if k < 0 or off + l0 + l1 + l2 + l3 > length:
+                raise RuntimeError("Invalid cyclotomic amplitude payload from vl-core.")
+            a0 = int.from_bytes(mv[off : off + l0], "little", signed=True) if l0 else 0
+            off += l0
+            a1 = int.from_bytes(mv[off : off + l1], "little", signed=True) if l1 else 0
+            off += l1
+            a2 = int.from_bytes(mv[off : off + l2], "little", signed=True) if l2 else 0
+            off += l2
+            a3 = int.from_bytes(mv[off : off + l3], "little", signed=True) if l3 else 0
+            off += l3
+            out.append((a0, a1, a2, a3, k))
+        if off != length:
+            raise RuntimeError("Trailing bytes in cyclotomic amplitude stream from vl-core.")
+        return out
+
+    def stabilizer_eval_amplitudes(
+        self,
+        n_qubits: int,
+        packed_gates_u32: array,
+        x_masks_u64: array,
+        n_queries: int,
+        x_words: int,
+        *,
+        max_branches: int = 0,
+        n_threads: int = 0,
+    ) -> tuple[list[tuple[int, int, int, int, int]], dict[str, int]]:
+        """Invoke native Rust streaming QPG-6 CH-form exact cyclotomic amplitude evaluator."""
+        if not self.has_stabilizer_rank or self._lib is None:
+            raise RuntimeError("Native vl-core stabilizer-rank kernel is not loaded.")
+        if type(n_qubits) is not int or n_qubits < 1 or n_qubits >= (1 << 32):
+            raise ValueError("n_qubits must be a positive 32-bit integer.")
+        if type(n_queries) is not int or n_queries < 0:
+            raise ValueError("n_queries must be a non-negative integer.")
+        if type(x_words) is not int or x_words < 1:
+            raise ValueError("x_words must be a positive integer.")
+        if type(max_branches) is not int or max_branches < 0 or max_branches >= (1 << 64):
+            raise ValueError("max_branches must be a non-negative 64-bit integer.")
+        if type(n_threads) is not int or n_threads < 0 or n_threads >= (1 << 32):
+            raise ValueError("n_threads must be a non-negative 32-bit integer.")
+        if packed_gates_u32.typecode != "I" or len(packed_gates_u32) % 3 != 0:
+            raise ValueError("packed_gates_u32 must be array('I') of length 3 * n_gates.")
+        if x_masks_u64.typecode != "Q" or len(x_masks_u64) != n_queries * x_words:
+            raise ValueError("x_masks_u64 must be array('Q') of length n_queries * x_words.")
+
+        n_gates = len(packed_gates_u32) // 3
+        c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+        c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        gates_ptr = (
+            ctypes.cast(
+                ctypes.addressof((ctypes.c_uint32 * len(packed_gates_u32)).from_buffer(packed_gates_u32)),
+                c_u32_p,
+            )
+            if len(packed_gates_u32) > 0
+            else ctypes.cast(0, c_u32_p)
+        )
+        x_ptr = (
+            ctypes.cast(
+                ctypes.addressof((ctypes.c_uint64 * len(x_masks_u64)).from_buffer(x_masks_u64)),
+                c_u64_p,
+            )
+            if len(x_masks_u64) > 0
+            else ctypes.cast(0, c_u64_p)
+        )
+        stats_arr = (ctypes.c_uint64 * 4)()
+        written = ctypes.c_size_t(0)
+        cap = max(64, n_queries * 64)
+        out_buf = bytearray(cap)
+
+        for _ in range(2):
+            out_ptr = ctypes.cast(
+                ctypes.addressof((ctypes.c_uint8 * len(out_buf)).from_buffer(out_buf)),
+                c_u8_p,
+            )
+            rc = self._lib.vl_stabilizer_eval_amplitudes(
+                n_qubits,
+                gates_ptr,
+                n_gates,
+                x_ptr,
+                n_queries,
+                x_words,
+                max_branches,
+                n_threads,
+                out_ptr,
+                len(out_buf),
+                ctypes.byref(written),
+                ctypes.cast(stats_arr, c_u64_p),
+            )
+            if rc == 0:
+                amps = self._decode_cyclotomic8_wire(out_buf, int(written.value), n_queries)
+                stats = {
+                    "t_count": int(stats_arr[0]),
+                    "n_branches": int(stats_arr[1]),
+                    "total_qubits": int(stats_arr[2]),
+                    "segments": int(stats_arr[3]),
+                }
+                return amps, stats
+            if rc == -4:
+                out_buf = bytearray(max(int(written.value), 1))
+                continue
+            if rc == -3:
+                raise RuntimeError(
+                    f"Stabilizer-rank branch budget exceeded (max_branches={max_branches})."
+                )
+            raise ValueError(f"vl_stabilizer_eval_amplitudes rejected input (rc={rc}).")
+        raise RuntimeError("vl_stabilizer_eval_amplitudes failed after buffer resize.")
+
+    def stabilizer_compile(
+        self,
+        n_qubits: int,
+        packed_gates_u32: array,
+        *,
+        max_branches: int = 0,
+        n_threads: int = 0,
+    ) -> tuple[int, dict[str, int]]:
+        """Compile a Clifford+T circuit into an opaque native Rust stabilizer-rank handle."""
+        if not self.has_stabilizer_rank or self._lib is None:
+            raise RuntimeError("Native vl-core stabilizer-rank kernel is not loaded.")
+        if type(n_qubits) is not int or n_qubits < 1 or n_qubits >= (1 << 32):
+            raise ValueError("n_qubits must be a positive 32-bit integer.")
+        if type(max_branches) is not int or max_branches < 0 or max_branches >= (1 << 64):
+            raise ValueError("max_branches must be a non-negative 64-bit integer.")
+        if type(n_threads) is not int or n_threads < 0 or n_threads >= (1 << 32):
+            raise ValueError("n_threads must be a non-negative 32-bit integer.")
+        if packed_gates_u32.typecode != "I" or len(packed_gates_u32) % 3 != 0:
+            raise ValueError("packed_gates_u32 must be array('I') of length 3 * n_gates.")
+
+        n_gates = len(packed_gates_u32) // 3
+        c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+        c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+        gates_ptr = (
+            ctypes.cast(
+                ctypes.addressof((ctypes.c_uint32 * len(packed_gates_u32)).from_buffer(packed_gates_u32)),
+                c_u32_p,
+            )
+            if len(packed_gates_u32) > 0
+            else ctypes.cast(0, c_u32_p)
+        )
+        handle = ctypes.c_void_p(0)
+        stats_arr = (ctypes.c_uint64 * 4)()
+        rc = self._lib.vl_stabilizer_compile(
+            n_qubits,
+            gates_ptr,
+            n_gates,
+            max_branches,
+            n_threads,
+            ctypes.byref(handle),
+            ctypes.cast(stats_arr, c_u64_p),
+        )
+        if rc == 0:
+            return int(handle.value or 0), {
+                "t_count": int(stats_arr[0]),
+                "n_branches": int(stats_arr[1]),
+                "total_qubits": int(stats_arr[2]),
+                "n_qubits": int(stats_arr[3]),
+            }
+        if rc == -3:
+            raise RuntimeError(
+                f"Stabilizer-rank branch budget exceeded (max_branches={max_branches})."
+            )
+        raise ValueError(f"vl_stabilizer_compile rejected input (rc={rc}).")
+
+    def stabilizer_query_batch(
+        self,
+        handle: int,
+        x_masks_u64: array,
+        n_queries: int,
+        x_words: int,
+    ) -> list[tuple[int, int, int, int, int]]:
+        """Query exact cyclotomic amplitudes against a compiled native stabilizer-rank handle."""
+        if not self.has_stabilizer_rank or self._lib is None:
+            raise RuntimeError("Native vl-core stabilizer-rank kernel is not loaded.")
+        if not handle:
+            raise RuntimeError("Stabilizer-rank native handle has been closed.")
+        if type(n_queries) is not int or n_queries < 0:
+            raise ValueError("n_queries must be a non-negative integer.")
+        if type(x_words) is not int or x_words < 1:
+            raise ValueError("x_words must be a positive integer.")
+        if x_masks_u64.typecode != "Q" or len(x_masks_u64) != n_queries * x_words:
+            raise ValueError("x_masks_u64 must be array('Q') of length n_queries * x_words.")
+        c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        x_ptr = (
+            ctypes.cast(
+                ctypes.addressof((ctypes.c_uint64 * len(x_masks_u64)).from_buffer(x_masks_u64)),
+                c_u64_p,
+            )
+            if len(x_masks_u64) > 0
+            else ctypes.cast(0, c_u64_p)
+        )
+        written = ctypes.c_size_t(0)
+        cap = max(64, n_queries * 64)
+        out_buf = bytearray(cap)
+        for _ in range(2):
+            out_ptr = ctypes.cast(
+                ctypes.addressof((ctypes.c_uint8 * len(out_buf)).from_buffer(out_buf)),
+                c_u8_p,
+            )
+            rc = self._lib.vl_stabilizer_query_batch(
+                ctypes.c_void_p(handle),
+                x_ptr,
+                n_queries,
+                x_words,
+                out_ptr,
+                len(out_buf),
+                ctypes.byref(written),
+            )
+            if rc == 0:
+                return self._decode_cyclotomic8_wire(out_buf, int(written.value), n_queries)
+            if rc == -4:
+                out_buf = bytearray(max(int(written.value), 1))
+                continue
+            raise ValueError(f"vl_stabilizer_query_batch rejected input (rc={rc}).")
+        raise RuntimeError("vl_stabilizer_query_batch failed after buffer resize.")
+
+    def stabilizer_free(self, handle: int) -> None:
+        if handle and self.has_stabilizer_rank and self._lib is not None:
+            self._lib.vl_stabilizer_free(ctypes.c_void_p(handle))
 
 
 BRIDGE = NativeCoreBridge()

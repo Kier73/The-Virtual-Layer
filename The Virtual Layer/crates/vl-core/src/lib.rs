@@ -14,6 +14,11 @@ pub use cdcl_rup::{
 };
 pub mod q16_rup;
 pub use q16_rup::{universal_q16_rup_block, vl_universal_q16_rup_block};
+pub mod stabilizer_rank;
+pub use stabilizer_rank::{
+    vl_stabilizer_compile, vl_stabilizer_eval_amplitudes, vl_stabilizer_free,
+    vl_stabilizer_query_batch,
+};
 
 #[inline]
 fn ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
