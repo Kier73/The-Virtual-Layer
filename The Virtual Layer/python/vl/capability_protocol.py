@@ -625,6 +625,25 @@ def validate_contract_payload(contract: Mapping[str, Any], payload: Any, path: s
         for req_key in req:
             if req_key not in payload:
                 raise CapabilityContractError(f"{path}: missing required key {req_key!r}.")
+        # Also support IFS/NC typed-schema contracts (`required_fields` / `provided_fields` + `field_types`).
+        typed_fields = contract.get("required_fields") or contract.get("provided_fields") or []
+        if typed_fields:
+            c_schema = contract.get("schema")
+            if type(c_schema) is str and c_schema != CONTRACT_SCHEMA_DEFAULT and payload.get("schema") != c_schema:
+                raise CapabilityContractError(
+                    f"{path}: payload schema {payload.get('schema')!r} != contract schema {c_schema!r}."
+                )
+            ftypes = contract.get("field_types") or {}
+            py_to_json = {"int": "integer", "str": "string", "bool": "boolean", "list": "array", "dict": "object", "any": "any"}
+            for fkey in typed_fields:
+                if fkey not in payload:
+                    raise CapabilityContractError(f"{path}: missing typed contract field {fkey!r}.")
+                if isinstance(ftypes, Mapping) and fkey in ftypes:
+                    mapped = py_to_json.get(str(ftypes[fkey]), str(ftypes[fkey]))
+                    if mapped in VALID_CONTRACT_TYPES and not _check_json_type(payload[fkey], mapped):
+                        raise CapabilityContractError(
+                            f"{path}.{fkey}: expected type {mapped!r}, got {type(payload[fkey]).__name__}."
+                        )
         props = contract.get("properties")
         if isinstance(props, Mapping):
             for k, pspec in props.items():
@@ -1416,6 +1435,167 @@ class CapabilityResolver:
             out.extend(self._by_identity[ident])
         return out
 
+    def build_capability_graph(self, *, include_all_versions: bool = False) -> dict[str, Any]:
+        r"""Compute the global ecosystem contract-compatibility & dependency graph $G = (V, E)$.
+
+        Includes:
+        - `contract_compatible` edges $(u \to v)$ whenever `u.output_contract` satisfies
+          `v.input_contract` (exact non-generic payload schema + required fields/types + invariants).
+        - `declared_dependency` edges $(u \to v)$ whenever `v` declares `u` in `dependencies`
+          with a satisfied SemVer constraint (directed supplier -> consumer).
+        """
+        caps = (
+            self.list_capabilities()
+            if include_all_versions
+            else [self._by_identity[k][0] for k in sorted(self._by_identity.keys())]
+        )
+
+        def _extract_schema(contract: Mapping[str, Any]) -> str:
+            raw_s = contract.get("schema")
+            if isinstance(raw_s, str) and raw_s and raw_s != CONTRACT_SCHEMA_DEFAULT:
+                return raw_s
+            props = contract.get("properties")
+            if isinstance(props, Mapping):
+                sprop = props.get("schema")
+                if isinstance(sprop, Mapping):
+                    enum_v = sprop.get("enum")
+                    if isinstance(enum_v, list) and len(enum_v) == 1 and isinstance(enum_v[0], str):
+                        return enum_v[0]
+            return str(raw_s or contract.get("type") or "object")
+
+        def _extract_invariants(env: Mapping[str, Any]) -> set[str]:
+            out_inv: set[str] = set()
+            for item in env.get("invariants") or []:
+                if isinstance(item, str):
+                    out_inv.add(item)
+                elif isinstance(item, Mapping):
+                    lbl = item.get("id") or item.get("name")
+                    if isinstance(lbl, str):
+                        out_inv.add(lbl)
+            oc = env.get("output_contract") or {}
+            for g in oc.get("guaranteed_invariants") or []:
+                if isinstance(g, str):
+                    out_inv.add(g)
+            return out_inv
+
+        def _contracts_compatible(u_env: Mapping[str, Any], v_env: Mapping[str, Any]) -> tuple[bool, str]:
+            u_out = u_env["output_contract"]
+            v_in = v_env["input_contract"]
+            u_schema = _extract_schema(u_out)
+            v_schema = _extract_schema(v_in)
+            generic = {CONTRACT_SCHEMA_DEFAULT, "object", "any", ""}
+            if u_schema in generic or v_schema in generic or u_schema != v_schema:
+                return False, ""
+            u_prov = set(u_out.get("provided_fields") or u_out.get("required") or [])
+            v_req = set(v_in.get("required_fields") or v_in.get("required") or [])
+            if v_req and u_prov and not (v_req <= u_prov):
+                return False, ""
+            u_ft = u_out.get("field_types")
+            v_ft = v_in.get("field_types")
+            if isinstance(u_ft, Mapping) and isinstance(v_ft, Mapping):
+                for fk in v_req:
+                    t_in = v_ft.get(fk)
+                    t_out = u_ft.get(fk)
+                    if t_in is not None and t_in != "any" and t_out != t_in:
+                        return False, ""
+            v_req_invs = set(v_in.get("required_invariants") or [])
+            if v_req_invs and not (v_req_invs <= _extract_invariants(u_env)):
+                return False, ""
+            return True, u_schema
+
+        nodes: list[dict[str, Any]] = []
+        node_ids: list[str] = []
+        adj_undirected: dict[str, set[str]] = {}
+        for cap in caps:
+            nid = f"{cap.identity}@{cap.version}"
+            node_ids.append(nid)
+            adj_undirected[nid] = set()
+            nodes.append(
+                {
+                    "dependency_count": len(cap.envelope["dependencies"]),
+                    "envelope_sha256": cap.envelope_sha256,
+                    "identity": cap.identity,
+                    "input_schema": _extract_schema(cap.envelope["input_contract"]),
+                    "invariant_count": len(cap.envelope["invariants"]),
+                    "node_id": nid,
+                    "output_schema": _extract_schema(cap.envelope["output_contract"]),
+                    "repo_dir": cap.repo_root.name,
+                    "source_repository": str(cap.envelope["source_repository"]),
+                    "version": cap.version,
+                }
+            )
+
+        edges: list[dict[str, Any]] = []
+        contract_edge_count = 0
+        dep_edge_count = 0
+        for u in caps:
+            u_id = f"{u.identity}@{u.version}"
+            for v in caps:
+                if u.identity == v.identity:
+                    continue
+                v_id = f"{v.identity}@{v.version}"
+                ok_c, matched_schema = _contracts_compatible(u.envelope, v.envelope)
+                if ok_c:
+                    edges.append(
+                        {
+                            "dst": v_id,
+                            "edge_kind": "contract_compatible",
+                            "schema": matched_schema,
+                            "src": u_id,
+                        }
+                    )
+                    contract_edge_count += 1
+                    adj_undirected[u_id].add(v_id)
+                    adj_undirected[v_id].add(u_id)
+                for dep in v.envelope["dependencies"]:
+                    if dep["identity"] == u.identity and version_satisfies(
+                        u.semver, dep.get("version_constraint", dep.get("version"))
+                    ):
+                        edges.append(
+                            {
+                                "dst": v_id,
+                                "edge_kind": "declared_dependency",
+                                "schema": str(dep.get("version_constraint", dep.get("version"))),
+                                "src": u_id,
+                            }
+                        )
+                        dep_edge_count += 1
+                        adj_undirected[u_id].add(v_id)
+                        adj_undirected[v_id].add(u_id)
+
+        edges.sort(key=lambda e: (e["src"], e["dst"], e["edge_kind"], e["schema"]))
+
+        # Weakly connected components count.
+        visited: set[str] = set()
+        components = 0
+        for nid in node_ids:
+            if nid in visited:
+                continue
+            components += 1
+            stack = [nid]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(adj_undirected[cur] - visited)
+
+        repos = sorted({n["repo_dir"] for n in nodes})
+        graph: dict[str, Any] = {
+            "contract_edge_count": contract_edge_count,
+            "dependency_edge_count": dep_edge_count,
+            "edge_count": len(edges),
+            "edges": edges,
+            "node_count": len(nodes),
+            "nodes": nodes,
+            "repositories": repos,
+            "repository_count": len(repos),
+            "schema": "vl.ecosystem-capability-graph.v1",
+            "weakly_connected_components": components,
+        }
+        graph["graph_digest"] = domain_digest("vl.ecosystem-capability-graph.v1", graph)
+        return graph
+
     def get(
         self,
         identity: str,
@@ -1615,12 +1795,12 @@ class CapabilityResolver:
             raise CapabilityExecutionError(
                 f"Artifact {artifact_id!r} not found in capability {cap.identity!r}."
             )
-        for preferred_kind in ("python_callable", "cli_command"):
+        for preferred_kind in ("python_callable", "cli_command", "python_module"):
             for art in arts:
                 if art.get("kind") == preferred_kind:
                     return dict(art)
         raise CapabilityExecutionError(
-            f"Capability {cap.identity!r} has no directly executable python_callable or cli_command artifact."
+            f"Capability {cap.identity!r} has no directly executable python_callable, cli_command, or python_module artifact."
         )
 
     def _invoke_python_callable(
@@ -1631,9 +1811,16 @@ class CapabilityResolver:
     ) -> Any:
         ep = str(artifact["entrypoint"])
         m = _CALLABLE_ENTRYPOINT_RE.fullmatch(ep)
+        bare_func_name: str | None = None
         if m is None:
-            raise CapabilityExecutionError(f"Invalid python_callable entrypoint {ep!r}.")
-        mod_name, attr_path = m.group(1), m.group(2)
+            if artifact.get("kind") == "python_module" and re.fullmatch(r"\A[A-Za-z_][A-Za-z0-9_]*\Z", ep):
+                bare_func_name = ep
+                mod_name = f"_vl_mod_{cap.envelope_sha256[:12]}"
+                attr_path = ep
+            else:
+                raise CapabilityExecutionError(f"Invalid python_callable entrypoint {ep!r}.")
+        else:
+            mod_name, attr_path = m.group(1), m.group(2)
 
         added_paths: list[str] = []
         raw_pp = artifact.get("pythonpath")
@@ -1653,29 +1840,38 @@ class CapabilityResolver:
 
         expected_art = _resolve_safe_repo_path(cap.repo_root, str(artifact["path"]))
         try:
-            existing = sys.modules.get(mod_name)
-            if existing is not None:
-                existing_file = getattr(existing, "__file__", None)
-                if existing_file is not None and Path(existing_file).resolve() == expected_art:
-                    module = existing
-                else:
-                    # Isolate cross-repo module collision by loading directly from verified artifact file.
-                    iso_name = f"_vl_cap_{cap.envelope_sha256[:12]}_{mod_name.replace('.', '_')}"
-                    spec = importlib.util.spec_from_file_location(iso_name, str(expected_art))
-                    if spec is None or spec.loader is None:
-                        raise CapabilityArtifactError(f"Unable to load verified module from {expected_art}.")
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
+            if bare_func_name is not None:
+                iso_name = f"_vl_cap_mod_{cap.envelope_sha256[:12]}_{expected_art.stem}"
+                spec = importlib.util.spec_from_file_location(iso_name, str(expected_art))
+                if spec is None or spec.loader is None:
+                    raise CapabilityArtifactError(f"Unable to load verified module from {expected_art}.")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[iso_name] = module
+                spec.loader.exec_module(module)
             else:
-                module = importlib.import_module(mod_name)
-                mod_file = getattr(module, "__file__", None)
-                if mod_file is not None:
-                    resolved_mod = Path(mod_file).resolve()
-                    if resolved_mod != expected_art:
-                        raise CapabilityArtifactError(
-                            f"Imported module {mod_name!r} resolved to {resolved_mod}, "
-                            f"expected verified artifact {expected_art}."
-                        )
+                existing = sys.modules.get(mod_name)
+                if existing is not None:
+                    existing_file = getattr(existing, "__file__", None)
+                    if existing_file is not None and Path(existing_file).resolve() == expected_art:
+                        module = existing
+                    else:
+                        # Isolate cross-repo module collision by loading directly from verified artifact file.
+                        iso_name = f"_vl_cap_{cap.envelope_sha256[:12]}_{mod_name.replace('.', '_')}"
+                        spec = importlib.util.spec_from_file_location(iso_name, str(expected_art))
+                        if spec is None or spec.loader is None:
+                            raise CapabilityArtifactError(f"Unable to load verified module from {expected_art}.")
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
+                else:
+                    module = importlib.import_module(mod_name)
+                    mod_file = getattr(module, "__file__", None)
+                    if mod_file is not None:
+                        resolved_mod = Path(mod_file).resolve()
+                        if resolved_mod != expected_art:
+                            raise CapabilityArtifactError(
+                                f"Imported module {mod_name!r} resolved to {resolved_mod}, "
+                                f"expected verified artifact {expected_art}."
+                            )
             fn: Any = module
             for attr in attr_path.split("."):
                 fn = getattr(fn, attr)
@@ -1800,7 +1996,7 @@ class CapabilityResolver:
             float(self.host_profile.max_wall_seconds),
         )
 
-        if kind == "python_callable":
+        if kind in ("python_callable", "python_module"):
             output = self._invoke_python_callable(cap, artifact, payload)
         elif kind == "cli_command":
             output = self._invoke_cli_command(cap, artifact, payload, timeout_seconds=wall_limit)

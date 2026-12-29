@@ -1,0 +1,245 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "darwin"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [
+    {
+      "identity": "vl.intention-observer",
+      "version_constraint": ">=1.0.0,<2.0.0"
+    },
+    {
+      "identity": "vl.rup-verifier",
+      "version_constraint": ">=1.0.0,<2.0.0"
+    }
+  ],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vl.compounding_engine:run_compounding_meta_loop_capability",
+      "id": "compounding_meta_loop_callable",
+      "kind": "python_callable",
+      "path": "python/vl/compounding_engine.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "6ec06296bf116ea3481cd47cb332d4c2e8ab4ebbf40026808bc5552376c567d0"
+    },
+    {
+      "entrypoint": [
+        "{python}",
+        "-m",
+        "vl.compounding_engine"
+      ],
+      "id": "compounding_meta_loop_cli",
+      "kind": "cli_command",
+      "path": "python/vl/compounding_engine.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "6ec06296bf116ea3481cd47cb332d4c2e8ab4ebbf40026808bc5552376c567d0"
+    }
+  ],
+  "identity": "vl.compounding-meta-loop",
+  "input_contract": {
+    "properties": {
+      "bulk_section_bytes": {
+        "min": 1024,
+        "type": "integer"
+      },
+      "bulk_sections": {
+        "min": 1,
+        "type": "integer"
+      },
+      "vl_repo_root": {
+        "min_length": 1,
+        "type": "string"
+      },
+      "workspace_root": {
+        "min_length": 1,
+        "type": "string"
+      }
+    },
+    "required": [],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "intention": {
+    "domain": "multi-generation-capability-compounding",
+    "goal": "Execute the 6-stage recursive capability compounding meta-loop (Observe->Translate->Construct->Verify->Exchange->Improve->Repeat) across the multi-repository Virtual Layer ecosystem from Gen 0 -> Gen 1 -> Gen 2, with Navigable-Compute Pareto empirical routing and verified meta-improvement.",
+    "operations": [
+      "run_compounding_meta_loop",
+      "discover_ecosystem_capability_graph",
+      "synthesize_gen1_gen2_capabilities",
+      "evaluate_meta_improvement_challenge"
+    ],
+    "tags": [
+      "compounding",
+      "meta-loop",
+      "pareto-routing",
+      "capability-graph",
+      "http-206",
+      "lrat",
+      "vl-64",
+      "zero-float"
+    ]
+  },
+  "invariants": [
+    {
+      "description": "Compounding meta-loop report status is verified",
+      "field": "status",
+      "id": "inv.status_verified",
+      "op": "eq",
+      "value": "verified"
+    },
+    {
+      "description": "Strict monotone capability growth across Gen 0 -> Gen 1 -> Gen 2",
+      "field": "gen_growth_strict",
+      "id": "inv.gen_growth_strict",
+      "op": "eq",
+      "value": true
+    },
+    {
+      "description": "Gen 1 is reused as a first-class primitive inside Gen 2",
+      "field": "gen2.gen1_reused_as_primitive",
+      "id": "inv.gen1_reused_in_gen2",
+      "op": "eq",
+      "value": true
+    },
+    {
+      "description": "Automated meta-improvement 1.0.0 -> 1.1.0 is verified and promoted",
+      "field": "meta_upgrade_promoted",
+      "id": "inv.meta_upgrade_promoted",
+      "op": "eq",
+      "value": true
+    },
+    {
+      "description": "All adversarial meta-regressions are rejected fail-closed",
+      "field": "adversarial_rejections_all_enforced",
+      "id": "inv.adversarial_rejections_enforced",
+      "op": "eq",
+      "value": true
+    },
+    {
+      "description": "Canonical report digest is valid 64-hex SHA-256",
+      "field": "report_sha256",
+      "id": "inv.report_sha256",
+      "op": "sha256_hex"
+    },
+    {
+      "description": "Compounding ledger head is valid 64-hex SHA-256",
+      "field": "compounding_ledger_head",
+      "id": "inv.ledger_head_sha256",
+      "op": "sha256_hex"
+    }
+  ],
+  "output_contract": {
+    "properties": {
+      "adversarial_rejections_all_enforced": {
+        "type": "boolean"
+      },
+      "compounding_curve": {
+        "type": "object"
+      },
+      "compounding_ledger": {
+        "min_items": 3,
+        "type": "array"
+      },
+      "compounding_ledger_head": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "gen0": {
+        "type": "object"
+      },
+      "gen1": {
+        "type": "object"
+      },
+      "gen2": {
+        "type": "object"
+      },
+      "gen_growth_strict": {
+        "type": "boolean"
+      },
+      "meta_improvement": {
+        "type": "object"
+      },
+      "meta_upgrade_promoted": {
+        "type": "boolean"
+      },
+      "report_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "schema": {
+        "enum": [
+          "vl.compounding-meta-loop-report.v1"
+        ],
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "verified"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema",
+      "status",
+      "gen_growth_strict",
+      "meta_upgrade_promoted",
+      "adversarial_rejections_all_enforced",
+      "compounding_curve",
+      "compounding_ledger",
+      "compounding_ledger_head",
+      "gen0",
+      "gen1",
+      "gen2",
+      "meta_improvement",
+      "report_sha256"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "provenance": {
+    "author": "The Virtual Layer",
+    "created_at": "2026-12-29T16:00:00Z",
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "6043e99c02aa25243ba917dfed7c8cedbb4a43f0d1472971c963c4bdfbb649bd",
+    "parent_capabilities": [
+      "vl.intention-observer",
+      "vl.rup-verifier",
+      "nc.quotient-obstruction.cnf-encoder",
+      "ifs.rup-solver.exact-q-reducer",
+      "vl64.unsat-proof.independent-verifier"
+    ],
+    "producer": "vl.compounding_engine"
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_bytes_transferred": 4194304,
+    "max_memory_bytes": 268435456,
+    "max_wall_seconds": 60,
+    "network_policy": "loopback_only"
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "The Virtual Layer",
+  "source_revision": "35daa1eeba57c49b3f85f5495ac214cb1554f061",
+  "verification_evidence": {
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "Gen 0->1->2 Multi-Repo Compounding + Navigable-Compute Pareto Routing + Live HTTP-206 Strong-ETag + VL-64 Independent Verification + Fail-Closed Meta-Challenge",
+    "status": "verified",
+    "suite": "tests/test_compounding_meta_loop.py"
+  },
+  "version": "1.0.0"
+}
