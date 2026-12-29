@@ -1,0 +1,231 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "darwin"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vl.intention_runtime:execute_intention_capability",
+      "id": "intention_observer_callable",
+      "kind": "python_callable",
+      "path": "python/vl/intention_runtime.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "7e3b8476a00f04730592fe6bf76cd904cf97f94631b367a8e8c42f28974507ad"
+    },
+    {
+      "entrypoint": [
+        "{python}",
+        "-m",
+        "vl.capability_entrypoints",
+        "vl.intention-observer"
+      ],
+      "id": "intention_observer_cli",
+      "kind": "cli_command",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    }
+  ],
+  "identity": "vl.intention-observer",
+  "input_contract": {
+    "properties": {
+      "allowed_hosts": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "budget": {
+        "type": "object"
+      },
+      "intention": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "query_tensor_slice",
+              "extract_section",
+              "query_tabular_record",
+              "find_pattern"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "require_strong_etag": {
+        "type": "boolean"
+      },
+      "url": {
+        "min_length": 7,
+        "type": "string"
+      }
+    },
+    "required": [
+      "url",
+      "intention"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "intention": {
+    "domain": "intention-to-observation",
+    "goal": "Selectively observe minimal verified byte ranges from a remote HTTP-206 strong-ETag resource to answer a structural query without downloading the full object.",
+    "operations": [
+      "query_tensor_slice",
+      "extract_section",
+      "query_tabular_record",
+      "find_pattern"
+    ],
+    "tags": [
+      "http-206",
+      "etag",
+      "filevisor",
+      "partial-observation",
+      "safetensors",
+      "zip",
+      "tabular",
+      "pattern"
+    ]
+  },
+  "invariants": [
+    {
+      "description": "Observation receipt status is verified",
+      "field": "status",
+      "id": "inv.status_verified",
+      "op": "eq",
+      "value": "verified"
+    },
+    {
+      "description": "Retained local memory scales strictly with observed bytes (retained_bytes <= bytes_observed)",
+      "field": "telemetry.retained_bytes",
+      "id": "inv.retained_bounded_by_observed",
+      "op": "field_le_field",
+      "other_field": "telemetry.bytes_observed"
+    },
+    {
+      "description": "Strong ETag validator is pinned and non-empty",
+      "field": "telemetry.etag",
+      "id": "inv.strong_etag_pinned",
+      "op": "non_empty"
+    },
+    {
+      "description": "Receipt digest is a lowercase 64-hex SHA-256 seal",
+      "field": "receipt_sha256",
+      "id": "inv.receipt_digest_sha256",
+      "op": "sha256_hex"
+    },
+    "Fail-closed HTTP 412 refusal on mid-observation ETag revision drift; zero full-file HTTP 200 fallback"
+  ],
+  "output_contract": {
+    "properties": {
+      "etag": {
+        "min_length": 1,
+        "type": "string"
+      },
+      "filevisor_receipts": {
+        "min_items": 1,
+        "type": "array"
+      },
+      "receipt_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "result_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "revision_id": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "schema": {
+        "enum": [
+          "vl.intention-observation-receipt.v1"
+        ],
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "verified"
+        ],
+        "type": "string"
+      },
+      "structure": {
+        "required": [
+          "root_id",
+          "node_count",
+          "edge_count",
+          "retained_payload_bytes"
+        ],
+        "type": "object"
+      },
+      "telemetry": {
+        "required": [
+          "bytes_observed",
+          "retained_bytes",
+          "total_bytes",
+          "observation_ratio",
+          "ranges_fetched",
+          "etag"
+        ],
+        "type": "object"
+      }
+    },
+    "required": [
+      "schema",
+      "status",
+      "answer",
+      "result_sha256",
+      "receipt_sha256",
+      "etag",
+      "revision_id",
+      "structure",
+      "telemetry",
+      "filevisor_receipts"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "provenance": {
+    "author": "The Virtual Layer",
+    "created_at": "2026-12-28T23:00:00Z",
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "453db35741809b39d4a9e5a8bf978a8d9acf41dfb964da5fc46e8b3ed48d6925"
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_bytes_transferred": 4194304,
+    "max_memory_bytes": 16777216,
+    "max_wall_seconds": 30,
+    "network_policy": "allowlisted_http_range"
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "The Virtual Layer",
+  "source_revision": "546b632d86718b48550c9b49e6585004461cf54d",
+  "verification_evidence": {
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "FileVisor HTTP-206 Range + If-Match Strong-ETag + HTTP 412 Fail-Closed",
+    "status": "verified",
+    "suite": "tests/test_stage32_capability_and_intention_runtime.py"
+  },
+  "version": "1.0.0"
+}

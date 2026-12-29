@@ -1,0 +1,209 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "darwin"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vl.capability_entrypoints:run_stabilizer_rank_f12",
+      "id": "stabilizer_rank_callable",
+      "kind": "python_callable",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    },
+    {
+      "entrypoint": [
+        "{python}",
+        "-m",
+        "vl.capability_entrypoints",
+        "vl.stabilizer-rank.f12"
+      ],
+      "id": "stabilizer_rank_cli",
+      "kind": "cli_command",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    },
+    {
+      "entrypoint": "adapters.algosolve_bridge.stabilizer_rank:eval_clifford_t_amplitudes",
+      "id": "stabilizer_rank_core",
+      "kind": "python_module",
+      "path": "adapters/algosolve_bridge/stabilizer_rank.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "98a271481335a8e3b826f0c3838ef2d110090950c80cac5bd6f9bd1886cf7a69"
+    }
+  ],
+  "identity": "vl.stabilizer-rank.f12",
+  "input_contract": {
+    "properties": {
+      "backend": {
+        "enum": [
+          "auto",
+          "rust",
+          "python"
+        ],
+        "type": "string"
+      },
+      "basis_states": {
+        "items": {
+          "min": 0,
+          "type": "integer"
+        },
+        "min_items": 1,
+        "type": "array"
+      },
+      "gates": {
+        "type": "array"
+      },
+      "max_branches": {
+        "min": 1,
+        "type": "integer"
+      },
+      "n_qubits": {
+        "max": 1024,
+        "min": 1,
+        "type": "integer"
+      },
+      "n_threads": {
+        "max": 64,
+        "min": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "n_qubits",
+      "gates",
+      "basis_states"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "intention": {
+    "domain": "quantum-simulation",
+    "goal": "Compute exact Z[zeta_8, 1/sqrt(2)] amplitudes and exact Q(sqrt(2)) Born probabilities for Clifford+T quantum circuits using QPG-6 CH-form stabilizer-rank decomposition.",
+    "operations": [
+      "eval_clifford_t_amplitudes",
+      "stabilizer_rank_f12"
+    ],
+    "tags": [
+      "quantum",
+      "clifford-t",
+      "stabilizer-rank",
+      "qpg6",
+      "cyclotomic8",
+      "exact"
+    ]
+  },
+  "invariants": [
+    {
+      "description": "Stabilizer-rank evaluation completed with verified exact status",
+      "field": "status",
+      "id": "inv.status_verified",
+      "op": "eq",
+      "value": "verified"
+    },
+    {
+      "description": "At least one stabilizer branch evaluated",
+      "field": "n_branches",
+      "id": "inv.positive_branches",
+      "op": "ge",
+      "value": 1
+    },
+    {
+      "description": "Result sealed with 64-hex SHA-256 digest",
+      "field": "result_sha256",
+      "id": "inv.result_sha256",
+      "op": "sha256_hex"
+    },
+    "Exact Z[zeta_8, 1/sqrt(2)] cyclotomic ring arithmetic with zero floating-point drift"
+  ],
+  "output_contract": {
+    "properties": {
+      "amplitudes": {
+        "min_items": 1,
+        "type": "array"
+      },
+      "backend": {
+        "enum": [
+          "rust",
+          "python"
+        ],
+        "type": "string"
+      },
+      "n_branches": {
+        "min": 1,
+        "type": "integer"
+      },
+      "n_qubits": {
+        "min": 1,
+        "type": "integer"
+      },
+      "result_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "verified"
+        ],
+        "type": "string"
+      },
+      "t_count": {
+        "min": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "status",
+      "backend",
+      "n_qubits",
+      "t_count",
+      "n_branches",
+      "amplitudes",
+      "result_sha256"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "provenance": {
+    "author": "The Virtual Layer",
+    "created_at": "2026-12-28T23:00:00Z",
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "a4151ac7f6b6af13ddc58bb7a19b02d2852c7ff624bdb74ac626d9a29c40de48"
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_memory_bytes": 268435456,
+    "max_wall_seconds": 30,
+    "network_policy": "none",
+    "requires_native_rust": false
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "The Virtual Layer",
+  "source_revision": "546b632d86718b48550c9b49e6585004461cf54d",
+  "verification_evidence": {
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "Bit-exact Rust vl-core vs Python CH-form vs dense complex128 parity",
+    "status": "verified",
+    "suite": "tests/test_stage31_rust_stabilizer_rank.py"
+  },
+  "version": "1.0.0"
+}

@@ -1,0 +1,199 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "darwin"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vl.capability_entrypoints:run_rup_verifier",
+      "id": "rup_verifier_callable",
+      "kind": "python_callable",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    },
+    {
+      "entrypoint": [
+        "{python}",
+        "-m",
+        "vl.capability_entrypoints",
+        "vl.rup-verifier"
+      ],
+      "id": "rup_verifier_cli",
+      "kind": "cli_command",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    },
+    {
+      "entrypoint": "vl.rup_proof:verify_rup_python",
+      "id": "rup_verifier_core",
+      "kind": "python_module",
+      "path": "python/vl/rup_proof.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "77926871aa576f435b4636812e27a9ab2662cffb6253b7c0bb8831bf0ea2d587"
+    }
+  ],
+  "identity": "vl.rup-verifier",
+  "input_contract": {
+    "properties": {
+      "formula_clauses": {
+        "items": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "type": "array"
+      },
+      "n_vars": {
+        "min": 0,
+        "type": "integer"
+      },
+      "proof_clauses": {
+        "items": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "n_vars",
+      "formula_clauses",
+      "proof_clauses"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "intention": {
+    "domain": "formal-verification",
+    "goal": "Independently certify Reverse Unit Propagation (RUP) UNSAT proofs over DIMACS CNF formulas with zero-trust fail-closed soundness.",
+    "operations": [
+      "verify_rup",
+      "certify_unsat"
+    ],
+    "tags": [
+      "sat",
+      "unsat",
+      "rup",
+      "proof-checker",
+      "verification",
+      "dimacs"
+    ]
+  },
+  "invariants": [
+    {
+      "description": "Canonical int32 DIMACS formula stream digest is valid SHA-256",
+      "field": "formula_sha256",
+      "id": "inv.formula_sha256",
+      "op": "sha256_hex"
+    },
+    {
+      "description": "Canonical int32 RUP proof stream digest is valid SHA-256",
+      "field": "proof_sha256",
+      "id": "inv.proof_sha256",
+      "op": "sha256_hex"
+    },
+    {
+      "description": "Verification output digest is valid SHA-256",
+      "field": "result_sha256",
+      "id": "inv.result_sha256",
+      "op": "sha256_hex"
+    },
+    "Soundness: valid == True only when every derived RUP clause propagates to conflict and empty clause is derived"
+  ],
+  "output_contract": {
+    "properties": {
+      "formula_clause_count": {
+        "min": 0,
+        "type": "integer"
+      },
+      "formula_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "n_vars": {
+        "min": 0,
+        "type": "integer"
+      },
+      "proof_clause_count": {
+        "min": 0,
+        "type": "integer"
+      },
+      "proof_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "result_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "verified",
+          "refused"
+        ],
+        "type": "string"
+      },
+      "valid": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "status",
+      "valid",
+      "n_vars",
+      "formula_clause_count",
+      "proof_clause_count",
+      "formula_sha256",
+      "proof_sha256",
+      "result_sha256"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "provenance": {
+    "author": "The Virtual Layer",
+    "created_at": "2026-12-28T23:00:00Z",
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "4985afd7c9e83669e592b94123d0406b3f1d28bd3d829f694374968e12bd61f5"
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_memory_bytes": 67108864,
+    "max_wall_seconds": 20,
+    "network_policy": "none"
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "The Virtual Layer",
+  "source_revision": "546b632d86718b48550c9b49e6585004461cf54d",
+  "verification_evidence": {
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "Independent 2-watched-literal RUP verifier (Python/Rust/0-import WASM)",
+    "status": "verified",
+    "suite": "tests/test_phase2_autonomous_discovery.py"
+  },
+  "version": "1.0.0"
+}

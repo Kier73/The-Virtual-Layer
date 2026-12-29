@@ -1,0 +1,219 @@
+{
+  "compatibility": {
+    "envelope_schema": "vl.capability-envelope.v1",
+    "platforms": [
+      "windows",
+      "linux",
+      "darwin"
+    ],
+    "python": ">=3.11"
+  },
+  "dependencies": [
+    {
+      "identity": "vl.intention-observer",
+      "version_constraint": ">=1.0.0,<2.0.0"
+    },
+    {
+      "identity": "vl.rup-verifier",
+      "version_constraint": ">=1.0.0,<2.0.0"
+    }
+  ],
+  "executable_artifacts": [
+    {
+      "entrypoint": "vl.capability_entrypoints:run_remote_proof_observer",
+      "id": "remote_proof_observer_callable",
+      "kind": "python_callable",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    },
+    {
+      "entrypoint": [
+        "{python}",
+        "-m",
+        "vl.capability_entrypoints",
+        "vl.remote-proof-observer"
+      ],
+      "id": "remote_proof_observer_cli",
+      "kind": "cli_command",
+      "path": "python/vl/capability_entrypoints.py",
+      "pythonpath": [
+        "python",
+        "."
+      ],
+      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+    }
+  ],
+  "identity": "vl.remote-proof-observer",
+  "input_contract": {
+    "properties": {
+      "allowed_hosts": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "budget": {
+        "type": "object"
+      },
+      "format": {
+        "enum": [
+          "auto",
+          "zip",
+          "vl_indexed_doc"
+        ],
+        "type": "string"
+      },
+      "require_strong_etag": {
+        "type": "boolean"
+      },
+      "section_id": {
+        "min_length": 1,
+        "type": "string"
+      },
+      "url": {
+        "min_length": 7,
+        "type": "string"
+      }
+    },
+    "required": [
+      "url",
+      "section_id"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "intention": {
+    "domain": "verified-remote-audit",
+    "goal": "Selectively observe a single DIMACS CNF + RUP proof section from a large remote HTTP-206 strong-ETag archive without downloading the full archive, and independently certify UNSAT.",
+    "operations": [
+      "observe_and_verify_remote_rup",
+      "remote_proof_audit"
+    ],
+    "tags": [
+      "http-206",
+      "etag",
+      "rup",
+      "unsat",
+      "partial-observation",
+      "composed"
+    ]
+  },
+  "invariants": [
+    {
+      "description": "Observed bytes strictly less than total remote archive bytes",
+      "field": "observation_telemetry.bytes_observed",
+      "id": "inv.partial_fetch_strict",
+      "op": "field_lt_field",
+      "other_field": "observation_telemetry.total_bytes"
+    },
+    {
+      "description": "Retained bytes bounded by observed bytes",
+      "field": "observation_telemetry.retained_bytes",
+      "id": "inv.retained_bounded",
+      "op": "field_le_field",
+      "other_field": "observation_telemetry.bytes_observed"
+    },
+    {
+      "description": "Remote archive strong ETag is pinned",
+      "field": "observation_telemetry.etag",
+      "id": "inv.strong_etag",
+      "op": "non_empty"
+    },
+    {
+      "description": "Composed audit result digest is valid SHA-256",
+      "field": "result_sha256",
+      "id": "inv.result_sha256",
+      "op": "sha256_hex"
+    }
+  ],
+  "output_contract": {
+    "properties": {
+      "observation_receipt_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "observation_telemetry": {
+        "required": [
+          "bytes_observed",
+          "retained_bytes",
+          "total_bytes",
+          "observation_ratio",
+          "etag"
+        ],
+        "type": "object"
+      },
+      "proof_verdict": {
+        "required": [
+          "valid",
+          "status",
+          "formula_sha256",
+          "proof_sha256"
+        ],
+        "type": "object"
+      },
+      "result_sha256": {
+        "max_length": 64,
+        "min_length": 64,
+        "type": "string"
+      },
+      "section_id": {
+        "min_length": 1,
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "verified",
+          "refused"
+        ],
+        "type": "string"
+      },
+      "valid": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "status",
+      "valid",
+      "section_id",
+      "observation_receipt_sha256",
+      "observation_telemetry",
+      "proof_verdict",
+      "result_sha256"
+    ],
+    "schema": "vl.contract.v1",
+    "type": "object"
+  },
+  "provenance": {
+    "author": "The Virtual Layer",
+    "created_at": "2026-12-28T23:00:00Z",
+    "digest_algorithm": "sha256",
+    "envelope_sha256": "6a3b19d1be6cac352eb44552bd9d3eec5de5a4a0379176519bcbc0c354ba7dec",
+    "parent_capabilities": [
+      "vl.intention-observer",
+      "vl.rup-verifier"
+    ]
+  },
+  "resource_requirements": {
+    "deterministic": true,
+    "max_bytes_transferred": 4194304,
+    "max_memory_bytes": 67108864,
+    "max_wall_seconds": 30,
+    "network_policy": "allowlisted_http_range"
+  },
+  "schema": "vl.capability-envelope.v1",
+  "source_repository": "The Virtual Layer",
+  "source_revision": "546b632d86718b48550c9b49e6585004461cf54d",
+  "verification_evidence": {
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "Composed CapabilityResolver DAG + HTTP-206 partial observation + RUP UNSAT verification",
+    "status": "verified",
+    "suite": "tests/test_stage32_capability_and_intention_runtime.py"
+  },
+  "version": "1.0.0"
+}
