@@ -200,3 +200,17 @@ Evaluated head-to-head on all 3 held-out unseen remote 32b/48b problems (`vl.met
 - Observed result: `No capability manifests discovered in the requested repository root`.
 - Correction: the receiver now invokes the reusable strict audit with `capability_root: "The Virtual Layer"`.
 - Integrity: no tests or validation gates were weakened; the strict audit is being rerun against the actual export directory.
+
+
+## 2026-12-30 — In-Formation-Space graph-runner import failure
+
+- Failure wall: the first central graph run invoked `ifs_verify/ecosystem_capability_graph.py` as a file while it imported `ifs_verify.capability_inheritance` as a package. Python placed the script directory on `sys.path`, so the import failed before strict peer discovery.
+- Observed result: `ModuleNotFoundError: No module named 'ifs_verify'`; no capability-count or WCC measurement was produced.
+- Correction: the builder now uses a package-relative import when imported as a module and a same-directory fallback when executed directly. The fail-closed step also runs after earlier step failures.
+- Integrity: strict discovery and all tests remain enabled; a new graph run is required before promotion.
+
+## 2026-12-30 — Capability graph test/implementation sequencing failure
+
+- Failure wall: the new graph unit test reached the hourly repository-exchange workflow before its implementation module was merged, causing the test runner to report `ModuleNotFoundError: ifs_verify.ecosystem_capability_graph`.
+- Scope: integration ordering only; this was not a capability proof failure or a measured graph regression.
+- Correction: the implementation and its test are now paired in the central synaptic-bus change. The test is retained and has not been weakened.
