@@ -20,13 +20,43 @@ permissions:
 jobs:
   dispatch:
     if: github.event_name == 'push'
-    uses: Kier73/In-Formation-Space/.github/workflows/vl-synapse-dispatch-reusable.yml@main
-    with:
-      source_repository: ${{ github.repository }}
-      source_sha: ${{ github.sha }}
-      source_branch: ${{ github.ref_name }}
-    secrets:
-      vl_synapse_token: ${{ secrets.VL_SYNAPSE_TOKEN }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check optional synaptic-bus credential
+        id: auth
+        env:
+          VL_SYNAPSE_TOKEN: ${{ secrets.VL_SYNAPSE_TOKEN }}
+        run: |
+          if [ -n "$VL_SYNAPSE_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Dispatch capability update to both ecosystem hubs
+        if: steps.auth.outputs.available == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.VL_SYNAPSE_TOKEN }}
+          script: |
+            const payload = {
+              event: "vl-capability-updated",
+              source_repository: context.repo.owner + "/" + context.repo.repo,
+              source_sha: context.sha,
+              source_branch: context.ref.replace("refs/heads/", ""),
+              changed_paths: []
+            };
+            for (const repo of ["In-Formation-Space", "The-Virtual-Layer"]) {
+              await github.rest.repos.createDispatchEvent({
+                owner: "Kier73",
+                repo,
+                event_type: "vl-capability-updated",
+                client_payload: payload
+              });
+            }
+            core.info("Capability update dispatched to both ecosystem hubs.");
+      - name: Record scheduled-poll fallback when token is absent
+        if: steps.auth.outputs.available != 'true'
+        run: echo "VL_SYNAPSE_TOKEN absent; the six-hour central poll remains the fallback."
 
   strict:
     if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
