@@ -194,7 +194,7 @@
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "6a3b19d1be6cac352eb44552bd9d3eec5de5a4a0379176519bcbc0c354ba7dec",
+    "envelope_sha256": "32648760e4a28beb5cfc4a2f36b8759161d987cd5833d3f5faaaac7e5f626085",
     "parent_capabilities": [
       "vl.intention-observer",
       "vl.rup-verifier"
