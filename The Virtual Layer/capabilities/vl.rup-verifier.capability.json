@@ -172,7 +172,8 @@
       "result_sha256"
     ],
     "schema": "vl.contract.v1",
-    "type": "object"
+    "type": "object",
+    "media_type": "application/json"
   },
   "provenance": {
     "author": "The Virtual Layer",
