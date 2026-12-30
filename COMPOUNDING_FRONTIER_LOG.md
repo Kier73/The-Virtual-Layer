@@ -214,3 +214,16 @@ Evaluated head-to-head on all 3 held-out unseen remote 32b/48b problems (`vl.met
 - Failure wall: the new graph unit test reached the hourly repository-exchange workflow before its implementation module was merged, causing the test runner to report `ModuleNotFoundError: ifs_verify.ecosystem_capability_graph`.
 - Scope: integration ordering only; this was not a capability proof failure or a measured graph regression.
 - Correction: the implementation and its test are now paired in the central synaptic-bus change. The test is retained and has not been weakened.
+
+
+## 2026-12-30 — E-CPU public-surface documentation gate
+
+- Failure wall: the E-CPU capability-update caller PR passed its dispatcher-validation check, but the repository's existing `state-relation` suite failed `tests/test_public_surface.py::test_every_public_callable_carries_a_docstring`.
+- Observed result: 36 tests passed and one failed; the AST audit reported 570 non-dunder callables without docstrings (first reported: `affine_coalescent.py:14:_order`).
+- Status: unresolved. The caller PR remains unmerged; no test was skipped, weakened, or reclassified as optional. The remediation must document the callable surface or correct any demonstrable test-scope defect without hiding public APIs.
+
+## 2026-12-30 — Algosolve / VL-64 proof-verifier dependency boundary
+
+- Failure wall: six LRAT dual-verification tests failed with `ModuleNotFoundError: No module named 'vld64'` because the verifier loader assumed a local sibling checkout that does not exist on GitHub Actions runners.
+- Additional failure wall: Windows editable builds failed with `AssertionError: don't init multiple times` because the custom setuptools build command reinitialized an MSVC compiler that setuptools had already initialized.
+- Correction in progress: the verifier loader now accepts `VL64_SRC` and fails with an explicit dependency message; CI checks out `Kier73/VL-64` into a bounded dependency path. The redundant MSVC `initialize()` call has been removed. The full cross-platform test matrix must pass before the caller PR is eligible to merge.
