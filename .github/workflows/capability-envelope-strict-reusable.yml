@@ -1,0 +1,81 @@
+name: Reusable strict capability-envelope validation
+
+on:
+  workflow_call:
+    inputs:
+      capability_root:
+        description: Repository-relative directory containing capabilities/
+        required: false
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  strict-envelope-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the calling repository and exact revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the canonical Virtual Layer capability protocol
+        uses: actions/checkout@v4
+        with:
+          repository: Kier73/The-Virtual-Layer
+          ref: main
+          path: peer/The-Virtual-Layer
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Discover and verify every exported capability strictly
+        env:
+          PYTHONPATH: ${{ github.workspace }}/peer/The-Virtual-Layer/The Virtual Layer/python
+          CAPABILITY_ROOT: ${{ inputs.capability_root }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from vl.capability_protocol import CapabilityResolver
+
+          workspace = Path.cwd().resolve()
+          root = (workspace / os.environ["CAPABILITY_ROOT"]).resolve()
+          try:
+              root.relative_to(workspace)
+          except ValueError as exc:
+              raise SystemExit("capability_root escapes the checked-out repository") from exc
+          if not root.is_dir():
+              raise SystemExit(f"capability_root is not a directory: {root}")
+
+          resolver = CapabilityResolver(verify_artifacts=True, strict_keys=True)
+          discovered = resolver.discover([root], strict=True)
+          quarantined = len(resolver.rejected_manifests)
+          if quarantined != 0:
+              raise SystemExit(f"CANDIDATE_REGRESSION_REFUSED: {quarantined} quarantined manifests")
+          if not discovered:
+              raise SystemExit("No capability manifests discovered in the requested repository root")
+          for item in discovered:
+              envelope = item.envelope
+              if envelope.get("schema") != "vl.capability-envelope.v1" or len(envelope) != 15:
+                  raise SystemExit(f"Invalid exported envelope shape: {item.identity}")
+          print(json.dumps({
+              "status": "STRICT_CAPABILITY_AUDIT_PASSED",
+              "repository": os.environ.get("GITHUB_REPOSITORY", "unknown"),
+              "capability_root": str(root.relative_to(workspace)),
+              "discovered": len(discovered),
+              "quarantined": quarantined,
+              "capabilities": [
+                  {"identity": item.identity, "version": item.version,
+                   "envelope_sha256": item.envelope_sha256}
+                  for item in discovered
+              ],
+          }, sort_keys=True, indent=2))
+          PY
