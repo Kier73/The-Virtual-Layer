@@ -43,10 +43,20 @@ jobs:
           python - <<'PY'
           import json
           import os
+          import sys
+          import types
           from pathlib import Path
-          from vl.capability_protocol import CapabilityResolver
 
           workspace = Path.cwd().resolve()
+          # Load only the protocol module and its stdlib-only canonical dependency.
+          # The full vl package intentionally imports the FileVisor runtime; a strict
+          # envelope audit must not require that unrelated execution substrate.
+          vl_package = types.ModuleType("vl")
+          vl_package.__path__ = [
+              str(workspace / "peer/The-Virtual-Layer/The Virtual Layer/python/vl")
+          ]
+          sys.modules["vl"] = vl_package
+          from vl.capability_protocol import CapabilityResolver
           root = (workspace / os.environ["CAPABILITY_ROOT"]).resolve()
           try:
               root.relative_to(workspace)
