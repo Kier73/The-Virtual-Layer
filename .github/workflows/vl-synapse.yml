@@ -8,6 +8,10 @@ on:
   repository_dispatch:
     types: [vl-capability-updated, vl-capability-graph-updated]
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "capabilities/**"
+      - ".github/workflows/vl-synapse.yml"
 
 permissions:
   contents: write
@@ -25,7 +29,7 @@ jobs:
       vl_synapse_token: ${{ secrets.VL_SYNAPSE_TOKEN }}
 
   strict:
-    if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     uses: ./.github/workflows/capability-envelope-strict-reusable.yml
     with:
       capability_root: "."
