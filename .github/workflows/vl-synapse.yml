@@ -1,0 +1,122 @@
+name: VL Synaptic Bus — strict peer receipts and frontier ledger
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "capabilities/**"
+  repository_dispatch:
+    types: [vl-capability-updated, vl-capability-graph-updated]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dispatch:
+    if: github.event_name == 'push'
+    uses: Kier73/In-Formation-Space/.github/workflows/vl-synapse-dispatch-reusable.yml@main
+    with:
+      source_repository: ${{ github.repository }}
+      source_sha: ${{ github.sha }}
+      source_branch: ${{ github.ref_name }}
+    secrets:
+      vl_synapse_token: ${{ secrets.VL_SYNAPSE_TOKEN }}
+
+  strict:
+    if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/capability-envelope-strict-reusable.yml
+    with:
+      capability_root: "."
+
+  frontier-log:
+    needs: strict
+    if: always() && (github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Append event, strict result, graph metrics, and failure walls
+        env:
+          STRICT_RESULT: ${{ needs.strict.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          log = Path("COMPOUNDING_FRONTIER_LOG.md")
+          event = json.loads(Path(os.environ["EVENT_PATH"]).read_text(encoding="utf-8"))
+          payload = event.get("client_payload", {})
+          event_type = payload.get("event", event.get("action", os.environ["EVENT_NAME"]))
+          source_repository = payload.get("source_repository", "scheduled/manual")
+          source_sha = payload.get("source_sha", "")
+          graph_digest = payload.get("graph_digest", "")
+          marker = f"<!-- vl-synapse:{event_type}:{source_repository}:{source_sha}:{graph_digest} -->"
+          current = log.read_text(encoding="utf-8") if log.exists() else "# Compounding Frontier Discovery & Earnings Ledger\n"
+          if marker in current:
+              print("Duplicate synaptic event already recorded; leaving append-only ledger unchanged.")
+          else:
+              now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+              lines = [
+                  f"\n## {now} — {event_type}\n",
+                  marker + "\n",
+                  f"- Source repository: {source_repository}\n",
+                  f"- Source revision: {source_sha or 'not supplied'}\n",
+                  f"- Source branch: {payload.get('source_branch', 'not supplied')}\n",
+                  f"- Changed paths: {', '.join(payload.get('changed_paths', [])) or 'not supplied'}\n",
+                  f"- Local strict resolver: {os.environ['STRICT_RESULT']}\n",
+                  f"- Capability count: {payload.get('capability_count', 'not supplied')}\n",
+                  f"- Directed edges: {payload.get('edge_count', 'not supplied')}\n",
+                  f"- Largest WCC ratio (ppm): {payload.get('largest_wcc_ratio_ppm', 'not supplied')}\n",
+                  f"- Quarantined: {payload.get('quarantined_count', 'not supplied')}\n",
+                  f"- Exit gate passed: {payload.get('exit_gate_passed', 'not supplied')}\n",
+                  f"- Candidate regression refused: {payload.get('candidate_regression_refused', 'not supplied')}\n",
+                  f"- New multi-hop pipelines: {payload.get('new_multi_hop_pipeline_count', 'not supplied')}\n",
+                  f"- Graph digest: {graph_digest or 'not supplied'}\n",
+              ]
+              log.write_text(current + ''.join(lines), encoding="utf-8", newline="\n")
+          PY
+      - name: Propose append-only frontier ledger update
+        id: pr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ github.token }}
+          branch: automation/vl-synapse-frontier-ledger
+          delete-branch: false
+          title: "Append synaptic bus evidence to frontier ledger"
+          commit-message: "docs: append synaptic capability evidence"
+          body: |
+            Append-only synaptic bus telemetry.
+
+            Auto-merge is reserved for graph-update events with a passing strict
+            local resolver, a passing ecosystem exit gate, and no candidate regression.
+          add-paths: COMPOUNDING_FRONTIER_LOG.md
+      - name: Enable auto-merge only for a fully verified graph improvement
+        if: >-
+          steps.pr.outputs.pull-request-number != '' &&
+          needs.strict.result == 'success' &&
+          github.event.client_payload.event == 'vl-capability-graph-updated' &&
+          github.event.client_payload.exit_gate_passed == true &&
+          github.event.client_payload.candidate_regression_refused == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR_NUMBER" --auto --squash
+      - name: Fail closed when the incoming graph is regressing
+        if: >-
+          needs.strict.result != 'success' ||
+          (github.event.client_payload.event == 'vl-capability-graph-updated' &&
+           github.event.client_payload.candidate_regression_refused == true)
+        run: |
+          echo "CANDIDATE_REGRESSION_REFUSED: strict receipt or ecosystem graph gate failed."
+          exit 1
