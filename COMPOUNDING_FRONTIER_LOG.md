@@ -192,3 +192,11 @@ Evaluated head-to-head on all 3 held-out unseen remote 32b/48b problems (`vl.met
   - `Virtual-Ground-Interpreter-main`: pushed `8570ab9..fee9081` (`main -> main`, clean FF)
   - `Structural-Vision-main`: pushed `1be9afc..49fbf1a` (`main -> main`, clean FF)
   - `Intelligent-Emulation-main`: cleanly merged 2 disjoint bot commits (`origin/main` `7670cc56`), re-verified `10 passed in 1.98s`, pushed `7670cc56..63622766` (`main -> main`, zero force-push)
+
+
+## 2026-12-30 — Synaptic receiver validation: capability-root mismatch
+
+- Failure wall: the first pull-request validation invoked the strict resolver at repository root `.`, but The Virtual Layer exports its manifests under `The Virtual Layer/capabilities/`.
+- Observed result: `No capability manifests discovered in the requested repository root`.
+- Correction: the receiver now invokes the reusable strict audit with `capability_root: "The Virtual Layer"`.
+- Integrity: no tests or validation gates were weakened; the strict audit is being rerun against the actual export directory.
