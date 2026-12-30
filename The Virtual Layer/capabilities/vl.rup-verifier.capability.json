@@ -81,7 +81,8 @@
       "proof_clauses"
     ],
     "schema": "vl.contract.v1",
-    "type": "object"
+    "type": "object",
+    "media_type": "application/json"
   },
   "intention": {
     "domain": "formal-verification",
