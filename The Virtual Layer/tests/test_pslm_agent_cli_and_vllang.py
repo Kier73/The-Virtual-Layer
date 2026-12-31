@@ -142,8 +142,8 @@ def test_agent_result_degrades_when_live_observation_is_refused() -> None:
 def test_pslm_dsl_supports_base64_ingest_and_restore() -> None:
     encoded = "UGhvdG9uIGlzIGEgYm9zb24u"
     program = parse_pslm_dsl(
-        "init max_local_bytes=65536 init_dim=12\\n"
-        "ingest url=agent://dsl/base64 base64=" + encoded + "\\n"
+        "init max_local_bytes=65536 init_dim=12\n"
+        "ingest url=agent://dsl/base64 base64=" + encoded + "\n"
         "restore path=/tmp/pslm-snapshot.json"
     )
     assert program["ops"][1]["base64"] == encoded
