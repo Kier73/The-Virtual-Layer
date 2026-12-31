@@ -157,11 +157,12 @@ def test_stream_vision_keeps_binary_image_bytes_out_of_text_compiler() -> None:
             },
         ],
     }
-    result = PSLMAgentExecutor().execute_program(program)
+    executor = PSLMAgentExecutor()
+    result = executor.execute_program(program)
     vision = result["results"][1]["output"]
     assert vision["compiled_axioms"] == 0
     assert vision["windows_skipped_unmapped"] == 1
-    assert ("penguin", "is_a", "cold-blooded") not in result["pslm_receipt"].get("axioms", [])
+    assert ("penguin", "is_a", "cold-blooded") not in executor.pslm.horn.axioms
 
 
 def test_pslm_dsl_supports_base64_ingest_and_restore() -> None:
