@@ -198,6 +198,7 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
             "forage": {"seed"},
             "query": {"subject", "relation", "object"},
             "realize": {"subject", "relation", "object"},
+            "restore": {"path"},
         }
         if verb not in allowed_by_verb:
             raise ValueError(f"Line {lineno}: unknown DSL verb {verb!r}.")
