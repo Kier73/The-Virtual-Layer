@@ -152,3 +152,36 @@ These changes are committed to PR #280. A fresh Scheduler/HeadlessOS run and the
 - E-CPU PR #280 full verify matrix: queued/in progress; package build passed in the preceding matrix.
 - E-CPU public API documentation: 57 identified gaps have been documented in source; fresh gate result pending.
 - E-CPU runtime defects previously identified in partitioned execution, TLS framing, observed-orbit expectations, checkpoint lineage, and Internet fixture generation remain separate until fresh full-matrix evidence proves each is resolved.
+
+
+## 2026-12-31 continuation — candidate graph measured and research-feed fallback merged
+
+### Dialect-adapted capability frontier
+
+The post-merge Capability Frontier Discovery workflow completed successfully against 50 manifests across the active peer set. Its separate, non-authoritative contract adapter produced:
+
+- 43 adapted manifests and 7 refused manifests;
+- 64 contract-compatible candidate handoffs;
+- 106 artifact bindings: 11 source-artifact-bound, 2 source-and-callable-bound, 5 unbound, with the remainder not counted as those two strongest binding states;
+- 248 deterministic opportunity proposals: 64 handoff evaluations, 35 isolated-capability discoveries, and 149 source-evidence binding backlogs;
+- 1,412 source-anchored frontier findings.
+
+The seven contract-adapter refusals were all numeric-safety refusals: two resource wall-time float values, an RPC timeout bound, an observation-ratio bound, and three floating-point domain properties (acceptance radius, density, beta). The adapter did not coerce or round these values.
+
+The 64 handoffs remain candidate-only. All observed handoff records currently report source-revision drift against the current checkout; static artifact digest binding is distinct from source-revision agreement and neither proves runtime execution. The two strongest source-and-callable-bound findings are still not end-to-end execution attestations.
+
+The strict Synaptic graph remains fail-closed. Its run measured 21 admitted capabilities, 18 edges, 17 new multi-hop candidates, 25 quarantined manifests, and a largest weakly connected component of 8/21 (380,952 ppm). Its promotion gate correctly refused the snapshot because the 42-capability threshold, zero-quarantine requirement, >=80% WCC requirement, strict discovery, and dependency closure were not met. The principal strict-resolver failure classes were 19 input-contract required-field dialect gaps, two missing input schema identifiers, and four zero-float refusals. The VGI Belnap-4 dependency on the quarantined E-CPU Byzantine DAG capability remains unresolved. The separate adapter graph is useful for discovery, not a reason to relax strict admission.
+
+### External research acquisition resilience
+
+IFS PR #499 was merged after the repository-exchange PR validation workflow passed its deterministic tests. The collector now retries the second official arXiv API host when the primary host has an HTTP/network availability failure. Both hosts remain allowlisted; size, content-type, redirect, XML declaration, and provenance checks remain enforced. Security/content/parser failures are not treated as ordinary availability failures. Unavailable runs now retain per-endpoint error class and HTTP status, improving observability rather than silently returning an empty research set.
+
+The merge commit is `182371402065e3b75c63e0a07b3a844b8176ee7e`. A subsequent scheduled/live exchange is still needed to demonstrate that the fallback restores real paper acquisition under an upstream primary-host failure; the deterministic test proves fallback behavior under a simulated HTTP 503, not current arXiv service availability.
+
+### E-CPU conformance correction in progress
+
+The 57 public class-member documentation gaps were filled and the focused scheduler/public-surface suite passed (37 tests). The broader repository conformance check then revealed that its old docstring rule required a `Mathematics:` annotation on every function in every package module, including serializers, private helpers, and ordinary property accessors. This generated 1,304 findings and was not a meaningful trust boundary.
+
+The check has now been aligned with the declared public API: exported classes, exported top-level callables, and public callable members of exported classes must have docstrings. Mathematical annotations remain appropriate for proof-critical functions and invariant definitions, but are no longer a blanket requirement for every helper. The link checker was also corrected to ignore fenced code examples and to resolve common package/test/script/example roots, rather than treating every code-fenced filename as a live repository link.
+
+Fresh E-CPU validation for these conformance changes is running. The remaining link and invariant results must be reviewed before merge; no broad check is waived without a corresponding replacement scope.
