@@ -1,0 +1,84 @@
+# Core-System Graduation Audit — 2026-12-30
+
+## Scope and evidence boundary
+
+This is the first evidence-backed tranche of the cross-repository graduation audit. It covers the 24 active repositories in the current Virtual Layer working set, their recent commit activity, exported capability-envelope changes, shared capability dispatch infrastructure, and the currently exposed E-CPU integration/CI failures.
+
+A repository-wide code-search pass for `NotImplementedError`, `TODO/FIXME`, and common mock/stub markers returned very little indexed evidence. That is **not** proof that no stubs exist: GitHub code search is incomplete for this purpose, and a proper inventory must inspect source trees, tests, package metadata, workflow inputs, and reachable call paths. Do not graduate a component based on absence of a keyword match.
+
+## Findings
+
+### 1. Capability exports are now a real cross-repository interface
+
+The active repositories are exporting `vl.capability-envelope.v1` manifests with an exact 15-key top-level shape. The canonical validator in `The Virtual Layer/python/vl/capability_protocol.py` performs strict envelope validation, canonical digest verification, artifact path/hash verification, dependency resolution, and execution receipt validation.
+
+The 2026-12-30 commit wave resealed envelope digests after contract metadata normalization across multiple repositories, including The Virtual Layer, E-CPU, R-CPU, vDNA-Lang, VLD-Genomic-Algebra, FileVisor, S.A.V.C.E., and I_Star. This is a useful integration signal, but it also establishes a shared migration risk: a metadata normalizer must either reseal every affected manifest deterministically or refuse the update. A stale digest must never be tolerated.
+
+**Keep as hard invariants:** exact schema shape, canonical digest verification, artifact content hashes, safe repository-relative paths, strict dependency resolution, and evidence tied to exact source revisions.
+
+**Graduation opportunity:** consolidate envelope normalization/resealing into one canonical tool and have every repository call it, rather than maintaining independent hand-updated digest logic. Add a cross-repository conformance fixture that proves all exported manifests validate against the same canonical implementation.
+
+### 2. Synaptic capability dispatch is implemented, but its live path is credential-dependent
+
+The shared reusable workflow in In-Formation-Space dispatches capability-update events to both In-Formation-Space and The Virtual Layer when `VL_SYNAPSE_TOKEN` is present. The no-secret path explicitly sends no dispatch and leaves the six-hour poll as fallback.
+
+Recent caller workflows in E-CPU, VL-K, VL-I, Virtual-Ground-Interpreter, Virtual-Layer-Observer, V.I.P., Structural-Vision, and Algosolve validate the reusable dispatcher. E-CPU's PR #280 validation workflow succeeded; its push dispatch job was skipped because the run was a pull-request event.
+
+**Do not remove the credential boundary.** A successful validation job proves the reusable workflow can be referenced, not that an authenticated dispatch was delivered. The fallback is a real availability path, but it should emit observable poll freshness and delivery-lag evidence so a missing secret cannot silently look like successful real-time communication.
+
+**Graduation opportunity:** add a common dispatch contract test for event payload schema, deduplication, replay handling, idempotency, source revision verification, and poll-vs-dispatch convergence. Add explicit telemetry for dispatch attempted / delivered / skipped / poll-recovered.
+
+### 3. E-CPU's current CI failures expose both test-substrate gaps and genuine runtime defects
+
+The E-CPU PR #280 head before the latest CI-substrate repairs produced a full run with 2,704 passed, 74 failed, 33 skipped, 5 xfailed, and 44 subtests passed. The package build passed. The capability-caller validation passed. The full verification matrix did not.
+
+Failure classes seen in that run:
+
+- **Missing peer source checkouts:** CIG-017/CIG-020 imports (`global_sufficiency`, `shared_proof`) were unavailable on `PYTHONPATH`; Byzantine-DAG integration tests could not locate the sibling FileVisor `src` tree. These are test-environment wiring defects, not grounds to mock the peer systems.
+- **Optional neural dependency classification:** pretrained-layer tests imported Torch without a module-level optional-dependency guard, despite Torch not being a declared base/dev dependency.
+- **Missing generated Internet fixture:** multiple Internet graph and native bridge tests expected `reports/internet_002_graph.json`, which was not generated before the suite.
+- **Runtime defects requiring real fixes:** a partitioned ADD execution raised `NameError: name 'workload' is not defined`; dependent multihop compare-and-add failed to commit. TLS measurement tests reported incomplete-frame EOF. An HF model-ground test raised `TypeError: 'bool' object is not callable`. An observed-orbit capability assertion disagreed (53 vs 90). A VGI fabric probe refused a missing/unsafe quorum-anchored checkpoint envelope. Bootstrap retention also failed.
+- **Conformance debt:** repository conformance reported 1,950 findings across seven checks, including a broad missing-docstring inventory and 76 unresolved local links. The public API audit must describe the exported contract, not every private helper; however, the conformance check must not be weakened to hide actual missing public documentation or stale links.
+
+**Repairs started on E-CPU PR #280 branch `feat/vl-synapse-caller-20261230`:**
+
+1. Added pinned source checkouts for In-Formation-Space CIG proof modules (revision `72cf5353fefc1ab1a34a9982f15c2784b72f1603`) and FileVisor range-bus source (revision `68ba7f50e3718a092774e600f75bb333b953826d`).
+2. Added the CIG source directory to the test-suite `PYTHONPATH`.
+3. Added `pytest.importorskip("torch")` to the pretrained-layer test module, matching the optional dependency boundary.
+
+These changes have been committed to the PR branch, but a fresh validation result has not yet been observed. They are not considered verified until the resulting matrix runs.
+
+### 4. Existing PRs must be treated as candidate repairs, not proof of graduation
+
+E-CPU has open work around public API documentation (#279), compact intent projection (#278), live network/TLS/capture-time repairs (#276), broader verify-matrix repairs (#272), and synaptic-bus dispatch (#280). Some branches are draft or have unresolved checks. The repair work should be reconciled onto a current base and validated as a whole; do not merge a branch merely because its focused tests passed or because its changes appear in a later branch.
+
+## Graduation rules
+
+A component may be promoted from experimental to trusted only when all of the following are true:
+
+1. **Reachability:** its advertised entrypoint is imported and executed through the real public path, not only tested as a helper.
+2. **Substrate authenticity:** integrations use the real peer implementation or a deliberately scoped deterministic test double; a mock cannot stand in for a capability being graduated.
+3. **Contract closure:** input/output schemas, invariants, resource bounds, error semantics, and version compatibility are executable and checked.
+4. **Evidence binding:** test evidence binds the exact source revision, artifact digest, test suite digest, and workflow run.
+5. **Failure semantics:** missing dependencies, stale revisions, incomplete frames, quorum loss, and unavailable peers fail distinctly and predictably.
+6. **Cross-platform evidence:** supported OS/Python combinations are green, or a documented capability boundary explains why a combination is unsupported.
+7. **No silent downgrade:** a missing credential, unavailable peer, skipped test, or missing fixture is surfaced as such; it is never reported as a successful execution.
+8. **Recovery:** restart, replay, duplicate delivery, stale state, and partial failure are covered where the system claims those properties.
+
+## Prioritized next work
+
+1. Finish E-CPU's test-substrate repairs and rerun the complete matrix.
+2. Fix the concrete runtime failures without relaxing integrity checks: partitioned ADD binding, TLS complete-frame/EOF handling, HF model-ground API misuse, orbit expectation, and quorum-anchored checkpoint lineage.
+3. Make the Internet graph fixture reproducible from pinned inputs as a CI-generated artifact; remove any hidden dependency on a developer-local report.
+4. Reconcile E-CPU public-surface and invariant audits with the actual exported API while retaining strictness for all public methods and registered invariants.
+5. Build a canonical capability-envelope migration/reseal tool and cross-repository manifest conformance suite.
+6. Audit each remaining core repository's actual runtime path and tests, prioritizing FileVisor, Virtual-Ground-Interpreter, In-Formation-Space, R-CPU, VL-64, vDNA-Lang, SAVCE, and Structural-Vision.
+
+## Status
+
+- Cross-repository first-pass inventory: completed for repository metadata, recent commits, open PRs, and indexed blocker markers.
+- Canonical capability protocol: inspected.
+- Synaptic dispatcher and caller validation path: inspected; live dispatch remains credential-dependent.
+- E-CPU test-substrate repair: committed to PR #280 branch; pending fresh validation.
+- E-CPU runtime/conformance defects: identified, not yet resolved.
+- Full core-system graduation: in progress; no claim is made that all repositories or capabilities are trusted.
