@@ -173,10 +173,47 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
             if "=" not in tok:
                 raise ValueError(f"Line {lineno}: expected key=value token, got {tok!r}.")
             k, v = tok.split("=", 1)
-            kv[k.strip()] = v
+            k = k.strip()
+            if not k:
+                raise ValueError(f"Line {lineno}: empty argument name.")
+            if k in kv:
+                raise ValueError(f"Line {lineno}: duplicate argument {k!r}.")
+            kv[k] = v
+
+        allowed_by_verb = {
+            "init": {"max_local_bytes", "init_dim", "allow_loopback", "allowed_hosts", "max_bytes_per_url"},
+            "ingest": {"url", "text", "base64", "media_type", "etag"},
+            "observe": {"url", "revalidate"},
+            "forage": {"seed", "query", "max_pages", "max_bytes_total", "revalidate_cached"},
+            "query": {"subject", "relation", "object"},
+            "realize": {"subject", "relation", "object"},
+            "vllang": {"uri", "query", "targets"},
+            "snapshot": {"path"},
+            "restore": {"path"},
+            "emit": {"status"},
+        }
+        required_by_verb = {
+            "ingest": {"url"},
+            "observe": {"url"},
+            "forage": {"seed"},
+            "query": {"subject", "relation", "object"},
+            "realize": {"subject", "relation", "object"},
+            "restore": {"path"},
+        }
+        if verb not in allowed_by_verb:
+            raise ValueError(f"Line {lineno}: unknown DSL verb {verb!r}.")
+        unknown = set(kv) - allowed_by_verb[verb]
+        if unknown:
+            raise ValueError(f"Line {lineno}: unknown argument(s) for {verb}: {sorted(unknown)!r}.")
+        missing = required_by_verb.get(verb, set()) - set(kv)
+        if missing:
+            raise ValueError(f"Line {lineno}: missing required argument(s) for {verb}: {sorted(missing)!r}.")
 
         def _b(val: str) -> bool:
-            return val.lower() in ("1", "true", "yes")
+            normalized = val.lower()
+            if normalized not in ("1", "true", "yes", "0", "false", "no"):
+                raise ValueError(f"Line {lineno}: expected boolean value, got {val!r}.")
+            return normalized in ("1", "true", "yes")
 
         if verb == "init":
             op: dict[str, Any] = {"op": "pslm.init"}
@@ -186,19 +223,26 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
                 op["init_dim"] = int(kv["init_dim"])
             if "allow_loopback" in kv:
                 op["allow_loopback"] = _b(kv["allow_loopback"])
+            if "max_bytes_per_url" in kv:
+                op["max_bytes_per_url"] = int(kv["max_bytes_per_url"])
             if "allowed_hosts" in kv:
                 op["allowed_hosts"] = [h.strip() for h in kv["allowed_hosts"].split(",") if h.strip()]
             ops.append(op)
         elif verb == "ingest":
-            ops.append(
-                {
-                    "op": "pslm.ingest_payload",
-                    "url": kv["url"],
-                    "text": kv.get("text", ""),
-                    "media_type": kv.get("media_type", "text/plain"),
-                    "etag": kv.get("etag"),
-                }
-            )
+            if "text" in kv and "base64" in kv:
+                raise ValueError(f"Line {lineno}: ingest accepts either text= or base64=, not both.")
+            op = {
+                "op": "pslm.ingest_payload",
+                "url": kv["url"],
+                "media_type": kv.get("media_type", "text/plain"),
+            }
+            if "text" in kv:
+                op["text"] = kv["text"]
+            if "base64" in kv:
+                op["base64"] = kv["base64"]
+            if "etag" in kv:
+                op["etag"] = kv["etag"]
+            ops.append(op)
         elif verb == "observe":
             ops.append(
                 {
@@ -215,6 +259,8 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
                     "seed_urls": seeds,
                     "target_query": kv.get("query", ""),
                     "max_pages": int(kv.get("max_pages", "8")),
+                    "max_bytes_total": int(kv.get("max_bytes_total", "131072")),
+                    "revalidate_cached": _b(kv.get("revalidate_cached", "true")),
                 }
             )
         elif verb == "query":
@@ -247,10 +293,13 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
             )
         elif verb == "snapshot":
             ops.append({"op": "pslm.snapshot", "path": kv.get("path")})
+        elif verb == "restore":
+            ops.append({"op": "pslm.restore", "path": kv["path"]})
         elif verb == "emit":
-            ops.append({"op": "pslm.emit_receipt", "status": kv.get("status", "OK")})
-        else:
-            raise ValueError(f"Line {lineno}: unknown DSL verb {verb!r}.")
+            status = kv.get("status", "OK").upper()
+            if status not in ("OK", "DEGRADED", "REFUSED"):
+                raise ValueError(f"Line {lineno}: invalid receipt status {status!r}.")
+            ops.append({"op": "pslm.emit_receipt", "status": status})
 
     return {"schema": PSLM_AGENT_PROGRAM_SCHEMA, "ops": ops}
 
@@ -291,6 +340,7 @@ class PSLMAgentExecutor:
         prog_sha = sha256_hex(json.dumps(program, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         results: list[dict[str, Any]] = []
         emitted_receipt: dict[str, Any] | None = None
+        emitted_receipt_index: int | None = None
 
         for idx, spec in enumerate(ops):
             if not isinstance(spec, Mapping) or "op" not in spec:
@@ -299,15 +349,35 @@ class PSLMAgentExecutor:
             out = self._dispatch_op(op_name, spec)
             if op_name == "pslm.emit_receipt":
                 emitted_receipt = out["receipt"]
+                emitted_receipt_index = idx
             results.append({"index": idx, "op": op_name, "output": out})
 
-        if emitted_receipt is None:
-            emitted_receipt = self.pslm.emit_receipt(status="OK")
+        def contains_refusal(value: Any) -> bool:
+            if isinstance(value, Mapping):
+                status_value = value.get("status")
+                if isinstance(status_value, str) and (
+                    status_value.startswith(("REFUSED", "ABORT", "ERROR"))
+                    or status_value in ("FAILED", "FAIL")
+                ):
+                    return True
+                return any(contains_refusal(v) for v in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(contains_refusal(v) for v in value)
+            return False
+
+        degraded = any(contains_refusal(item["output"]) for item in results)
+        result_status = "DEGRADED" if degraded else (
+            str(emitted_receipt.get("status", "OK")) if emitted_receipt is not None else "OK"
+        )
+        if emitted_receipt is None or (degraded and emitted_receipt.get("status") == "OK"):
+            emitted_receipt = self.pslm.emit_receipt(status=result_status)
+            if emitted_receipt_index is not None:
+                results[emitted_receipt_index]["output"] = {"receipt": emitted_receipt}
         verify_pslm_motion_receipt(emitted_receipt)
 
         return {
             "schema": PSLM_AGENT_RESULT_SCHEMA,
-            "status": "OK",
+            "status": result_status,
             "program_sha256": prog_sha,
             "op_count": len(ops),
             "results": results,

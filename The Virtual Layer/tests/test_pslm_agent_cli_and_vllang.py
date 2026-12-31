@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 
+import pytest
+
 from adapters.intelligence.pslm_agent_ir import (
     PSLM_AGENT_PROGRAM_SCHEMA,
     PSLM_AGENT_RESULT_SCHEMA,
@@ -110,6 +112,45 @@ def test_pslm_dsl_compilation_and_execution() -> None:
     assert res["results"][2]["output"]["k3"] == "true"
     assert audit_pslm_motion_receipt(res["pslm_receipt"])["status"] == "PASS"
     assert audit_vllang_execution_receipt(res["vllang_receipt"])["status"] == "PASS"
+
+
+def test_pslm_dsl_rejects_ambiguous_or_unknown_arguments() -> None:
+    with pytest.raises(ValueError, match="duplicate argument"):
+        parse_pslm_dsl("init init_dim=12 init_dim=32")
+    with pytest.raises(ValueError, match="unknown argument"):
+        parse_pslm_dsl("query subject=photon relation=is_a object=boson extra=ignored")
+    with pytest.raises(ValueError, match="expected boolean"):
+        parse_pslm_dsl("init allow_loopback=sometimes")
+
+
+def test_agent_result_degrades_when_live_observation_is_refused() -> None:
+    program = {
+        "schema": PSLM_AGENT_PROGRAM_SCHEMA,
+        "ops": [
+            {"op": "pslm.init", "max_local_bytes": 65_536, "init_dim": 12},
+            {"op": "pslm.observe_url", "url": "http://127.0.0.1:9/blocked"},
+            {"op": "pslm.emit_receipt", "status": "OK"},
+        ],
+    }
+    result = PSLMAgentExecutor().execute_program(program)
+    assert result["status"] == "DEGRADED"
+    assert result["results"][1]["output"]["status"] == "REFUSED_AUTHORITY"
+    assert result["pslm_receipt"]["status"] == "DEGRADED"
+    assert audit_pslm_motion_receipt(result["pslm_receipt"])["status"] == "PASS"
+
+
+def test_pslm_dsl_supports_base64_ingest_and_restore() -> None:
+    encoded = "UGhvdG9uIGlzIGEgYm9zb24u"
+    program = parse_pslm_dsl(
+        "init max_local_bytes=65536 init_dim=12\n"
+        "ingest url=agent://dsl/base64 base64=" + encoded + "\n"
+        "restore path=/tmp/pslm-snapshot.json"
+    )
+    assert program["ops"][1]["base64"] == encoded
+    assert program["ops"][2] == {
+        "op": "pslm.restore",
+        "path": "/tmp/pslm-snapshot.json",
+    }
 
 
 def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:

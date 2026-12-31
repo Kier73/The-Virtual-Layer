@@ -939,7 +939,10 @@ class OpenWebSemanticCompiler:
     def sanitize_html(self, raw_html: str) -> tuple[str, int]:
         """Strip hostile scripts/styles/hidden elements/comments/bidi overrides; return (clean_text, stripped_count)."""
         stripped = 0
-        text, n1 = _SCRIPT_STYLE_RE.subn(" ", raw_html)
+        # Decode character references before sanitization. Otherwise encoded markup
+        # (for example &lt;script&gt;...) is unescaped after the dangerous-tag pass.
+        text = html_lib.unescape(raw_html)
+        text, n1 = _SCRIPT_STYLE_RE.subn(" ", text)
         stripped += n1
         text, n2 = _HTML_COMMENT_RE.subn(" ", text)
         stripped += n2
@@ -947,7 +950,7 @@ class OpenWebSemanticCompiler:
         stripped += n3
         text, n4 = _BIDI_AND_ZW_RE.subn("", text)
         stripped += n4
-        text = unicodedata.normalize("NFC", html_lib.unescape(text))
+        text = unicodedata.normalize("NFC", text)
         return text, stripped
 
     def compile_payload(

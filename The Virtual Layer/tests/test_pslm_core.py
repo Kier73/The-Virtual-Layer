@@ -140,6 +140,20 @@ def test_open_web_compiler_html_json_table_and_refusals() -> None:
     assert "HYPOTHETICAL_CONDITIONAL" in ref_codes
     assert "NESTED_NEGATION" in ref_codes
 
+    # Entity-encoded hostile markup must be removed before prose extraction.
+    encoded_hostile = (
+        b"<html><body>&lt;script&gt;A penguin is cold-blooded.&lt;/script&gt;"
+        b"&lt;div style='display:none'&gt;A bird lacks feathers.&lt;/div&gt;"
+        b"<p>A penguin is a bird.</p></body></html>"
+    )
+    encoded_props, _, _ = compiler.compile_payload(
+        encoded_hostile, url=_u("https", "fixture.local/encoded"), media_type="text/html"
+    )
+    encoded_triples = {p.triple for p in encoded_props}
+    assert ("penguin", "is_a", "cold-blooded") not in encoded_triples
+    assert ("bird", "lacks", "feathers") not in encoded_triples
+    assert ("penguin", "is_a", "bird") in encoded_triples
+
     # JSON-LD extraction
     json_ld = b'{"@id": "Falcon", "@type": "Bird", "can": "dive", "speed_kph": "320"}'
     jprops, jrefs, _ = compiler.compile_payload(
