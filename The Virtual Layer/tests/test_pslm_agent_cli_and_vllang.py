@@ -141,7 +141,7 @@ def test_agent_result_degrades_when_live_observation_is_refused() -> None:
 
 
 def test_stream_vision_keeps_binary_image_bytes_out_of_text_compiler() -> None:
-    image_bytes = b"\\x89PNG\\r\\n\\x1a\\nA penguin is cold-blooded."
+    image_bytes = b"\x89PNG\r\n\x1a\nA penguin is cold-blooded."
     encoded = base64.b64encode(image_bytes).decode("ascii")
     program = {
         "schema": PSLM_AGENT_PROGRAM_SCHEMA,
