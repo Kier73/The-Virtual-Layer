@@ -30,9 +30,18 @@ jobs:
   pslm:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      FILEVISOR_SRC: ${{ github.workspace }}/peer/FileVisor/src
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - name: Check out FileVisor runtime contracts
+        uses: actions/checkout@v4
+        with:
+          repository: Kier73/FileVisor
+          ref: 68ba7f50e3718a092774e600f75bb333b953826d
+          path: peer/FileVisor
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
