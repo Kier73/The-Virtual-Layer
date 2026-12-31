@@ -1,0 +1,52 @@
+name: PSLM focused verification
+
+on:
+  pull_request:
+    paths:
+      - "The Virtual Layer/adapters/intelligence/pslm_*.py"
+      - "The Virtual Layer/tests/test_pslm_*.py"
+      - "The Virtual Layer/python/vl/__main__.py"
+      - "The Virtual Layer/python/vl/bench.py"
+      - "The Virtual Layer/python/vl/daemon.py"
+      - "The Virtual Layer/python/vl/mcp_server.py"
+      - ".github/workflows/pslm-ci.yml"
+  push:
+    branches:
+      - main
+      - "pslm/**"
+    paths:
+      - "The Virtual Layer/adapters/intelligence/pslm_*.py"
+      - "The Virtual Layer/tests/test_pslm_*.py"
+      - "The Virtual Layer/python/vl/__main__.py"
+      - "The Virtual Layer/python/vl/bench.py"
+      - "The Virtual Layer/python/vl/daemon.py"
+      - "The Virtual Layer/python/vl/mcp_server.py"
+      - ".github/workflows/pslm-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  pslm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: "The Virtual Layer/pyproject.toml"
+      - name: Install focused test dependencies
+        working-directory: "The Virtual Layer"
+        run: python -m pip install -e ".[dev,numeric]" cryptography
+      - name: Run PSLM core, runtime, agent, MCP and frontier tests
+        working-directory: "The Virtual Layer"
+        run: >-
+          python -m pytest -q
+          tests/test_pslm_core.py
+          tests/test_pslm_runtime_and_audit.py
+          tests/test_pslm_agent_cli_and_vllang.py
+          tests/test_pslm_mcp_daemon_and_frontiers.py
