@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import json
 import os
 from pathlib import Path
@@ -137,6 +138,31 @@ def test_agent_result_degrades_when_live_observation_is_refused() -> None:
     assert result["results"][1]["output"]["status"] == "REFUSED_AUTHORITY"
     assert result["pslm_receipt"]["status"] == "DEGRADED"
     assert audit_pslm_motion_receipt(result["pslm_receipt"])["status"] == "PASS"
+
+
+def test_stream_vision_keeps_binary_image_bytes_out_of_text_compiler() -> None:
+    image_bytes = b"\x89PNG\r\n\x1a\nA penguin is cold-blooded."
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    program = {
+        "schema": PSLM_AGENT_PROGRAM_SCHEMA,
+        "ops": [
+            {"op": "pslm.init", "max_local_bytes": 4096, "init_dim": 12},
+            {
+                "op": "pslm.stream_vision",
+                "chunks_base64": [encoded],
+                "media_type": "image/png",
+                "dimension": 8,
+                "window_size": 16,
+                "max_local_bytes": 4096,
+            },
+        ],
+    }
+    executor = PSLMAgentExecutor()
+    result = executor.execute_program(program)
+    vision = result["results"][1]["output"]
+    assert vision["compiled_axioms"] == 0
+    assert vision["windows_skipped_unmapped"] == 1
+    assert ("penguin", "is_a", "cold-blooded") not in executor.pslm.horn.axioms
 
 
 def test_pslm_dsl_supports_base64_ingest_and_restore() -> None:

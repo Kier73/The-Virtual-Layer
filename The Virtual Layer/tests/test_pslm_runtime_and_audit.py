@@ -173,7 +173,7 @@ def test_streaming_vision_bridge_novelty_gating_and_capsule() -> None:
         b"Photon is a boson. Boson carries force. " * 6,
         b"Mitochondria produces ATP. Neuron is a cell. " * 6,
     ]
-    res = sv.ingest_stream_chunks(chunks)
+    res = sv.ingest_stream_chunks(chunks, media_type="text/plain")
     assert res["windows_total"] == 3
     assert res["windows_compiled"] >= 1
     assert res["resident_bytes"] <= res["max_local_bytes"]
@@ -212,7 +212,7 @@ def test_pslm_capsule_codec_round_trip() -> None:
         etag='"v1"',
     )
     sv = StreamingVisionPSLMBridge(pslm, dimension=16, window_size=64, max_local_bytes=16_384)
-    sv.ingest_stream_chunks([b"Quark forms hadron. " * 6])
+    sv.ingest_stream_chunks([b"Quark forms hadron. " * 6], media_type="text/plain")
     obs_cap = sv.export_observer_capsule(capsule_id="pslm-cap-rt-v1")
 
     snap = PSLMCapsuleCodec.export_snapshot(pslm, observer_capsule=obs_cap)
