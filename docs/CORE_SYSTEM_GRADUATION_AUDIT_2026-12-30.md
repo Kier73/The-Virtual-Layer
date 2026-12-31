@@ -82,3 +82,36 @@ A component may be promoted from experimental to trusted only when all of the fo
 - E-CPU test-substrate repair: committed to PR #280 branch; pending fresh validation.
 - E-CPU runtime/conformance defects: identified, not yet resolved.
 - Full core-system graduation: in progress; no claim is made that all repositories or capabilities are trusted.
+
+
+## 2026-12-31 continuation — evidence-backed repairs and new boundary finding
+
+### E-CPU PR #280 follow-up
+
+The pinned peer checkout and optional Torch classification changes triggered a fresh workflow cycle. The dedicated HFG-001 pinned-description workflow passed. The dedicated HFG-002 run initially exposed a test/API mismatch: `NavigableComputationDAG.is_complete` is a boolean property, while one test called it as a method. The test was corrected to use the property. The next HFG-002 run's pinned regression and structural checks passed. The separate verify matrix remains in progress and must be checked before PR merge.
+
+The Scheduler/HeadlessOS state-relation workflow still fails its public-surface documentation gate. After changing the gate to inspect the declared package exports rather than every private helper in every source module, it now reports 57 undocumented public members on exported classes (for example, `OperationTimingProbe.start`, `GroundBinding.read_resource`, and `NavigationPlan.direct`). This is not a runtime failure and should not be hidden by relaxing the test further. It is a real documentation backlog: document the public methods/properties or explicitly narrow the exported API with compatibility review. The API documentation PR #279 is still draft; reconcile it with this inventory before marking it ready.
+
+The synaptic capability-update workflow on PR #280 passed. This validates the caller/reusable-workflow contract for the pull-request validation path; it does not prove authenticated push dispatch without the configured secret.
+
+### In-Formation-Space contract-adapter correction
+
+A new correctness issue was found in `ifs_verify/capability_contract_adapter.py`: when a JSON-object contract lacked a schema ID, the adapter assigned every such contract the same generic `vl.json-object.v1` identifier. Even though this was intended as a conservative dialect bridge, it could make unrelated JSON contracts appear schema-compatible when their field shapes happened to overlap.
+
+PR #498 replaces that generic identifier with `vl.derived-json-object.v1:<sha256-of-exact-source-contract>`. Explicit producer schema IDs remain unchanged. This is intentionally conservative: exact identical undeclared contract structures can still match; distinct undeclared structures cannot accidentally share a generic schema identity. A new regression test asserts that unrelated undeclared contracts produce different derived IDs. The source envelope and its 15-key contract remain untouched; the derived adapter view is separate.
+
+PR #498 is open and its Synaptic Bus validation is running. It must pass before merge. No capability edge or trust state is promoted by this change.
+
+### Evidence boundary reinforced
+
+The latest hourly exchange ledger still correctly classifies static handoff candidates as unverified. It includes a promising Agent-Improv → VLD-Genomic-Algebra model-information handoff and a TEMP → Intelligent-Emulation Boolean-ANF handoff, but static schema/signature/workflow observations do not establish payload identity, semantic compatibility, or second-consumer replay. The ANF receipt is content-addressed and independently executed within its finite held-out scope, but its runner remains unattested and its fixture is synthetic. Keep these as high-priority integration candidates, not trusted general capabilities.
+
+### Updated status
+
+- E-CPU peer-source test substrate: repaired on PR #280; dedicated HFG-001 passes.
+- E-CPU HFG-002 property/method test mismatch: repaired; next dedicated HFG-002 pinned regression run passed.
+- E-CPU public member documentation: 57 concrete gaps remain; not waived.
+- E-CPU full verify matrix: pending/in progress at this checkpoint.
+- E-CPU synaptic caller validation: passed.
+- IFS inferred schema collision: repaired on PR #498; validation pending.
+- Cross-repository handoff trust: still gated on real payload flow, exact revision/digest binding, independent consumer replay, and scoped claims.
