@@ -5851,6 +5851,105 @@ def audit_handwritten_ai_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_PSLM_MOTION_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "axiom_bytes",
+    "axiom_count_admitted",
+    "axiom_count_blocked_poison",
+    "axiom_count_in",
+    "axiom_count_pruned_mdl",
+    "conditional_304_hits",
+    "crawl_pages_blocked",
+    "crawl_pages_fetched",
+    "drift_rejections",
+    "entailed_prop_count",
+    "external_bytes_fetched",
+    "hallucination_ppm",
+    "injection_sanitized_count",
+    "manifold_bytes",
+    "manifold_dim",
+    "max_local_bytes",
+    "mdl_ratio_ppm",
+    "peak_resident_bytes",
+    "prev_receipt_sha256",
+    "receipt_digest",
+    "receipt_version",
+    "schema",
+    "seq",
+    "ssrf_blocks",
+    "status",
+    "total_state_bytes",
+})
+
+
+def audit_pslm_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    r"""Verify canonical zero-float In-Motion PSLM receipt (`vl.pslm-motion.v1`)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("PslmMotionReceipt must be a JSON object.")
+    if set(bundle.keys()) != _PSLM_MOTION_REQUIRED_KEYS:
+        raise AuditError("PslmMotionReceipt key set mismatch.")
+    if bundle["schema"] != "vl.pslm-motion.v1":
+        raise AuditError("PslmMotionReceipt schema must be vl.pslm-motion.v1.")
+    for k, v in bundle.items():
+        if isinstance(v, (float, bool)):
+            raise AuditError(f"PslmMotionReceipt forbidden float/bool in {k!r}.")
+
+    def _req_i(key: str, lo: int = 0, hi: int = MAX_SAFE_INTEGER) -> int:
+        val = bundle[key]
+        if type(val) is not int or val < lo or val > hi:
+            raise AuditError(f"PslmMotionReceipt invalid integer {key!r}: {val!r}.")
+        return val
+
+    rv = _req_i("receipt_version", 1, 1)
+    seq = _req_i("seq", 1)
+    status = bundle["status"]
+    if type(status) is not str or status not in ("OK", "DEGRADED", "REFUSED"):
+        raise AuditError(f"PslmMotionReceipt invalid status {status!r}.")
+
+    _req_i("axiom_count_in", 0)
+    ax_adm = _req_i("axiom_count_admitted", 0)
+    _req_i("axiom_count_blocked_poison", 0)
+    _req_i("axiom_count_pruned_mdl", 0)
+    ent = _req_i("entailed_prop_count", 0)
+    ax_b = _req_i("axiom_bytes", 0)
+    _req_i("manifold_dim", 1)
+    man_b = _req_i("manifold_bytes", 0)
+    tot_b = _req_i("total_state_bytes", 0)
+    _req_i("mdl_ratio_ppm", 0)
+    _req_i("external_bytes_fetched", 0)
+    _req_i("crawl_pages_fetched", 0)
+    _req_i("crawl_pages_blocked", 0)
+    _req_i("conditional_304_hits", 0)
+    _req_i("ssrf_blocks", 0)
+    _req_i("drift_rejections", 0)
+    _req_i("injection_sanitized_count", 0)
+    peak_b = _req_i("peak_resident_bytes", 0)
+    max_b = _req_i("max_local_bytes", 1)
+    hall_ppm = _req_i("hallucination_ppm", 0, 1_000_000)
+    _require_sha256_hex(bundle["prev_receipt_sha256"], "prev_receipt_sha256")
+
+    if tot_b != ax_b + man_b:
+        raise AuditError("PslmMotionReceipt total_state_bytes != axiom_bytes + manifold_bytes.")
+    if status == "OK" and peak_b > max_b:
+        raise AuditError("PslmMotionReceipt OK status violates peak_resident_bytes <= max_local_bytes.")
+    if status == "OK" and hall_ppm != 0:
+        raise AuditError("PslmMotionReceipt OK status requires hallucination_ppm == 0.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.pslm-motion.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("PslmMotionReceipt receipt_digest mismatch.")
+    return {
+        "axiom_count_admitted": ax_adm,
+        "entailed_prop_count": ent,
+        "receipt_digest": exp_rdg,
+        "receipt_version": rv,
+        "seq": seq,
+        "status": "PASS",
+        "verdict": status,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -7809,6 +7908,51 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.handwritten-ai.v1 unexpectedly accepted!")
 
+    # In-Motion PSLM selftest (`vl.pslm-motion.v1`)
+    pslm_body: dict[str, Any] = {
+        "axiom_bytes": 1000,
+        "axiom_count_admitted": 42,
+        "axiom_count_blocked_poison": 2,
+        "axiom_count_in": 49,
+        "axiom_count_pruned_mdl": 5,
+        "conditional_304_hits": 1,
+        "crawl_pages_blocked": 1,
+        "crawl_pages_fetched": 3,
+        "drift_rejections": 1,
+        "entailed_prop_count": 88,
+        "external_bytes_fetched": 4096,
+        "hallucination_ppm": 0,
+        "injection_sanitized_count": 1,
+        "manifold_bytes": 912,
+        "manifold_dim": 12,
+        "max_local_bytes": 65536,
+        "mdl_ratio_ppm": 244140,
+        "peak_resident_bytes": 1912,
+        "prev_receipt_sha256": zero64,
+        "receipt_version": 1,
+        "schema": "vl.pslm-motion.v1",
+        "seq": 1,
+        "ssrf_blocks": 1,
+        "status": "OK",
+        "total_state_bytes": 1912,
+    }
+    pslm_ok = {**pslm_body, "receipt_digest": domain_digest("vl.pslm-motion.v1", pslm_body)}
+    assert audit_pslm_motion_receipt(pslm_ok)["status"] == "PASS"
+    stage30_checks += 1
+    for bad_pb in (
+        {**pslm_body, "total_state_bytes": 1913},
+        {**pslm_body, "peak_resident_bytes": 70000},
+        {**pslm_body, "hallucination_ppm": 1},
+        {**pslm_body, "manifold_dim": 0},
+    ):
+        bad_p = {**bad_pb, "receipt_digest": domain_digest("vl.pslm-motion.v1", bad_pb)}
+        try:
+            audit_pslm_motion_receipt(bad_p)
+        except AuditError:
+            stage30_checks += 1
+        else:
+            raise AuditError("Forged vl.pslm-motion.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -7869,6 +8013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.epistemic-physics.v1",
             "vl.rup-certificate.v1",
             "vl.handwritten-ai.v1",
+            "vl.pslm-motion.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -7961,6 +8106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_rup_certificate_receipt(bundle)
         elif schema == "vl.handwritten-ai.v1":
             res = audit_handwritten_ai_receipt(bundle)
+        elif schema == "vl.pslm-motion.v1":
+            res = audit_pslm_motion_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

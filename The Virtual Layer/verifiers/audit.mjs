@@ -2963,6 +2963,56 @@ export function runSelftest(vectorsPath = null) {
     stage30Checks++;
   }
 
+  // In-Motion PSLM selftest (`vl.pslm-motion.v1`)
+  const pslmBody = {
+    axiom_bytes: 1000,
+    axiom_count_admitted: 42,
+    axiom_count_blocked_poison: 2,
+    axiom_count_in: 49,
+    axiom_count_pruned_mdl: 5,
+    conditional_304_hits: 1,
+    crawl_pages_blocked: 1,
+    crawl_pages_fetched: 3,
+    drift_rejections: 1,
+    entailed_prop_count: 88,
+    external_bytes_fetched: 4096,
+    hallucination_ppm: 0,
+    injection_sanitized_count: 1,
+    manifold_bytes: 912,
+    manifold_dim: 12,
+    max_local_bytes: 65536,
+    mdl_ratio_ppm: 244140,
+    peak_resident_bytes: 1912,
+    prev_receipt_sha256: "0".repeat(64),
+    receipt_version: 1,
+    schema: "vl.pslm-motion.v1",
+    seq: 1,
+    ssrf_blocks: 1,
+    status: "OK",
+    total_state_bytes: 1912,
+  };
+  const pslmOk = { ...pslmBody, receipt_digest: domainDigest("vl.pslm-motion.v1", pslmBody) };
+  if (auditPslmMotionReceipt(pslmOk).status !== "PASS") {
+    throw new AuditError("Valid vl.pslm-motion.v1 failed selftest");
+  }
+  stage30Checks++;
+  for (const badPb of [
+    { ...pslmBody, total_state_bytes: 1913 },
+    { ...pslmBody, peak_resident_bytes: 70000 },
+    { ...pslmBody, hallucination_ppm: 1 },
+    { ...pslmBody, manifold_dim: 0 },
+  ]) {
+    const badP = { ...badPb, receipt_digest: domainDigest("vl.pslm-motion.v1", badPb) };
+    let rejected = false;
+    try {
+      auditPslmMotionReceipt(badP);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.pslm-motion.v1 unexpectedly accepted");
+    stage30Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -8651,6 +8701,110 @@ export function auditHandwrittenAiReceipt(bundle) {
   };
 }
 
+export function auditPslmMotionReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("PslmMotionReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "axiom_bytes",
+    "axiom_count_admitted",
+    "axiom_count_blocked_poison",
+    "axiom_count_in",
+    "axiom_count_pruned_mdl",
+    "conditional_304_hits",
+    "crawl_pages_blocked",
+    "crawl_pages_fetched",
+    "drift_rejections",
+    "entailed_prop_count",
+    "external_bytes_fetched",
+    "hallucination_ppm",
+    "injection_sanitized_count",
+    "manifold_bytes",
+    "manifold_dim",
+    "max_local_bytes",
+    "mdl_ratio_ppm",
+    "peak_resident_bytes",
+    "prev_receipt_sha256",
+    "receipt_digest",
+    "receipt_version",
+    "schema",
+    "seq",
+    "ssrf_blocks",
+    "status",
+    "total_state_bytes",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("PslmMotionReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.pslm-motion.v1") {
+    throw new AuditError("PslmMotionReceipt schema must be vl.pslm-motion.v1");
+  }
+  for (const [k, v] of Object.entries(bundle)) {
+    if (typeof v === "boolean" || (typeof v === "number" && !Number.isSafeInteger(v))) {
+      throw new AuditError(`PslmMotionReceipt forbidden float/bool in ${k}`);
+    }
+  }
+  const reqInt = (key, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    const val = bundle[key];
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`PslmMotionReceipt invalid integer ${key}`);
+    }
+    return val;
+  };
+  const rv = reqInt("receipt_version", 1, 1);
+  const seq = reqInt("seq", 1);
+  const status = bundle.status;
+  if (status !== "OK" && status !== "DEGRADED" && status !== "REFUSED") {
+    throw new AuditError(`PslmMotionReceipt invalid status ${status}`);
+  }
+  reqInt("axiom_count_in", 0);
+  const axAdm = reqInt("axiom_count_admitted", 0);
+  reqInt("axiom_count_blocked_poison", 0);
+  reqInt("axiom_count_pruned_mdl", 0);
+  const ent = reqInt("entailed_prop_count", 0);
+  const axB = reqInt("axiom_bytes", 0);
+  reqInt("manifold_dim", 1);
+  const manB = reqInt("manifold_bytes", 0);
+  const totB = reqInt("total_state_bytes", 0);
+  reqInt("mdl_ratio_ppm", 0);
+  reqInt("external_bytes_fetched", 0);
+  reqInt("crawl_pages_fetched", 0);
+  reqInt("crawl_pages_blocked", 0);
+  reqInt("conditional_304_hits", 0);
+  reqInt("ssrf_blocks", 0);
+  reqInt("drift_rejections", 0);
+  reqInt("injection_sanitized_count", 0);
+  const peakB = reqInt("peak_resident_bytes", 0);
+  const maxB = reqInt("max_local_bytes", 1);
+  const hallPpm = reqInt("hallucination_ppm", 0, 1000000);
+  requireSha256HexJs(bundle.prev_receipt_sha256, "prev_receipt_sha256");
+  if (totB !== axB + manB) {
+    throw new AuditError("PslmMotionReceipt total_state_bytes != axiom_bytes + manifold_bytes");
+  }
+  if (status === "OK" && peakB > maxB) {
+    throw new AuditError("PslmMotionReceipt OK status violates peak_resident_bytes <= max_local_bytes");
+  }
+  if (status === "OK" && hallPpm !== 0) {
+    throw new AuditError("PslmMotionReceipt OK status requires hallucination_ppm == 0");
+  }
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.pslm-motion.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("PslmMotionReceipt receipt_digest mismatch");
+  }
+  return {
+    axiom_count_admitted: axAdm,
+    entailed_prop_count: ent,
+    receipt_digest: expRdg,
+    receipt_version: rv,
+    seq,
+    status: "PASS",
+    verdict: status,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -8731,6 +8885,8 @@ export function auditAnyBundle(bundle) {
       return auditRupCertificateReceipt(bundle);
     case "vl.handwritten-ai.v1":
       return auditHandwrittenAiReceipt(bundle);
+    case "vl.pslm-motion.v1":
+      return auditPslmMotionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -8777,7 +8933,8 @@ if (isMain) {
         bundle.schema === "vl.polyphonic-bridge.v1" ||
         bundle.schema === "vl.epistemic-physics.v1" ||
         bundle.schema === "vl.rup-certificate.v1" ||
-        bundle.schema === "vl.handwritten-ai.v1")
+        bundle.schema === "vl.handwritten-ai.v1" ||
+        bundle.schema === "vl.pslm-motion.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

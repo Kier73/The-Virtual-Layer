@@ -442,6 +442,70 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "inputSchema": {"properties": {}, "type": "object"},
         "name": "polyphonic_negotiate",
     },
+    {
+        "description": "Return the canonical machine-readable PSLM Agent-IR schema (vl.pslm-agent-schema.v1).",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "pslm_schema",
+    },
+    {
+        "description": "Execute a deterministic PSLM Agent-IR program (ops array or .vl-pslm DSL) under bounded RAM and zero-float receipts.",
+        "inputSchema": {
+            "properties": {
+                "dsl": {"type": "string"},
+                "max_local_bytes": {"default": 16384, "type": "integer"},
+                "offline_documents": {"type": "object"},
+                "ops": {"type": "array"},
+            },
+            "type": "object",
+        },
+        "name": "pslm_exec",
+    },
+    {
+        "description": "Run bounded epistemic internet foraging with InMotionPSLM and emit a verified vl.pslm-motion.v1 receipt.",
+        "inputSchema": {
+            "properties": {
+                "max_bytes_total": {"default": 131072, "type": "integer"},
+                "max_local_bytes": {"default": 16384, "type": "integer"},
+                "max_pages": {"default": 8, "type": "integer"},
+                "offline_documents": {"type": "object"},
+                "seed_urls": {"items": {"type": "string"}, "type": "array"},
+                "target_query": {"default": "", "type": "string"},
+            },
+            "required": ["seed_urls"],
+            "type": "object",
+        },
+        "name": "pslm_forage",
+    },
+    {
+        "description": "Evaluate a K3 truth query and provenance-grounded realization against optional seed payloads.",
+        "inputSchema": {
+            "properties": {
+                "ingest": {"type": "array"},
+                "max_local_bytes": {"default": 16384, "type": "integer"},
+                "object": {"type": "string"},
+                "offline_documents": {"type": "object"},
+                "relation": {"type": "string"},
+                "subject": {"type": "string"},
+            },
+            "required": ["subject", "relation", "object"],
+            "type": "object",
+        },
+        "name": "pslm_query",
+    },
+    {
+        "description": "Run the deterministic vl.pslm-motion.v1 benchmark and return its verified zero-float receipt.",
+        "inputSchema": {"properties": {}, "type": "object"},
+        "name": "pslm_bench",
+    },
+    {
+        "description": "Independently audit a vl.pslm-motion.v1 receipt bundle (zero-float, digest, RAM, hallucination_ppm==0).",
+        "inputSchema": {
+            "properties": {"receipt": {"type": "object"}},
+            "required": ["receipt"],
+            "type": "object",
+        },
+        "name": "pslm_audit",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -462,6 +526,12 @@ MCP_RESOURCES: tuple[dict[str, Any], ...] = (
         "mimeType": "application/json",
         "name": "VL VI Agents & Consensus",
         "uri": "vl://vi/agents",
+    },
+    {
+        "description": "Machine-readable PSLM Agent-IR schema, opcodes, and DSL specification.",
+        "mimeType": "application/json",
+        "name": "VL PSLM Agent Schema",
+        "uri": "vl://pslm/schema",
     },
 )
 
@@ -524,6 +594,21 @@ class VLMcpServer:
             return self.backend.session_checkpoint(args)
         if name == "vl_vllang_run":
             return self.backend.run_vllang(args)
+        if name == "pslm_schema":
+            return self.backend.pslm_schema()
+        if name == "pslm_exec":
+            return self.backend.pslm_exec(args)
+        if name == "pslm_forage":
+            return self.backend.pslm_forage(args)
+        if name == "pslm_query":
+            return self.backend.pslm_query(args)
+        if name == "pslm_bench":
+            return self.backend.pslm_bench()
+        if name == "pslm_audit":
+            receipt = args.get("receipt")
+            if not isinstance(receipt, Mapping):
+                raise VLRouterError("pslm_audit requires object argument 'receipt'.")
+            return self.backend.audit_bundle(receipt)
         if name in (
             "vl_atlas_verify",
             "compose_wave",
@@ -618,6 +703,8 @@ class VLMcpServer:
             return self.backend.list_grounds()
         if uri == "vl://vi/agents":
             return self.backend.list_vi_agents()
+        if uri == "vl://pslm/schema":
+            return self.backend.pslm_schema()
         raise KeyError(f"Unknown MCP resource URI {uri!r}.")
 
     def handle_message(self, msg: Mapping[str, Any]) -> dict[str, Any] | None:

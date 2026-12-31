@@ -646,6 +646,13 @@ def _bench_internet_vi_mrr() -> dict[str, Any]:
     }
 
 
+def _bench_pslm_motion() -> dict[str, Any]:
+    _ensure_workspace_root()
+    from adapters.intelligence.pslm_runtime import run_pslm_motion_benchmark
+
+    return run_pslm_motion_benchmark()
+
+
 def run_benchmark_suite(
     *,
     scorecard_id: str | None = None,
@@ -662,6 +669,7 @@ def run_benchmark_suite(
     bqp_res = _bench_bqp_circuits()
     wan_res = _bench_wan_relay()
     ivi_res = _bench_internet_vi_mrr()
+    pslm_res = _bench_pslm_motion()
 
     all_passed = bool(
         vlkc_res["bit_identical"]
@@ -671,6 +679,7 @@ def run_benchmark_suite(
         and bqp_res["bqp8_ok"]
         and wan_res["ok"]
         and ivi_res["ok"]
+        and pslm_res["ok"]
     )
     plat = f"{sys.platform}-{platform.machine() or 'unknown'}".lower()
     sc_id = scorecard_id or f"vl-bench-{plat}"
@@ -697,6 +706,7 @@ def run_benchmark_suite(
             "fwht": fwht_res,
             "internet_vi": ivi_res,
             "php21": php_res,
+            "pslm_motion": pslm_res,
             "total_elapsed_ms": round((time.perf_counter() - t_total) * 1000.0, 2),
             "vlkc": vlkc_res,
             "wan_relay": wan_res,
@@ -737,6 +747,11 @@ def format_scorecard_markdown(
         f"| All Checks Passed | `{scorecard['all_checks_passed']}` |",
         f"| Canonical Receipt Digest | `{scorecard['receipt_digest']}` |",
     ]
+    if details and "pslm_motion" in details:
+        pm = details["pslm_motion"]
+        lines.append(
+            f"| In-Motion `PSLM` Axioms / Entailed / Runtime | `{pm['axiom_count_admitted']} / {pm['entailed_prop_count']} / {pm['elapsed_ms']} ms` |"
+        )
     if details and "total_elapsed_ms" in details:
         lines.append(f"| Total Harness Runtime | `{details['total_elapsed_ms']} ms` |")
     lines.append("")
@@ -746,6 +761,7 @@ def format_scorecard_markdown(
 __all__ = [
     "BENCHMARK_SCORECARD_REQUIRED_KEYS",
     "BENCHMARK_SCORECARD_SCHEMA",
+    "_bench_pslm_motion",
     "build_benchmark_scorecard",
     "format_scorecard_markdown",
     "run_benchmark_suite",

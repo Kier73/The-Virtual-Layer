@@ -365,6 +365,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_chat.add_argument("--limit", type=int, default=20, help="Maximum history turns to show.")
     p_chat.add_argument("--interactive", action="store_true", help="Run an interactive post-bootstrap NL REPL.")
 
+    p_pslm = sub.add_parser(
+        "pslm",
+        help="Machine-readable In-Motion PSLM agent interface (schema|exec|forage|query|bench|audit).",
+    )
+    p_pslm.add_argument("action", choices=("schema", "exec", "forage", "query", "bench", "audit"))
+    p_pslm.add_argument("--program", type=str, default=None, help="Path to vl.pslm-agent-program.v1 JSON file (or '-' for stdin).")
+    p_pslm.add_argument("--dsl", type=str, default=None, help="Path to .vl-pslm DSL file (or '-' for stdin).")
+    p_pslm.add_argument("--seed", action="append", default=[], help="Seed URL for forage (repeatable).")
+    p_pslm.add_argument("--allow-host", action="append", default=[], help="Allowlisted host for live foraging (repeatable).")
+    p_pslm.add_argument("--allow-loopback", action="store_true", help="Permit loopback HTTP observation.")
+    p_pslm.add_argument("--query", type=str, default="", help="Target epistemic foraging query.")
+    p_pslm.add_argument("--max-pages", type=int, default=8, help="Maximum pages to fetch during foraging.")
+    p_pslm.add_argument("--max-local-bytes", type=int, default=65_536, help="Bounded RAM cap in bytes.")
+    p_pslm.add_argument("--snapshot", type=str, default=None, help="Snapshot JSON path for query restore.")
+    p_pslm.add_argument("--snapshot-out", type=str, default=None, help="Output path to save verified snapshot JSON.")
+    p_pslm.add_argument("--triple", type=str, default=None, help="Comma-separated 'subject,relation,object' triple for query.")
+    p_pslm.add_argument("--receipt", type=str, default=None, help="Path to vl.pslm-motion.v1 receipt JSON for audit.")
+
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
 
@@ -1300,6 +1318,85 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             _print_json({"error": str(exc), "error_type": type(exc).__name__, "status": "FAIL"})
             print(f"vl chat failed: {exc}", file=sys.stderr)
+            return 1
+
+    if cmd == "pslm":
+        _ensure_workspace_root()
+        from adapters.intelligence.pslm_agent_ir import (
+            PSLM_AGENT_PROGRAM_SCHEMA,
+            PSLMAgentExecutor,
+            get_pslm_agent_schema,
+        )
+        from adapters.intelligence.pslm_runtime import run_pslm_motion_benchmark
+        from verifiers.audit import audit_pslm_motion_receipt
+
+        try:
+            act = str(ns.action)
+            if act == "schema":
+                _print_json(get_pslm_agent_schema())
+                return 0
+            if act == "bench":
+                _print_json(run_pslm_motion_benchmark())
+                return 0
+            if act == "audit":
+                if not ns.receipt:
+                    raise ValueError("--receipt is required for 'vl pslm audit'.")
+                raw_rcpt = json.loads(Path(ns.receipt).read_text(encoding="utf-8"))
+                _print_json(audit_pslm_motion_receipt(raw_rcpt))
+                return 0
+            if act == "exec":
+                ex = PSLMAgentExecutor()
+                if ns.program:
+                    raw_txt = sys.stdin.read() if ns.program == "-" else Path(ns.program).read_text(encoding="utf-8")
+                    _print_json(ex.execute_program(json.loads(raw_txt)))
+                    return 0
+                if ns.dsl:
+                    raw_txt = sys.stdin.read() if ns.dsl == "-" else Path(ns.dsl).read_text(encoding="utf-8")
+                    _print_json(ex.execute_dsl(raw_txt))
+                    return 0
+                raise ValueError("Provide --program <json|-> or --dsl <file|-> for 'vl pslm exec'.")
+            if act == "forage":
+                if not ns.seed:
+                    raise ValueError("Provide at least one --seed URL for 'vl pslm forage'.")
+                ops: list[dict[str, Any]] = [
+                    {
+                        "op": "pslm.init",
+                        "max_local_bytes": int(ns.max_local_bytes),
+                        "allow_loopback": bool(ns.allow_loopback),
+                        "allowed_hosts": list(ns.allow_host) if ns.allow_host else None,
+                    },
+                    {
+                        "op": "pslm.forage",
+                        "seed_urls": list(ns.seed),
+                        "target_query": str(ns.query),
+                        "max_pages": int(ns.max_pages),
+                    },
+                ]
+                if ns.snapshot_out:
+                    ops.append({"op": "pslm.snapshot", "path": str(ns.snapshot_out)})
+                ops.append({"op": "pslm.emit_receipt", "status": "OK"})
+                _print_json(PSLMAgentExecutor().execute_program({"schema": PSLM_AGENT_PROGRAM_SCHEMA, "ops": ops}))
+                return 0
+            if act == "query":
+                if not ns.snapshot or not ns.triple:
+                    raise ValueError("Provide both --snapshot <path> and --triple 's,r,o' for 'vl pslm query'.")
+                parts = [p.strip() for p in str(ns.triple).split(",")]
+                if len(parts) != 3:
+                    raise ValueError("--triple must have exactly 3 comma-separated fields: subject,relation,object.")
+                prog = {
+                    "schema": PSLM_AGENT_PROGRAM_SCHEMA,
+                    "ops": [
+                        {"op": "pslm.restore", "path": str(ns.snapshot)},
+                        {"op": "pslm.query_k3", "subject": parts[0], "relation": parts[1], "object": parts[2]},
+                        {"op": "pslm.realize", "subject": parts[0], "relation": parts[1], "object": parts[2]},
+                        {"op": "pslm.emit_receipt", "status": "OK"},
+                    ],
+                }
+                _print_json(PSLMAgentExecutor().execute_program(prog))
+                return 0
+            raise ValueError(f"Unsupported pslm action {act!r}.")
+        except Exception as exc:  # noqa: BLE001
+            _print_json({"error": str(exc), "error_type": type(exc).__name__, "status": "FAIL"})
             return 1
 
     return 2

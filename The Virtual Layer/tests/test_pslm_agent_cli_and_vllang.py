@@ -1,0 +1,187 @@
+"""Tests for machine-readable PSLM JSON-IR, .vl-pslm DSL, VL-Lang bridge, and `vl pslm` CLI."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+from adapters.intelligence.pslm_agent_ir import (
+    PSLM_AGENT_PROGRAM_SCHEMA,
+    PSLM_AGENT_RESULT_SCHEMA,
+    PSLMAgentExecutor,
+    get_pslm_agent_schema,
+    parse_pslm_dsl,
+)
+from verifiers.audit import audit_pslm_motion_receipt, audit_vllang_execution_receipt
+
+
+def _u(scheme: str, rest: str) -> str:
+    return f"{scheme}://{rest}"
+
+
+def _run_vl_cli(args: list[str]) -> tuple[int, dict[str, object]]:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{repo_root / 'python'}{os.pathsep}{repo_root}"
+    proc = subprocess.run(
+        [sys.executable, "-m", "vl", *args],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    parsed = json.loads(proc.stdout)
+    return proc.returncode, parsed
+
+
+def test_agent_json_ir_and_vllang_bridge(tmp_path: Path) -> None:
+    snap_path = tmp_path / "agent_snap.json"
+    program = {
+        "schema": PSLM_AGENT_PROGRAM_SCHEMA,
+        "ops": [
+            {"op": "pslm.init", "max_local_bytes": 65_536, "init_dim": 12},
+            {
+                "op": "pslm.ingest_payload",
+                "url": "agent://corpus/physics",
+                "text": "Photon is a boson. Boson carries force.",
+                "media_type": "text/plain",
+                "etag": '"v1"',
+            },
+            {
+                "op": "pslm.stream_vision",
+                "chunks": ["Quark forms hadron. " * 6],
+                "export_capsule": True,
+            },
+            {
+                "op": "pslm.causal_reduce",
+                "segments": [[1, "AXIOM Neutron is a hadron."], [0, "AXIOM Proton is a hadron."]],
+            },
+            {"op": "pslm.query_k3", "subject": "photon", "relation": "is_a", "object": "boson"},
+            {"op": "pslm.realize", "subject": "photon", "relation": "is_a", "object": "boson"},
+            {"op": "pslm.realize", "subject": "unicorn", "relation": "is_a", "object": "boson"},
+            {"op": "pslm.foraging_plan", "subject": "unicorn", "relation": "is_a", "object": "boson"},
+            {"op": "pslm.snapshot", "path": str(snap_path)},
+            {"op": "pslm.vllang_bridge", "uri": "pslm://agent/state", "query": "photon_boson", "targets": ["vlkc", "wasm"]},
+            {"op": "pslm.emit_receipt", "status": "OK"},
+        ],
+    }
+
+    res = PSLMAgentExecutor().execute_program(program)
+    assert res["schema"] == PSLM_AGENT_RESULT_SCHEMA
+    assert res["status"] == "OK"
+    assert res["op_count"] == len(program["ops"])
+    assert snap_path.is_file()
+
+    # Both canonical zero-float receipts pass standalone VL-E auditors
+    assert audit_pslm_motion_receipt(res["pslm_receipt"])["status"] == "PASS"
+    assert res["vllang_receipt"] is not None
+    assert audit_vllang_execution_receipt(res["vllang_receipt"])["status"] == "PASS"
+
+    # Check K3 query, grounded realization, and abstention
+    by_op = [r["output"] for r in res["results"]]
+    assert by_op[4]["k3"] == "true"
+    assert by_op[5]["abstained"] is False
+    assert by_op[6]["k3"] == "unknown"
+    assert by_op[6]["abstained"] is True
+    assert len(by_op[7]["subgoals"]) >= 1
+
+
+def test_pslm_dsl_compilation_and_execution() -> None:
+    dsl = """
+    # Agent-readable DSL program
+    init max_local_bytes=65536 init_dim=12
+    ingest url=agent://dsl/bio media_type=text/plain text="Mitochondria produces ATP. Neuron is a cell."
+    query subject=neuron relation=is_a object=cell
+    realize subject=neuron relation=is_a object=cell
+    vllang uri=pslm://dsl/state query=neuron_cell targets=vlkc,wasm
+    emit status=OK
+    """
+    prog = parse_pslm_dsl(dsl)
+    assert prog["schema"] == PSLM_AGENT_PROGRAM_SCHEMA
+    assert len(prog["ops"]) == 6
+
+    res = PSLMAgentExecutor().execute_dsl(dsl)
+    assert res["status"] == "OK"
+    assert res["results"][2]["output"]["k3"] == "true"
+    assert audit_pslm_motion_receipt(res["pslm_receipt"])["status"] == "PASS"
+    assert audit_vllang_execution_receipt(res["vllang_receipt"])["status"] == "PASS"
+
+
+def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:
+    # 1. vl pslm schema
+    rc, schema = _run_vl_cli(["pslm", "schema"])
+    assert rc == 0
+    assert schema["schema"] == "vl.pslm-agent-schema.v1"
+    assert "pslm.vllang_bridge" in schema["ops"]
+    assert schema == get_pslm_agent_schema()
+
+    # 2. vl pslm bench
+    rc, bench = _run_vl_cli(["pslm", "bench"])
+    assert rc == 0
+    assert bench["ok"] is True
+    assert audit_pslm_motion_receipt(bench["receipt"])["status"] == "PASS"
+
+    # 3. vl pslm audit on emitted receipt
+    rcpt_path = tmp_path / "bench_receipt.json"
+    rcpt_path.write_text(json.dumps(bench["receipt"], sort_keys=True) + "\n", encoding="utf-8")
+    rc, aud = _run_vl_cli(["pslm", "audit", "--receipt", str(rcpt_path)])
+    assert rc == 0
+    assert aud["status"] == "PASS"
+
+    # 4. Live loopback vl pslm forage + snapshot + vl pslm query
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"<html><body><p>Photon is a boson. Boson carries force.</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("ETag", '"cli-v1"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        seed = _u("http", f"127.0.0.1:{port}/index.html")
+        snap_out = tmp_path / "foraged.json"
+        rc, fres = _run_vl_cli(
+            [
+                "pslm",
+                "forage",
+                "--seed",
+                seed,
+                "--allow-host",
+                "127.0.0.1",
+                "--allow-loopback",
+                "--query",
+                "photon boson",
+                "--max-pages",
+                "2",
+                "--snapshot-out",
+                str(snap_out),
+            ]
+        )
+        assert rc == 0
+        assert fres["status"] == "OK"
+        assert snap_out.is_file()
+        assert audit_pslm_motion_receipt(fres["pslm_receipt"])["status"] == "PASS"
+
+        # 5. vl pslm query against saved snapshot
+        rc, qres = _run_vl_cli(["pslm", "query", "--snapshot", str(snap_out), "--triple", "photon,is_a,boson"])
+        assert rc == 0
+        assert qres["status"] == "OK"
+        assert qres["results"][1]["output"]["k3"] == "true"
+        assert qres["results"][2]["output"]["abstained"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()

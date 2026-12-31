@@ -1518,6 +1518,136 @@ class VLDaemonRuntime:
             raise AuthorityRefusedError("VL-Lang receipt verification failed.")
         return dict(receipt)
 
+    # --- Stage 31: In-Motion PSLM Agent Runtime (`/v1/pslm/*`) ---
+
+    def _ensure_pslm_importable(self) -> None:
+        root_str = str(WORKSPACE_ROOT)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+
+    @staticmethod
+    def _assert_pslm_safe_ops(ops: Sequence[Mapping[str, Any]]) -> None:
+        if len(ops) > 128:
+            raise VLRouterError(f"pslm_exec ops count {len(ops)} exceeds limit 128.")
+        for idx, step in enumerate(ops):
+            if not isinstance(step, Mapping):
+                raise VLRouterError(f"pslm_exec ops[{idx}] must be a JSON object.")
+            op_name = str(step.get("op", ""))
+            args = step.get("args")
+            has_path = bool(step.get("path")) or (isinstance(args, Mapping) and bool(args.get("path")))
+            if op_name in ("pslm.snapshot", "pslm.restore") and has_path:
+                raise AuthorityRefusedError(
+                    f"{op_name} over daemon/MCP forbids arbitrary filesystem 'path'; use inline snapshot_json."
+                )
+
+    @staticmethod
+    def _strict_int(val: Any, name: str, *, lo: int, hi: int) -> int:
+        if type(val) is not int or val < lo or val > hi:
+            raise VLRouterError(f"{name} must be an integer in [{lo}, {hi}], got {val!r}.")
+        return val
+
+    def pslm_schema(self) -> dict[str, Any]:
+        """Return the canonical machine-readable `vl.pslm-agent-schema.v1` descriptor."""
+        self._ensure_pslm_importable()
+        from adapters.intelligence.pslm_agent_ir import get_pslm_agent_schema
+
+        return dict(get_pslm_agent_schema())
+
+    def pslm_bench(self) -> dict[str, Any]:
+        """Run the deterministic `vl.pslm-motion.v1` benchmark and return its verified receipt."""
+        from vl.bench import _bench_pslm_motion
+
+        return dict(_bench_pslm_motion())
+
+    def pslm_exec(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute a deterministic PSLM Agent-IR program (ops list or `.vl-pslm` DSL) under daemon sandbox."""
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("pslm_exec requires a JSON object.")
+        self._ensure_pslm_importable()
+        from adapters.intelligence.pslm_agent_ir import (
+            PSLM_AGENT_PROGRAM_SCHEMA,
+            PSLMAgentExecutor,
+            parse_pslm_dsl,
+        )
+
+        max_local_bytes = self._strict_int(payload.get("max_local_bytes", 65_536), "max_local_bytes", lo=1024, hi=1_048_576)
+        ops_raw = payload.get("ops")
+        dsl_raw = payload.get("dsl")
+        if ops_raw is not None and dsl_raw is not None:
+            raise VLRouterError("pslm_exec accepts either 'ops' or 'dsl', not both.")
+        if dsl_raw is not None:
+            if type(dsl_raw) is not str or not dsl_raw.strip():
+                raise VLRouterError("pslm_exec 'dsl' must be a non-empty string.")
+            if len(dsl_raw.encode("utf-8")) > 65_536:
+                raise VLRouterError("pslm_exec 'dsl' exceeds 65536 bytes.")
+            prog = parse_pslm_dsl(dsl_raw)
+            ops = list(prog["ops"])
+        elif isinstance(ops_raw, Sequence) and not isinstance(ops_raw, (str, bytes)):
+            ops = [dict(step) for step in ops_raw]
+        else:
+            raise VLRouterError("pslm_exec requires 'ops' (array) or 'dsl' (string).")
+        self._assert_pslm_safe_ops(ops)
+        if not any(str(s.get("op", "")) == "pslm.init" for s in ops):
+            ops = [{"op": "pslm.init", "max_local_bytes": max_local_bytes}] + ops
+        ex = PSLMAgentExecutor()
+        return dict(ex.execute_program({"schema": PSLM_AGENT_PROGRAM_SCHEMA, "ops": ops}))
+
+    def pslm_forage(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run bounded epistemic foraging over seed URLs."""
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("pslm_forage requires a JSON object.")
+        seeds = payload.get("seed_urls")
+        if not isinstance(seeds, Sequence) or isinstance(seeds, (str, bytes)) or not seeds:
+            raise VLRouterError("pslm_forage requires a non-empty 'seed_urls' array.")
+        max_pages = self._strict_int(payload.get("max_pages", 8), "max_pages", lo=1, hi=64)
+        max_bytes = self._strict_int(payload.get("max_bytes_total", 131_072), "max_bytes_total", lo=1024, hi=4_194_304)
+        target_query = str(payload.get("target_query", ""))
+        init_op: dict[str, Any] = {
+            "op": "pslm.init",
+            "max_local_bytes": self._strict_int(payload.get("max_local_bytes", 65_536), "max_local_bytes", lo=1024, hi=1_048_576),
+            "allow_loopback": bool(payload.get("allow_loopback", False)),
+        }
+        if payload.get("allowed_hosts") is not None:
+            init_op["allowed_hosts"] = list(payload["allowed_hosts"])
+        return self.pslm_exec(
+            {
+                "ops": [
+                    init_op,
+                    {
+                        "op": "pslm.forage",
+                        "seed_urls": [str(u) for u in seeds],
+                        "target_query": target_query,
+                        "max_pages": max_pages,
+                        "max_bytes_total": max_bytes,
+                    },
+                    {"op": "pslm.emit_receipt"},
+                ]
+            }
+        )
+
+    def pslm_query(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate a K3 truth query and provenance-grounded realization against optional seed payloads."""
+        if not isinstance(payload, Mapping):
+            raise VLRouterError("pslm_query requires a JSON object.")
+        subj = str(payload.get("subject", "")).strip()
+        rel = str(payload.get("relation", "")).strip()
+        obj = str(payload.get("object", "")).strip()
+        if not (subj and rel and obj):
+            raise VLRouterError("pslm_query requires non-empty 'subject', 'relation', and 'object'.")
+        ops: list[dict[str, Any]] = []
+        for doc in payload.get("ingest", ()) or ():
+            if isinstance(doc, Mapping):
+                ops.append({"op": "pslm.ingest_payload", **dict(doc)})
+        ops.append({"op": "pslm.query_k3", "subject": subj, "relation": rel, "object": obj})
+        ops.append({"op": "pslm.realize", "subject": subj, "relation": rel, "object": obj})
+        ops.append({"op": "pslm.emit_receipt"})
+        return self.pslm_exec(
+            {
+                "max_local_bytes": payload.get("max_local_bytes", 65_536),
+                "ops": ops,
+            }
+        )
+
     # --- Stage 16: Bootstrapped Persistent VL Workbench (`/v1/sessions/*`, `/v1/workbench/*`) ---
 
     def _validate_session_id(self, session_id: str | None) -> str:
@@ -2127,6 +2257,10 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.session_status(session_id=sid))
                     elif path == "/v1/bootstrap/status":
                         self._send_json(200, rt.bootstrap_status())
+                    elif path == "/v1/pslm/schema":
+                        self._send_json(200, rt.pslm_schema())
+                    elif path == "/v1/pslm/bench":
+                        self._send_json(200, rt.pslm_bench())
                     elif path == "/v1/chat/history":
                         qs = urllib.parse.parse_qs(
                             self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -2203,6 +2337,12 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.relay_collect(body))
                     elif path == "/v1/vllang/run":
                         self._send_json(200, rt.run_vllang(body))
+                    elif path == "/v1/pslm/exec":
+                        self._send_json(200, rt.pslm_exec(body))
+                    elif path == "/v1/pslm/forage":
+                        self._send_json(200, rt.pslm_forage(body))
+                    elif path == "/v1/pslm/query":
+                        self._send_json(200, rt.pslm_query(body))
                     elif path == "/v1/sessions/checkpoint":
                         self._send_json(200, rt.session_checkpoint(body))
                     elif path == "/v1/workbench/mount":
@@ -2518,6 +2658,21 @@ class VLDaemonClient:
 
     def run_vllang(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/vllang/run", payload)
+
+    def pslm_schema(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/pslm/schema")
+
+    def pslm_bench(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/pslm/bench")
+
+    def pslm_exec(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/pslm/exec", payload)
+
+    def pslm_forage(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/pslm/forage", payload)
+
+    def pslm_query(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/pslm/query", payload)
 
     def session_status(self, *, session_id: str | None = None) -> dict[str, Any]:
         if session_id is not None:

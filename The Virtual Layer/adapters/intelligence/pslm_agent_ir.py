@@ -1,0 +1,539 @@
+r"""Machine/Agent-Readable In-Motion PSLM JSON-IR, DSL Compiler & VL-Lang Bridge (`adapters.intelligence.pslm_agent_ir`).
+
+Designed strictly for AI/agent consumption:
+  - Deterministic, sorted-key JSON-IR (`vl.pslm-agent-program.v1`) and line-oriented DSL (`.vl-pslm`).
+  - Zero human-facing prose formatting; every op returns typed machine-readable payloads.
+  - Native `pslm.vllang_bridge` op compiles live PSLM state into a 5-stage `VL-Lang` program
+    (`ground`, `locus`, `exec`, `cert`, `lower`) executed by `vl.vl_lang.VLLangRuntime`,
+    emitting dual verified receipts (`vl.pslm-motion.v1` + `vl.vllang-execution.v1`).
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Mapping, Sequence
+import json
+from pathlib import Path
+import shlex
+from typing import Any
+
+from adapters.intelligence.pslm_core import (
+    InMotionPSLM,
+    PSLM_MOTION_SCHEMA,
+    verify_pslm_motion_receipt,
+)
+from adapters.intelligence.pslm_runtime import (
+    CausalOrderPSLMReducer,
+    EpistemicForagingController,
+    LiveInternetPSLMBridge,
+    PSLMCapsuleCodec,
+    ProvenanceGroundedRealizer,
+    StreamingVisionPSLMBridge,
+)
+from vl.canonical import sha256_hex
+from vl.capsule import KeyStateCapsule
+from vl.triad import k3_to_wire_str
+from verifiers.audit import audit_vllang_execution_receipt
+from vl.vl_lang import VLLangRuntime
+
+PSLM_AGENT_PROGRAM_SCHEMA: str = "vl.pslm-agent-program.v1"
+PSLM_AGENT_RESULT_SCHEMA: str = "vl.pslm-agent-result.v1"
+
+
+def get_pslm_agent_schema() -> dict[str, Any]:
+    """Return compact, self-describing machine-readable schema for AI/agent discovery."""
+    return {
+        "schema": "vl.pslm-agent-schema.v1",
+        "program_schema": PSLM_AGENT_PROGRAM_SCHEMA,
+        "result_schema": PSLM_AGENT_RESULT_SCHEMA,
+        "receipt_schemas": [PSLM_MOTION_SCHEMA, "vl.vllang-execution.v1", "vl.key-state-capsule.v1"],
+        "cli": {
+            "entrypoint": "python -m vl pslm",
+            "subcommands": ["schema", "exec", "forage", "query", "bench", "audit"],
+            "stdout_format": "canonical_json",
+        },
+        "ops": {
+            "pslm.init": {
+                "args": {
+                    "max_local_bytes": "int>=4096 (default 65536)",
+                    "init_dim": "int>=2 (default 12)",
+                    "allowed_hosts": "list[str] (optional)",
+                    "allow_loopback": "bool (default false)",
+                    "max_bytes_per_url": "int>=512 (default 16384)",
+                },
+                "returns": ["max_local_bytes", "init_dim", "allowed_hosts", "allow_loopback"],
+            },
+            "pslm.ingest_payload": {
+                "args": {
+                    "url": "str (required)",
+                    "text": "str (mutually exclusive with base64)",
+                    "base64": "str (mutually exclusive with text)",
+                    "media_type": "str (default text/plain)",
+                    "etag": "str|null (optional)",
+                },
+                "returns": ["status", "url", "admitted", "blocked_poison", "sanitized_spans", "peak_resident_bytes"],
+            },
+            "pslm.observe_url": {
+                "args": {
+                    "url": "str (required)",
+                    "revalidate_if_cached": "bool (default true)",
+                },
+                "returns": ["url", "status", "from_304_cache", "drifted_from_revision", "bytes_observed", "pinned_ip", "axioms_admitted", "discovered_links"],
+            },
+            "pslm.forage": {
+                "args": {
+                    "seed_urls": "list[str] (required)",
+                    "target_query": "str (default '')",
+                    "max_pages": "int>=1 (default 8)",
+                    "max_bytes_total": "int>=1024 (default 131072)",
+                    "revalidate_cached": "bool (default true)",
+                },
+                "returns": ["steps_count", "steps"],
+            },
+            "pslm.stream_vision": {
+                "args": {
+                    "chunks": "list[str] (utf-8 text chunks)",
+                    "dimension": "int>=4 (default 16)",
+                    "window_size": "int>=16 (default 64)",
+                    "max_local_bytes": "int>=4096 (default 16384)",
+                    "export_capsule": "bool (default false)",
+                    "capsule_id": "str (default pslm-agent-stream-v1)",
+                },
+                "returns": ["compiled_axioms", "windows_total", "windows_compiled", "resident_bytes", "state_digest", "capsule_digest"],
+            },
+            "pslm.causal_reduce": {
+                "args": {
+                    "segments": "list[[causal_index:int, text:str]] (required)",
+                    "marker_pattern": "str (default AXIOM)",
+                },
+                "returns": ["segments", "causal_matches", "canonical_digest", "axioms_added"],
+            },
+            "pslm.query_k3": {
+                "args": {"subject": "str", "relation": "str", "object": "str"},
+                "returns": ["triple", "k3", "reason"],
+            },
+            "pslm.realize": {
+                "args": {"subject": "str", "relation": "str", "object": "str"},
+                "returns": ["query", "k3", "text", "citations", "entailed_triples", "conflict_detected", "abstained"],
+            },
+            "pslm.foraging_plan": {
+                "args": {"subject": "str", "relation": "str", "object": "str"},
+                "returns": ["subgoals"],
+            },
+            "pslm.snapshot": {
+                "args": {"path": "str|null (optional file path to write canonical JSON snapshot)"},
+                "returns": ["snapshot_digest", "axiom_count", "path"],
+            },
+            "pslm.restore": {
+                "args": {"path": "str (optional)", "snapshot": "object (optional)"},
+                "returns": ["restored", "axiom_count", "entailed_prop_count"],
+            },
+            "pslm.vllang_bridge": {
+                "args": {
+                    "uri": "str (default pslm://in-motion/state)",
+                    "query": "str (default pslm_state)",
+                    "targets": "list[str] subset of [vlkc, wasm, verilog_rtl] (default [vlkc, wasm])",
+                },
+                "returns": ["vllang_receipt", "stages_executed", "bit_identical"],
+            },
+            "pslm.emit_receipt": {
+                "args": {"status": "OK|DEGRADED|REFUSED (default OK)"},
+                "returns": ["receipt"],
+            },
+        },
+        "dsl_grammar": [
+            "init max_local_bytes=65536 init_dim=12 allow_loopback=true allowed_hosts=127.0.0.1",
+            "ingest url=<uri> media_type=text/plain text=\"Photon is a boson.\"",
+            "observe url=<uri> revalidate=true",
+            "forage seed=<uri> query=\"photon force\" max_pages=4",
+            "query subject=photon relation=is_a object=boson",
+            "realize subject=photon relation=is_a object=boson",
+            "vllang uri=pslm://state query=photon_boson targets=vlkc,wasm",
+            "snapshot path=state.json",
+            "emit status=OK",
+        ],
+    }
+
+
+def parse_pslm_dsl(source: str) -> dict[str, Any]:
+    """Compile line-oriented `.vl-pslm` agent DSL into canonical `vl.pslm-agent-program.v1` JSON-IR."""
+    ops: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(source.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.endswith(";"):
+            line = line[:-1].strip()
+        tokens = shlex.split(line)
+        if not tokens:
+            continue
+        verb = tokens[0].lower()
+        kv: dict[str, str] = {}
+        for tok in tokens[1:]:
+            if "=" not in tok:
+                raise ValueError(f"Line {lineno}: expected key=value token, got {tok!r}.")
+            k, v = tok.split("=", 1)
+            kv[k.strip()] = v
+
+        def _b(val: str) -> bool:
+            return val.lower() in ("1", "true", "yes")
+
+        if verb == "init":
+            op: dict[str, Any] = {"op": "pslm.init"}
+            if "max_local_bytes" in kv:
+                op["max_local_bytes"] = int(kv["max_local_bytes"])
+            if "init_dim" in kv:
+                op["init_dim"] = int(kv["init_dim"])
+            if "allow_loopback" in kv:
+                op["allow_loopback"] = _b(kv["allow_loopback"])
+            if "allowed_hosts" in kv:
+                op["allowed_hosts"] = [h.strip() for h in kv["allowed_hosts"].split(",") if h.strip()]
+            ops.append(op)
+        elif verb == "ingest":
+            ops.append(
+                {
+                    "op": "pslm.ingest_payload",
+                    "url": kv["url"],
+                    "text": kv.get("text", ""),
+                    "media_type": kv.get("media_type", "text/plain"),
+                    "etag": kv.get("etag"),
+                }
+            )
+        elif verb == "observe":
+            ops.append(
+                {
+                    "op": "pslm.observe_url",
+                    "url": kv["url"],
+                    "revalidate_if_cached": _b(kv.get("revalidate", "true")),
+                }
+            )
+        elif verb == "forage":
+            seeds = [s.strip() for s in kv["seed"].split(",") if s.strip()]
+            ops.append(
+                {
+                    "op": "pslm.forage",
+                    "seed_urls": seeds,
+                    "target_query": kv.get("query", ""),
+                    "max_pages": int(kv.get("max_pages", "8")),
+                }
+            )
+        elif verb == "query":
+            ops.append(
+                {
+                    "op": "pslm.query_k3",
+                    "subject": kv["subject"],
+                    "relation": kv["relation"],
+                    "object": kv["object"],
+                }
+            )
+        elif verb == "realize":
+            ops.append(
+                {
+                    "op": "pslm.realize",
+                    "subject": kv["subject"],
+                    "relation": kv["relation"],
+                    "object": kv["object"],
+                }
+            )
+        elif verb == "vllang":
+            targets = [t.strip() for t in kv.get("targets", "vlkc,wasm").split(",") if t.strip()]
+            ops.append(
+                {
+                    "op": "pslm.vllang_bridge",
+                    "uri": kv.get("uri", "pslm://in-motion/state"),
+                    "query": kv.get("query", "pslm_state"),
+                    "targets": targets,
+                }
+            )
+        elif verb == "snapshot":
+            ops.append({"op": "pslm.snapshot", "path": kv.get("path")})
+        elif verb == "emit":
+            ops.append({"op": "pslm.emit_receipt", "status": kv.get("status", "OK")})
+        else:
+            raise ValueError(f"Line {lineno}: unknown DSL verb {verb!r}.")
+
+    return {"schema": PSLM_AGENT_PROGRAM_SCHEMA, "ops": ops}
+
+
+class PSLMAgentExecutor:
+    """Deterministic machine-readable executor for `vl.pslm-agent-program.v1` JSON-IR."""
+
+    def __init__(self) -> None:
+        self.pslm: InMotionPSLM = InMotionPSLM(max_local_bytes=65_536, init_dim=12)
+        self._bridge: LiveInternetPSLMBridge | None = None
+        self._bridge_cfg: dict[str, Any] = {
+            "allowed_hosts": None,
+            "allow_loopback": False,
+            "max_bytes_per_url": 16_384,
+        }
+        self._last_observer_capsule: KeyStateCapsule | None = None
+        self._last_vllang_receipt: dict[str, Any] | None = None
+        self._last_snapshot_digest: str | None = None
+
+    def _get_bridge(self) -> LiveInternetPSLMBridge:
+        if self._bridge is None:
+            self._bridge = LiveInternetPSLMBridge(
+                self.pslm,
+                allowed_hosts=self._bridge_cfg["allowed_hosts"],
+                allow_loopback=bool(self._bridge_cfg["allow_loopback"]),
+                max_bytes_per_url=int(self._bridge_cfg["max_bytes_per_url"]),
+            )
+        return self._bridge
+
+    def execute_program(self, program: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute a `vl.pslm-agent-program.v1` JSON-IR program and emit canonical agent result."""
+        if program.get("schema") != PSLM_AGENT_PROGRAM_SCHEMA:
+            raise ValueError(f"Program schema must be {PSLM_AGENT_PROGRAM_SCHEMA!r}.")
+        ops = program.get("ops")
+        if not isinstance(ops, list) or not ops:
+            raise ValueError("Program 'ops' must be a non-empty list.")
+
+        prog_sha = sha256_hex(json.dumps(program, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        results: list[dict[str, Any]] = []
+        emitted_receipt: dict[str, Any] | None = None
+
+        for idx, spec in enumerate(ops):
+            if not isinstance(spec, Mapping) or "op" not in spec:
+                raise ValueError(f"Op[{idx}] must be an object with an 'op' field.")
+            op_name = str(spec["op"])
+            out = self._dispatch_op(op_name, spec)
+            if op_name == "pslm.emit_receipt":
+                emitted_receipt = out["receipt"]
+            results.append({"index": idx, "op": op_name, "output": out})
+
+        if emitted_receipt is None:
+            emitted_receipt = self.pslm.emit_receipt(status="OK")
+        verify_pslm_motion_receipt(emitted_receipt)
+
+        return {
+            "schema": PSLM_AGENT_RESULT_SCHEMA,
+            "status": "OK",
+            "program_sha256": prog_sha,
+            "op_count": len(ops),
+            "results": results,
+            "pslm_receipt": emitted_receipt,
+            "vllang_receipt": self._last_vllang_receipt,
+            "snapshot_digest": self._last_snapshot_digest,
+        }
+
+    def execute_dsl(self, source: str) -> dict[str, Any]:
+        """Compile and execute a `.vl-pslm` DSL program."""
+        return self.execute_program(parse_pslm_dsl(source))
+
+    def _dispatch_op(self, op_name: str, spec: Mapping[str, Any]) -> dict[str, Any]:
+        if op_name == "pslm.init":
+            max_b = int(spec.get("max_local_bytes", 65_536))
+            dim = int(spec.get("init_dim", 12))
+            self.pslm = InMotionPSLM(max_local_bytes=max_b, init_dim=dim)
+            self._bridge = None
+            hosts = spec.get("allowed_hosts")
+            self._bridge_cfg = {
+                "allowed_hosts": list(hosts) if hosts is not None else None,
+                "allow_loopback": bool(spec.get("allow_loopback", False)),
+                "max_bytes_per_url": int(spec.get("max_bytes_per_url", 16_384)),
+            }
+            return {
+                "max_local_bytes": max_b,
+                "init_dim": dim,
+                "allowed_hosts": self._bridge_cfg["allowed_hosts"],
+                "allow_loopback": self._bridge_cfg["allow_loopback"],
+            }
+
+        if op_name == "pslm.ingest_payload":
+            url = str(spec["url"])
+            if "base64" in spec and spec["base64"] is not None:
+                raw = base64.b64decode(str(spec["base64"]))
+            else:
+                raw = str(spec.get("text", "")).encode("utf-8")
+            return self.pslm.ingest_payload(
+                url=url,
+                raw_bytes=raw,
+                media_type=str(spec.get("media_type", "text/plain")),
+                etag=spec.get("etag"),
+            )
+
+        if op_name == "pslm.observe_url":
+            bridge = self._get_bridge()
+            rep = bridge.observe_url(
+                str(spec["url"]),
+                revalidate_if_cached=bool(spec.get("revalidate_if_cached", True)),
+            )
+            return {
+                "url": rep.url,
+                "status": rep.status,
+                "from_304_cache": rep.from_304_cache,
+                "drifted_from_revision": rep.drifted_from_revision,
+                "bytes_observed": rep.bytes_observed,
+                "pinned_ip": rep.pinned_ip,
+                "content_sha256": rep.content_sha256,
+                "axioms_admitted": rep.axioms_admitted,
+                "axioms_blocked": rep.axioms_blocked,
+                "discovered_links": list(rep.discovered_links),
+                "refusal_reason": rep.refusal_reason,
+            }
+
+        if op_name == "pslm.forage":
+            bridge = self._get_bridge()
+            ctrl = EpistemicForagingController(
+                bridge,
+                max_pages=int(spec.get("max_pages", 8)),
+                max_bytes_total=int(spec.get("max_bytes_total", 131_072)),
+            )
+            steps = ctrl.forage(
+                [str(u) for u in spec["seed_urls"]],
+                target_query=str(spec.get("target_query", "")),
+                revalidate_cached=bool(spec.get("revalidate_cached", True)),
+            )
+            return {
+                "steps_count": len(steps),
+                "steps": [
+                    {
+                        "step": s.step,
+                        "url": s.url,
+                        "goal_reason": s.goal_reason,
+                        "priority_score_ppm": s.priority_score_ppm,
+                        "axioms_admitted": s.axioms_admitted,
+                        "axioms_blocked": s.axioms_blocked,
+                        "from_304_cache": s.from_304_cache,
+                        "discovered_links_count": s.discovered_links_count,
+                    }
+                    for s in steps
+                ],
+            }
+
+        if op_name == "pslm.stream_vision":
+            sv = StreamingVisionPSLMBridge(
+                self.pslm,
+                dimension=int(spec.get("dimension", 16)),
+                window_size=int(spec.get("window_size", 64)),
+                max_local_bytes=int(spec.get("max_local_bytes", 16_384)),
+            )
+            raw_chunks = [str(c).encode("utf-8") for c in spec.get("chunks", [])]
+            res = sv.ingest_stream_chunks(raw_chunks)
+            cap_dg: str | None = None
+            if bool(spec.get("export_capsule", False)):
+                cap = sv.export_observer_capsule(capsule_id=str(spec.get("capsule_id", "pslm-agent-stream-v1")))
+                self._last_observer_capsule = cap
+                cap_dg = cap.capsule_digest
+            return {
+                "compiled_axioms": res["compiled_axioms"],
+                "windows_total": res["windows_total"],
+                "windows_compiled": res["windows_compiled"],
+                "windows_skipped_routine": res["windows_skipped_routine"],
+                "resident_bytes": res["resident_bytes"],
+                "state_digest": res["state_digest"],
+                "capsule_digest": cap_dg,
+            }
+
+        if op_name == "pslm.causal_reduce":
+            reducer = CausalOrderPSLMReducer(marker_pattern=str(spec.get("marker_pattern", "AXIOM")))
+            segs = [(int(item[0]), str(item[1])) for item in spec.get("segments", [])]
+            return reducer.reduce_shuffled_segments(segs, self.pslm)
+
+        if op_name == "pslm.query_k3":
+            s, r, o = str(spec["subject"]), str(spec["relation"]), str(spec["object"])
+            k3, reason = self.pslm.query_k3(s, r, o)
+            return {
+                "triple": [s, r, o],
+                "k3": k3_to_wire_str(k3),
+                "reason": reason,
+            }
+
+        if op_name == "pslm.realize":
+            realizer = ProvenanceGroundedRealizer(self.pslm)
+            ans = realizer.answer_triple(str(spec["subject"]), str(spec["relation"]), str(spec["object"]))
+            return {
+                "query": ans.query,
+                "k3": k3_to_wire_str(ans.truth),
+                "text": ans.text,
+                "citations": list(ans.citations),
+                "entailed_triples": [list(t) for t in ans.entailed_triples],
+                "conflict_detected": ans.conflict_detected,
+                "abstained": ans.abstained,
+            }
+
+        if op_name == "pslm.foraging_plan":
+            goals = self.pslm.synthesize_foraging_plan(
+                str(spec["subject"]), str(spec["relation"]), str(spec["object"])
+            )
+            return {
+                "subgoals": [
+                    {
+                        "kind": g.kind,
+                        "target_triple": list(g.target_triple),
+                        "query": g.query,
+                        "priority": g.priority,
+                    }
+                    for g in goals
+                ]
+            }
+
+        if op_name == "pslm.snapshot":
+            snap = PSLMCapsuleCodec.export_snapshot(self.pslm, observer_capsule=self._last_observer_capsule)
+            self._last_snapshot_digest = snap["snapshot_digest"]
+            out_path = spec.get("path")
+            if out_path:
+                p = Path(str(out_path))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(snap, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            return {
+                "snapshot_digest": snap["snapshot_digest"],
+                "axiom_count": len(snap["axioms"]),
+                "path": str(out_path) if out_path else None,
+            }
+
+        if op_name == "pslm.restore":
+            if "snapshot" in spec and spec["snapshot"] is not None:
+                snap_obj = spec["snapshot"]
+            elif "path" in spec and spec["path"]:
+                snap_obj = json.loads(Path(str(spec["path"])).read_text(encoding="utf-8"))
+            else:
+                raise ValueError("pslm.restore requires 'path' or 'snapshot'.")
+            self.pslm = PSLMCapsuleCodec.restore_snapshot(snap_obj)
+            self._bridge = None
+            return {
+                "restored": True,
+                "axiom_count": len(self.pslm.horn.axioms),
+                "entailed_prop_count": len(self.pslm.horn.derived),
+            }
+
+        if op_name == "pslm.vllang_bridge":
+            uri = str(spec.get("uri", "pslm://in-motion/state"))
+            query = str(spec.get("query", "pslm_state"))
+            targets = [str(t) for t in spec.get("targets", ["vlkc", "wasm"])]
+            t_str = ", ".join(targets)
+            # Emit canonical 5-stage VL-Lang program using WalshHadamardFleetBank-admissible MRL dims (64 -> 128)
+            d_lo, d_hi = 64, 128
+            vl_src = (
+                f'ground g := mount("{uri}") + lora_online(rank: 4, mrl: [{d_lo}, {d_hi}]);\n'
+                f'locus l := fab16m.route(g, query: "{query}", mrl: {d_lo} -> {d_hi}, top_k: 4);\n'
+                f"exec e := l |> dispatch(python | rust) |> fold(softmax_monoid);\n"
+                f"cert c := sheaf.H1(e) == 0 ? commit(g) : expand_rank(g, witness: sheaf.fredholm(e));\n"
+                f"lower h := intent(c, proj: F) -> {{{t_str}}};\n"
+            )
+            rt = VLLangRuntime()
+            v_res = rt.execute_source(vl_src)
+            audit_vllang_execution_receipt(v_res.receipt)
+            self._last_vllang_receipt = v_res.receipt
+            return {
+                "vllang_receipt": v_res.receipt,
+                "stages_executed": v_res.receipt["stages_executed"],
+                "bit_identical": v_res.receipt["bit_identical"],
+            }
+
+        if op_name == "pslm.emit_receipt":
+            status = str(spec.get("status", "OK"))
+            rcpt = self.pslm.emit_receipt(status=status)
+            verify_pslm_motion_receipt(rcpt)
+            return {"receipt": rcpt}
+
+        raise ValueError(f"Unknown PSLM agent op {op_name!r}.")
+
+
+__all__ = [
+    "PSLM_AGENT_PROGRAM_SCHEMA",
+    "PSLM_AGENT_RESULT_SCHEMA",
+    "PSLMAgentExecutor",
+    "get_pslm_agent_schema",
+    "parse_pslm_dsl",
+]
