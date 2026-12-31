@@ -92,7 +92,9 @@ def get_pslm_agent_schema() -> dict[str, Any]:
             },
             "pslm.stream_vision": {
                 "args": {
-                    "chunks": "list[str] (utf-8 text chunks)",
+                    "chunks": "list[str] (utf-8 text chunks; mutually exclusive with chunks_base64)",
+                    "chunks_base64": "list[str] (base64-encoded binary chunks; mutually exclusive with chunks)",
+                    "media_type": "str (default text/plain for chunks; application/octet-stream for chunks_base64)",
                     "dimension": "int>=4 (default 16)",
                     "window_size": "int>=16 (default 64)",
                     "max_local_bytes": "int>=4096 (default 16384)",
@@ -472,14 +474,39 @@ class PSLMAgentExecutor:
             }
 
         if op_name == "pslm.stream_vision":
+            text_chunks = spec.get("chunks")
+            base64_chunks = spec.get("chunks_base64")
+            if text_chunks is not None and base64_chunks is not None:
+                raise ValueError("pslm.stream_vision accepts chunks or chunks_base64, not both.")
+            max_local_bytes = int(spec.get("max_local_bytes", 16_384))
+            media_type = str(
+                spec.get(
+                    "media_type",
+                    "application/octet-stream" if base64_chunks is not None else "text/plain",
+                )
+            )
             sv = StreamingVisionPSLMBridge(
                 self.pslm,
                 dimension=int(spec.get("dimension", 16)),
                 window_size=int(spec.get("window_size", 64)),
-                max_local_bytes=int(spec.get("max_local_bytes", 16_384)),
+                max_local_bytes=max_local_bytes,
             )
-            raw_chunks = [str(c).encode("utf-8") for c in spec.get("chunks", [])]
-            res = sv.ingest_stream_chunks(raw_chunks)
+
+            def bounded_chunks() -> Any:
+                source_chunks = base64_chunks if base64_chunks is not None else (text_chunks or [])
+                for chunk in source_chunks:
+                    if base64_chunks is not None:
+                        try:
+                            data = base64.b64decode(str(chunk), validate=True)
+                        except (ValueError, base64.binascii.Error) as exc:
+                            raise ValueError("pslm.stream_vision contains invalid base64 chunk data.") from exc
+                    else:
+                        data = str(chunk).encode("utf-8")
+                    if len(data) > max_local_bytes:
+                        raise ValueError("pslm.stream_vision chunk exceeds max_local_bytes.")
+                    yield data
+
+            res = sv.ingest_stream_chunks(bounded_chunks(), media_type=media_type)
             cap_dg: str | None = None
             if bool(spec.get("export_capsule", False)):
                 cap = sv.export_observer_capsule(capsule_id=str(spec.get("capsule_id", "pslm-agent-stream-v1")))
@@ -490,6 +517,7 @@ class PSLMAgentExecutor:
                 "windows_total": res["windows_total"],
                 "windows_compiled": res["windows_compiled"],
                 "windows_skipped_routine": res["windows_skipped_routine"],
+                "windows_skipped_unmapped": res["windows_skipped_unmapped"],
                 "resident_bytes": res["resident_bytes"],
                 "state_digest": res["state_digest"],
                 "capsule_digest": cap_dg,
