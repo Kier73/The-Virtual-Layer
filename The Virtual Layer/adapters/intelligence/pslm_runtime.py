@@ -305,6 +305,7 @@ class StreamingVisionPSLMBridge:
         self.windows_total: int = 0
         self.windows_compiled: int = 0
         self.windows_skipped_routine: int = 0
+        self.windows_skipped_unmapped: int = 0
 
     def ingest_stream_chunks(
         self,
@@ -313,10 +314,18 @@ class StreamingVisionPSLMBridge:
         source_url_prefix: str = "stream://local/window",
         compile_on_routes: frozenset[str] = frozenset({"INSPECT", "NOVEL"}),
         force_first_window: bool = True,
+        media_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
-        """Stream chunks through `NativeStreamingVisionObserver`, compiling only novel/inspect windows."""
+        """Novelty-gate byte chunks; compile semantics only for explicitly supported textual media."""
         compiled_axioms = 0
         routes_seen: dict[str, int] = {"ROUTINE": 0, "INSPECT": 0, "NOVEL": 0}
+        semantic_media_types = {
+            "text/plain",
+            "text/html",
+            "application/json",
+            "application/ld+json",
+        }
+        normalized_media_type = media_type.split(";", 1)[0].strip().lower()
         for idx, raw in enumerate(chunks):
             data = bytes(raw)
             if not data:
@@ -327,15 +336,19 @@ class StreamingVisionPSLMBridge:
             routes_seen[route] = routes_seen.get(route, 0) + 1
             self.windows_total += 1
             should_compile = (route in compile_on_routes) or (force_first_window and idx == 0)
-            if should_compile:
+            if should_compile and normalized_media_type in semantic_media_types:
                 self.windows_compiled += 1
                 before = len(self.pslm.horn.axioms)
                 self.pslm.ingest_payload(
                     url=f"{source_url_prefix}/{idx}",
                     raw_bytes=data,
-                    media_type="text/plain",
+                    media_type=normalized_media_type,
                 )
                 compiled_axioms += max(0, len(self.pslm.horn.axioms) - before)
+            elif should_compile:
+                # The byte observer can still retain a visual/audio/binary stream state,
+                # but no semantic facts are inferred without a modality-specific decoder.
+                self.windows_skipped_unmapped += 1
             else:
                 self.windows_skipped_routine += 1
 
@@ -348,6 +361,7 @@ class StreamingVisionPSLMBridge:
             "state_digest": self.observer.state_digest,
             "windows_compiled": self.windows_compiled,
             "windows_skipped_routine": self.windows_skipped_routine,
+            "windows_skipped_unmapped": self.windows_skipped_unmapped,
             "windows_total": self.windows_total,
             "observer_summary": summary,
         }
