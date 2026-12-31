@@ -139,6 +139,20 @@ def test_agent_result_degrades_when_live_observation_is_refused() -> None:
     assert audit_pslm_motion_receipt(result["pslm_receipt"])["status"] == "PASS"
 
 
+def test_pslm_dsl_supports_base64_ingest_and_restore() -> None:
+    encoded = "UGhvdG9uIGlzIGEgYm9zb24u"
+    program = parse_pslm_dsl(
+        "init max_local_bytes=65536 init_dim=12\\n"
+        "ingest url=agent://dsl/base64 base64=" + encoded + "\\n"
+        "restore path=/tmp/pslm-snapshot.json"
+    )
+    assert program["ops"][1]["base64"] == encoded
+    assert program["ops"][2] == {
+        "op": "pslm.restore",
+        "path": "/tmp/pslm-snapshot.json",
+    }
+
+
 def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:
     # 1. vl pslm schema
     rc, schema = _run_vl_cli(["pslm", "schema"])
