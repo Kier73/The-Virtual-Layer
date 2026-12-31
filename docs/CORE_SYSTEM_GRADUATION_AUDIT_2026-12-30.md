@@ -115,3 +115,40 @@ The latest hourly exchange ledger still correctly classifies static handoff cand
 - E-CPU synaptic caller validation: passed.
 - IFS inferred schema collision: repaired on PR #498; validation pending.
 - Cross-repository handoff trust: still gated on real payload flow, exact revision/digest binding, independent consumer replay, and scoped claims.
+
+
+## 2026-12-31 continuation — adapter correction merged; E-CPU public API documentation repaired
+
+### In-Formation-Space PR #498 merged
+
+The first validation of the derived-schema change correctly failed two existing adapter tests: both fixtures expected a compatibility edge despite omitting a shared schema identifier. This was a fixture assumption, not a reason to restore the unsafe generic fallback. The fixtures were corrected to declare the same explicit `demo.result.v1` schema on provider output and consumer input. The regression for distinct undeclared contracts remains in place.
+
+The complete In-Formation-Space Synaptic Bus validation then passed, including:
+- Python compilation of graph/protocol/frontier/adapter modules;
+- frontier discovery tests;
+- lossless contract-dialect adapter tests;
+- strict capability-envelope compatibility tests;
+- proof-emitter and independent VL-64 verifier handoff tests;
+- frontier-to-artifact joins and opportunity proposal tests;
+- WCC, pipeline enumeration, and promotion-gate tests.
+
+PR #498 was merged to main as `f82d3a69661d880944770d9bb53bccc0036450ab`. The merge triggered fresh main-branch Synaptic Bus and Capability Frontier Discovery workflows; their results are pending. The change only improves candidate compatibility correctness; it does not promote capabilities.
+
+### E-CPU public API documentation repaired
+
+The E-CPU public-surface gate had identified 57 undocumented methods/properties on exported classes after the original overly broad private-helper scan was replaced with a declared-API scan. Rather than weakening the gate, docstrings were added to the affected public members across:
+- `mailcpu/operation_timing.py`;
+- `mailcpu/partitioned_dataflow.py`;
+- `mailcpu/observed_orbit_pipeline.py`;
+- `mailcpu/monoid_prefix_scan.py`.
+
+These changes are committed to PR #280. A fresh Scheduler/HeadlessOS run and the full eight-cell verify matrix are pending. The public-surface documentation gate must pass before PR #280 can be considered merge-ready.
+
+### Current validation snapshot
+
+- IFS PR #498: merged after all dedicated validation steps passed.
+- IFS post-merge Synaptic Bus and Capability Frontier Discovery: queued.
+- E-CPU PR #280: open; synaptic caller validation passed; HFG-001 and HFG-002 dedicated runs have passed their semantic/native checks; actual Hugging Face weight exercise remains separately running.
+- E-CPU PR #280 full verify matrix: queued/in progress; package build passed in the preceding matrix.
+- E-CPU public API documentation: 57 identified gaps have been documented in source; fresh gate result pending.
+- E-CPU runtime defects previously identified in partitioned execution, TLS framing, observed-orbit expectations, checkpoint lineage, and Internet fixture generation remain separate until fresh full-matrix evidence proves each is resolved.
