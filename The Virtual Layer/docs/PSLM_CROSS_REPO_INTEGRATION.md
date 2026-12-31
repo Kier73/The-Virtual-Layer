@@ -28,7 +28,7 @@ The current implementation in [The Virtual Layer](https://github.com/Kier73/The-
 - agent IR, line-oriented DSL, MCP surface, and receipt audit;
 - frontier experiments including swarms, proof/certificate work, delta exchange, and dynamical monitoring.
 
-The agent boundary now rejects duplicate/unknown DSL arguments and malformed booleans. Refused or aborted operations propagate to a DEGRADED result and matching receipt. Encoded hostile HTML is sanitized before semantic extraction.
+The focused CI suite now passes 28 tests with the pinned FileVisor runtime. The agent boundary rejects duplicate/unknown DSL arguments and malformed booleans. Refused or aborted operations propagate to a DEGRADED result and matching receipt. Encoded hostile HTML is sanitized before semantic extraction. Binary vision chunks now default to opaque observation; only explicitly declared textual media is sent to the semantic compiler, with bounded base64 input support.
 
 ## High-value connections
 
@@ -64,7 +64,7 @@ Source: [In-Formation-Space PIX-002](https://github.com/Kier73/In-Formation-Spac
 
 PIX-002 reuses Structural-Vision's modality-neutral Ground, Representation, Intention, ObservationUnit, Relationship, and receipt contracts, plus V.I.P's adaptive geometry, sheaf, phase-memory, and streaming observers. Its counterfactuals show why identical current pixels can warrant UNKNOWN about hidden velocity or occluded objects until a future observation or declared intervention separates the states.
 
-**Important boundary:** PSLM's current StreamingVisionPSLMBridge novelty-gates byte chunks, but then sends selected bytes to the semantic compiler as text/plain. That is not a general image-to-semantics adapter. Arbitrary PNG/JPEG bytes must not be decoded as prose or treated as visual facts.
+**Important boundary:** PSLM's StreamingVisionPSLMBridge is a novelty-gated byte observer, not a general image-to-semantics adapter. It now defaults to opaque binary media and compiles only explicitly declared supported textual media. Base64 image chunks can be observed without being decoded as prose. Arbitrary PNG/JPEG bytes must not be treated as visual facts.
 
 **Proposed connection:** Structural Vision should remain the image/scene interpreter. Its source-bound ObservationUnits and Relationships can be translated into PSLM propositions only through an explicit mapping that preserves modality, frame/range identity, temporal scope, and evidence. Use FileVisor range receipts for bounded frame acquisition. Preserve unresolved occlusion and motion hypotheses as unknown until the relevant observation/intervention exists.
 
