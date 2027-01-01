@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from adapters.intelligence.pslm_agent_ir import execute_pslm_agent_program
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -72,3 +74,15 @@ def test_pslm_verification_evidence_is_recomputable_and_points_to_existing_suite
     assert evidence["evidence_digest"] == sha256(canonical_bytes(payload))
     for relative in evidence["test_vectors"]:
         assert (REPO_ROOT / relative).is_file()
+
+
+
+def test_pslm_capability_entrypoint_executes_typed_program_and_emits_receipt():
+    result = execute_pslm_agent_program({
+        "schema": "vl.pslm-agent-program.v1",
+        "ops": [{"op": "pslm.init", "max_local_bytes": 8192, "init_dim": 8}],
+    })
+    assert result["schema"] == "vl.pslm-agent-result.v1"
+    assert result["status"] == "OK"
+    assert result["op_count"] == 1
+    assert result["pslm_receipt"]["schema"] == "vl.pslm-motion.v1"
