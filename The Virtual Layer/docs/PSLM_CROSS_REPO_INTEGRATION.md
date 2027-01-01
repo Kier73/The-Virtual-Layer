@@ -133,3 +133,6 @@ The provenance lifecycle now has two explicit owners:
 `ProvenanceIndex.reconcile_refcounts` recomputes reference counts from these authoritative owner maps after admission, quarantine, temporal replacement, and pruning. This prevents both stale references and premature release of a pin shared by another context. K3 evaluation now reads current claims directly instead of globally filtering a pin ID that may still be active elsewhere.
 
 Motion receipts now report live pin count, reference count, orphan count, provenance payload bytes, and a separately named accounted peak. The old receipt key set remains accepted by both Python and JavaScript auditors; the extended key set is validated when present. The receipt explicitly says that whole-process memory is not claimed. Observation-window/provenance over-budget results are no longer clamped into an apparently valid value.
+
+
+The capability manifest is stored at the repository root, so its artifact paths are repository-root-relative (including the `The Virtual Layer/` project directory). Its primary agent artifact declares that project directory as a safe Python import path; the strict registry therefore resolves the same bytes and callable that the local PSLM test suite exercises.
