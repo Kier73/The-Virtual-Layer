@@ -15,6 +15,7 @@ from adapters.intelligence.pslm_core import (
     ProceduralLM,
     Scope,
     SheafTruthAuditor,
+    SourcePin,
     TemporalBounds,
     TypedProp,
     verify_pslm_motion_receipt,
