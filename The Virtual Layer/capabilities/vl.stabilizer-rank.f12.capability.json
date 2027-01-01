@@ -51,49 +51,22 @@
   ],
   "identity": "vl.stabilizer-rank.f12",
   "input_contract": {
-    "properties": {
-      "backend": {
-        "enum": [
-          "auto",
-          "rust",
-          "python"
-        ],
-        "type": "string"
-      },
-      "basis_states": {
-        "items": {
-          "min": 0,
-          "type": "integer"
-        },
-        "min_items": 1,
-        "type": "array"
-      },
-      "gates": {
-        "type": "array"
-      },
-      "max_branches": {
-        "min": 1,
-        "type": "integer"
-      },
-      "n_qubits": {
-        "max": 1024,
-        "min": 1,
-        "type": "integer"
-      },
-      "n_threads": {
-        "max": 64,
-        "min": 1,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "n_qubits",
-      "gates",
-      "basis_states"
-    ],
     "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "media_type": "application/json",
+    "required_fields": [
+      "basis_states",
+      "gates",
+      "n_qubits"
+    ],
+    "field_types": {
+      "backend": "str",
+      "basis_states": "list",
+      "gates": "list",
+      "max_branches": "int",
+      "n_qubits": "int",
+      "n_threads": "int"
+    },
+    "required_invariants": []
   },
   "intention": {
     "domain": "quantum-simulation",
@@ -112,83 +85,39 @@
     ]
   },
   "invariants": [
-    {
-      "description": "Stabilizer-rank evaluation completed with verified exact status",
-      "field": "status",
-      "id": "inv.status_verified",
-      "op": "eq",
-      "value": "verified"
-    },
-    {
-      "description": "At least one stabilizer branch evaluated",
-      "field": "n_branches",
-      "id": "inv.positive_branches",
-      "op": "ge",
-      "value": 1
-    },
-    {
-      "description": "Result sealed with 64-hex SHA-256 digest",
-      "field": "result_sha256",
-      "id": "inv.result_sha256",
-      "op": "sha256_hex"
-    },
-    "Exact Z[zeta_8, 1/sqrt(2)] cyclotomic ring arithmetic with zero floating-point drift"
+    "Exact Z[zeta_8, 1/sqrt(2)] cyclotomic ring arithmetic with zero floating-point drift",
+    "inv.positive_branches",
+    "inv.result_sha256",
+    "inv.status_verified"
   ],
   "output_contract": {
-    "properties": {
-      "amplitudes": {
-        "min_items": 1,
-        "type": "array"
-      },
-      "backend": {
-        "enum": [
-          "rust",
-          "python"
-        ],
-        "type": "string"
-      },
-      "n_branches": {
-        "min": 1,
-        "type": "integer"
-      },
-      "n_qubits": {
-        "min": 1,
-        "type": "integer"
-      },
-      "result_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "verified"
-        ],
-        "type": "string"
-      },
-      "t_count": {
-        "min": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "status",
-      "backend",
-      "n_qubits",
-      "t_count",
-      "n_branches",
-      "amplitudes",
-      "result_sha256"
-    ],
     "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "media_type": "application/json",
+    "provided_fields": [
+      "amplitudes",
+      "backend",
+      "n_branches",
+      "n_qubits",
+      "result_sha256",
+      "status",
+      "t_count"
+    ],
+    "field_types": {
+      "amplitudes": "list",
+      "backend": "str",
+      "n_branches": "int",
+      "n_qubits": "int",
+      "result_sha256": "str",
+      "status": "str",
+      "t_count": "int"
+    },
+    "guaranteed_invariants": []
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "189764dd1298015c84384326797a8a165f4dbaa2d65454c3e53c3634ec921650"
+    "envelope_sha256": "ea5d12af35aea84aab32637f4681ec2f29e5d85fe5e8a8f39e4042859f6486ed"
   },
   "resource_requirements": {
     "deterministic": true,
