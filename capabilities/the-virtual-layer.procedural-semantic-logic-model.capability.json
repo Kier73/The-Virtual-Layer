@@ -94,15 +94,18 @@
     {
       "artifact_id": "pslm_agent_ir",
       "kind": "python_module",
-      "path": "adapters/intelligence/pslm_agent_ir.py",
+      "path": "The Virtual Layer/adapters/intelligence/pslm_agent_ir.py",
       "entrypoint": "adapters.intelligence.pslm_agent_ir:execute_pslm_agent_program",
       "sha256": "244486ba2013a1f449fbd990f5b7ab2827a05a489b60c5795b5d6f1cf82032ea",
-      "size_bytes": 29049
+      "size_bytes": 29049,
+      "pythonpath": [
+        "The Virtual Layer"
+      ]
     },
     {
       "artifact_id": "pslm_core",
       "kind": "python_module",
-      "path": "adapters/intelligence/pslm_core.py",
+      "path": "The Virtual Layer/adapters/intelligence/pslm_core.py",
       "entrypoint": "adapters.intelligence.pslm_core",
       "sha256": "cab36cb5070e76911a393b4e09bbc424b95603c84dcd7578cece2ee12fee9be3",
       "size_bytes": 96799
@@ -110,7 +113,7 @@
     {
       "artifact_id": "pslm_runtime",
       "kind": "python_module",
-      "path": "adapters/intelligence/pslm_runtime.py",
+      "path": "The Virtual Layer/adapters/intelligence/pslm_runtime.py",
       "entrypoint": "adapters.intelligence.pslm_runtime",
       "sha256": "2fa4cb0dc429af397e7381cdf0ecf612884a8bbfdfd724128ec4a8d87e1adc73",
       "size_bytes": 30708
@@ -118,7 +121,7 @@
     {
       "artifact_id": "pslm_frontiers",
       "kind": "python_module",
-      "path": "adapters/intelligence/pslm_frontiers.py",
+      "path": "The Virtual Layer/adapters/intelligence/pslm_frontiers.py",
       "entrypoint": "adapters.intelligence.pslm_frontiers",
       "sha256": "75dd6bd166bc823d26613d75913a0f42019bf734d29cb44315d1ebd51ee207c2",
       "size_bytes": 51699
@@ -166,6 +169,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "878d6a4f082bda310951e047b36452171169b34c33e18420482dc764522e5413"
+    "envelope_sha256": "c1dbc2aefcf4fd0313c37a1d6662403b29b8903bd542e5d8372ba24e29e9d733"
   }
 }
