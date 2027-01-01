@@ -40,48 +40,20 @@
   ],
   "identity": "vl.intention-observer",
   "input_contract": {
-    "properties": {
-      "allowed_hosts": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "budget": {
-        "type": "object"
-      },
-      "intention": {
-        "properties": {
-          "kind": {
-            "enum": [
-              "query_tensor_slice",
-              "extract_section",
-              "query_tabular_record",
-              "find_pattern"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind"
-        ],
-        "type": "object"
-      },
-      "require_strong_etag": {
-        "type": "boolean"
-      },
-      "url": {
-        "min_length": 7,
-        "type": "string"
-      }
-    },
-    "required": [
-      "url",
-      "intention"
-    ],
     "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "media_type": "application/json",
+    "required_fields": [
+      "intention",
+      "url"
+    ],
+    "field_types": {
+      "allowed_hosts": "list",
+      "budget": "dict",
+      "intention": "dict",
+      "require_strong_etag": "bool",
+      "url": "str"
+    },
+    "required_invariants": []
   },
   "intention": {
     "domain": "intention-to-observation",
@@ -104,113 +76,44 @@
     ]
   },
   "invariants": [
-    {
-      "description": "Observation receipt status is verified",
-      "field": "status",
-      "id": "inv.status_verified",
-      "op": "eq",
-      "value": "verified"
-    },
-    {
-      "description": "Retained local memory scales strictly with observed bytes (retained_bytes <= bytes_observed)",
-      "field": "telemetry.retained_bytes",
-      "id": "inv.retained_bounded_by_observed",
-      "op": "field_le_field",
-      "other_field": "telemetry.bytes_observed"
-    },
-    {
-      "description": "Strong ETag validator is pinned and non-empty",
-      "field": "telemetry.etag",
-      "id": "inv.strong_etag_pinned",
-      "op": "non_empty"
-    },
-    {
-      "description": "Receipt digest is a lowercase 64-hex SHA-256 seal",
-      "field": "receipt_sha256",
-      "id": "inv.receipt_digest_sha256",
-      "op": "sha256_hex"
-    },
-    "Fail-closed HTTP 412 refusal on mid-observation ETag revision drift; zero full-file HTTP 200 fallback"
+    "Fail-closed HTTP 412 refusal on mid-observation ETag revision drift; zero full-file HTTP 200 fallback",
+    "inv.receipt_digest_sha256",
+    "inv.retained_bounded_by_observed",
+    "inv.status_verified",
+    "inv.strong_etag_pinned"
   ],
   "output_contract": {
-    "properties": {
-      "etag": {
-        "min_length": 1,
-        "type": "string"
-      },
-      "filevisor_receipts": {
-        "min_items": 1,
-        "type": "array"
-      },
-      "receipt_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "result_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "revision_id": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "schema": {
-        "enum": [
-          "vl.intention-observation-receipt.v1"
-        ],
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "verified"
-        ],
-        "type": "string"
-      },
-      "structure": {
-        "required": [
-          "root_id",
-          "node_count",
-          "edge_count",
-          "retained_payload_bytes"
-        ],
-        "type": "object"
-      },
-      "telemetry": {
-        "required": [
-          "bytes_observed",
-          "retained_bytes",
-          "total_bytes",
-          "observation_ratio",
-          "ranges_fetched",
-          "etag"
-        ],
-        "type": "object"
-      }
-    },
-    "required": [
+    "schema": "vl.contract.v1",
+    "media_type": "application/json",
+    "provided_fields": [
+      "etag",
+      "filevisor_receipts",
+      "receipt_sha256",
+      "result_sha256",
+      "revision_id",
       "schema",
       "status",
-      "answer",
-      "result_sha256",
-      "receipt_sha256",
-      "etag",
-      "revision_id",
       "structure",
-      "telemetry",
-      "filevisor_receipts"
+      "telemetry"
     ],
-    "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "field_types": {
+      "etag": "str",
+      "filevisor_receipts": "list",
+      "receipt_sha256": "str",
+      "result_sha256": "str",
+      "revision_id": "str",
+      "schema": "str",
+      "status": "str",
+      "structure": "dict",
+      "telemetry": "dict"
+    },
+    "guaranteed_invariants": []
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "b7070e1b2a7fb30a5d966e22bff4d7216c7253afea89feb0cd60659c212b3750"
+    "envelope_sha256": "f3acbefaf7ed54f4196b7852ab865006f4981b4152db31f879a68b9c65d40687"
   },
   "resource_requirements": {
     "deterministic": true,

@@ -51,38 +51,19 @@
   ],
   "identity": "vl.rup-verifier",
   "input_contract": {
-    "properties": {
-      "formula_clauses": {
-        "items": {
-          "items": {
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "type": "array"
-      },
-      "n_vars": {
-        "min": 0,
-        "type": "integer"
-      },
-      "proof_clauses": {
-        "items": {
-          "items": {
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "type": "array"
-      }
-    },
-    "required": [
-      "n_vars",
+    "schema": "vl.contract.v1",
+    "media_type": "application/json",
+    "required_fields": [
       "formula_clauses",
+      "n_vars",
       "proof_clauses"
     ],
-    "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "field_types": {
+      "formula_clauses": "list",
+      "n_vars": "int",
+      "proof_clauses": "list"
+    },
+    "required_invariants": []
   },
   "intention": {
     "domain": "formal-verification",
@@ -101,85 +82,41 @@
     ]
   },
   "invariants": [
-    {
-      "description": "Canonical int32 DIMACS formula stream digest is valid SHA-256",
-      "field": "formula_sha256",
-      "id": "inv.formula_sha256",
-      "op": "sha256_hex"
-    },
-    {
-      "description": "Canonical int32 RUP proof stream digest is valid SHA-256",
-      "field": "proof_sha256",
-      "id": "inv.proof_sha256",
-      "op": "sha256_hex"
-    },
-    {
-      "description": "Verification output digest is valid SHA-256",
-      "field": "result_sha256",
-      "id": "inv.result_sha256",
-      "op": "sha256_hex"
-    },
-    "Soundness: valid == True only when every derived RUP clause propagates to conflict and empty clause is derived"
+    "Soundness: valid == True only when every derived RUP clause propagates to conflict and empty clause is derived",
+    "inv.formula_sha256",
+    "inv.proof_sha256",
+    "inv.result_sha256"
   ],
   "output_contract": {
-    "properties": {
-      "formula_clause_count": {
-        "min": 0,
-        "type": "integer"
-      },
-      "formula_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "n_vars": {
-        "min": 0,
-        "type": "integer"
-      },
-      "proof_clause_count": {
-        "min": 0,
-        "type": "integer"
-      },
-      "proof_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "result_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "verified",
-          "refused"
-        ],
-        "type": "string"
-      },
-      "valid": {
-        "type": "boolean"
-      }
-    },
-    "required": [
-      "status",
-      "valid",
-      "n_vars",
-      "formula_clause_count",
-      "proof_clause_count",
-      "formula_sha256",
-      "proof_sha256",
-      "result_sha256"
-    ],
     "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "media_type": "application/json",
+    "provided_fields": [
+      "formula_clause_count",
+      "formula_sha256",
+      "n_vars",
+      "proof_clause_count",
+      "proof_sha256",
+      "result_sha256",
+      "status",
+      "valid"
+    ],
+    "field_types": {
+      "formula_clause_count": "int",
+      "formula_sha256": "str",
+      "n_vars": "int",
+      "proof_clause_count": "int",
+      "proof_sha256": "str",
+      "result_sha256": "str",
+      "status": "str",
+      "valid": "bool"
+    },
+    "guaranteed_invariants": []
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "a750b05d78eb1abb2609e193da8542561baffcc69daecf22d7888458e8f7e625"
+    "envelope_sha256": "879e2997764149a3ad8e7499c2906062df2da4799be33167040f68683f23f695"
   },
   "resource_requirements": {
     "deterministic": true,
