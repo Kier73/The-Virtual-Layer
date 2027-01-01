@@ -3,7 +3,7 @@
   "identity": "the-virtual-layer.procedural-semantic-logic-model",
   "version": "1.0.0",
   "source_repository": "The-Virtual-Layer",
-  "source_revision": "a7ce126d9aa8ccd29f15f684d972d168ae0d907a",
+  "source_revision": "ed822d00b1f6ad92c759c277cbfbd214664587cb",
   "intention": {
     "domain": "procedural-semantic-inference",
     "goal": "Compile source-pinned observations into typed semantic propositions, preserve K3 uncertainty and contradiction evidence, support bounded foraging and multimodal observation, and emit independently auditable motion receipts.",
@@ -104,23 +104,23 @@
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_core.py",
       "entrypoint": "adapters.intelligence.pslm_core",
-      "sha256": "0da60a0009207ebb93e385e153606da2cf2980afb3edf0dba958240637ae57e8",
-      "size_bytes": 92978
+      "sha256": "d0edfccafde9ba1b7bb6a192f9cd7d931b78048b4fc69e40d1c2540f091fceee",
+      "size_bytes": 96799
     },
     {
       "artifact_id": "pslm_runtime",
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_runtime.py",
       "entrypoint": "adapters.intelligence.pslm_runtime",
-      "sha256": "454cb9d1edb368c9e7e3a16ef13b9658f87dd1f99bf2fa8f3e0dd4a43bb61a37",
-      "size_bytes": 30798
+      "sha256": "db02e2b87d1f0bbcb52f85d1ac6c7367e0f57c430f821a450db93bd0b2cf8982",
+      "size_bytes": 30708
     },
     {
       "artifact_id": "pslm_frontiers",
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_frontiers.py",
       "entrypoint": "adapters.intelligence.pslm_frontiers",
-      "sha256": "75dd6bd166bc823d26613d75913a0f42019bf734d29cb44315d1ebd51ee207c2",
+      "sha256": "a7121c4eda3e3ee64780634c4b806873e302861d30b411cf4b14d14cadd7694b",
       "size_bytes": 51699
     }
   ],
@@ -165,6 +165,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "87391cb22ceff41261bf25e82c61987593ce323d0e0c05cee9f6570c199e5b16"
+    "envelope_sha256": "bf7598677cae9e8f3696a96200d1c278baae8ab4138e1843a3caa1596538c627"
   }
 }
