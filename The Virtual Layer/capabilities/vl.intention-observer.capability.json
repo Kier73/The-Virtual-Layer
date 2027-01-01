@@ -113,7 +113,8 @@
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "f3acbefaf7ed54f4196b7852ab865006f4981b4152db31f879a68b9c65d40687"
+    "producer": "The-Virtual-Layer",
+    "envelope_sha256": "91dd7cd583d4668a4490c952e8f7c9cbad1c383b54152450033be7cacc165af9"
   },
   "resource_requirements": {
     "deterministic": true,
