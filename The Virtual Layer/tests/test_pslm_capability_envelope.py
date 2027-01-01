@@ -7,7 +7,7 @@ from adapters.intelligence.pslm_agent_ir import execute_pslm_agent_program
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = REPO_ROOT / "The Virtual Layer"
 MANIFEST_PATH = REPO_ROOT / "capabilities" / "the-virtual-layer.procedural-semantic-logic-model.capability.json"
 EXPECTED_TOP_LEVEL_KEYS = {
     "schema", "identity", "version", "source_repository", "source_revision",
@@ -50,8 +50,9 @@ def test_pslm_capability_envelope_has_exact_15_key_wire_shape_and_valid_digest()
 
 def test_pslm_capability_artifacts_are_pinned_to_exact_bytes_and_sizes():
     envelope = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert envelope["executable_artifacts"][0]["pythonpath"] == ["The Virtual Layer"]
     for artifact in envelope["executable_artifacts"]:
-        path = PROJECT_ROOT / artifact["path"]
+        path = REPO_ROOT / artifact["path"]
         payload = path.read_bytes()
         assert len(payload) == artifact["size_bytes"], artifact["path"]
         assert sha256(payload) == artifact["sha256"], artifact["path"]
