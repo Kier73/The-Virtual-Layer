@@ -1,0 +1,171 @@
+{
+  "schema": "vl.capability-envelope.v1",
+  "identity": "the-virtual-layer.procedural-semantic-logic-model",
+  "version": "1.0.0",
+  "source_repository": "The-Virtual-Layer",
+  "source_revision": "ed822d00b1f6ad92c759c277cbfbd214664587cb",
+  "intention": {
+    "domain": "procedural-semantic-inference",
+    "goal": "Compile source-pinned observations into typed semantic propositions, preserve K3 uncertainty and contradiction evidence, support bounded foraging and multimodal observation, and emit independently auditable motion receipts.",
+    "operations": [
+      "pslm.init",
+      "pslm.ingest_payload",
+      "pslm.observe_url",
+      "pslm.forage",
+      "pslm.stream_vision",
+      "pslm.query",
+      "pslm.realize",
+      "pslm.foraging_plan",
+      "pslm.snapshot",
+      "pslm.restore",
+      "pslm.vllang_bridge",
+      "pslm.emit_receipt"
+    ],
+    "tags": [
+      "pslm",
+      "procedural-semantics",
+      "semantic-logic",
+      "k3",
+      "cellular-sheaf",
+      "provenance",
+      "epistemic-foraging",
+      "vl-lang",
+      "streaming-observation"
+    ]
+  },
+  "input_contract": {
+    "schema": "vl.pslm-agent-program.v1",
+    "media_type": "application/json",
+    "required_fields": [
+      "schema",
+      "ops"
+    ],
+    "field_types": {
+      "schema": "str",
+      "ops": "list"
+    },
+    "required_invariants": [
+      "program_schema_exact",
+      "nonempty_typed_operations"
+    ]
+  },
+  "output_contract": {
+    "schema": "vl.pslm-agent-result.v1",
+    "media_type": "application/json",
+    "provided_fields": [
+      "schema",
+      "status",
+      "program_sha256",
+      "op_count",
+      "results",
+      "pslm_receipt",
+      "vllang_receipt",
+      "snapshot_digest"
+    ],
+    "field_types": {
+      "schema": "str",
+      "status": "str",
+      "program_sha256": "str",
+      "op_count": "int",
+      "results": "list",
+      "pslm_receipt": "dict",
+      "vllang_receipt": "any",
+      "snapshot_digest": "any"
+    },
+    "guaranteed_invariants": [
+      "receipt_digest_verified",
+      "k3_unknown_preserved",
+      "bounded_observation_windows",
+      "binary_vision_not_compiled_as_text",
+      "degraded_status_propagates_refusal"
+    ]
+  },
+  "invariants": [
+    "Source-derived propositions retain source pins, temporal bounds, scope, and modality.",
+    "Kleene K3 UNKNOWN is preserved when available observations do not decide a proposition.",
+    "Contradictory claims remain context-scoped or quarantined rather than silently collapsed.",
+    "External observation is bounded by explicit per-URL and local observation-window limits.",
+    "Binary vision media is observed as opaque bytes unless an explicit supported textual media type is declared.",
+    "Agent refusals, source drift, and aborted operations propagate to DEGRADED or REFUSED results.",
+    "Motion receipts are independently digest-verifiable and use zero-float canonical wire fields."
+  ],
+  "dependencies": [],
+  "executable_artifacts": [
+    {
+      "artifact_id": "pslm_agent_ir",
+      "kind": "python_module",
+      "path": "adapters/intelligence/pslm_agent_ir.py",
+      "entrypoint": "adapters.intelligence.pslm_agent_ir:execute_pslm_agent_program",
+      "sha256": "244486ba2013a1f449fbd990f5b7ab2827a05a489b60c5795b5d6f1cf82032ea",
+      "size_bytes": 29049
+    },
+    {
+      "artifact_id": "pslm_core",
+      "kind": "python_module",
+      "path": "adapters/intelligence/pslm_core.py",
+      "entrypoint": "adapters.intelligence.pslm_core",
+      "sha256": "cab36cb5070e76911a393b4e09bbc424b95603c84dcd7578cece2ee12fee9be3",
+      "size_bytes": 96799
+    },
+    {
+      "artifact_id": "pslm_runtime",
+      "kind": "python_module",
+      "path": "adapters/intelligence/pslm_runtime.py",
+      "entrypoint": "adapters.intelligence.pslm_runtime",
+      "sha256": "2fa4cb0dc429af397e7381cdf0ecf612884a8bbfdfd724128ec4a8d87e1adc73",
+      "size_bytes": 30708
+    },
+    {
+      "artifact_id": "pslm_frontiers",
+      "kind": "python_module",
+      "path": "adapters/intelligence/pslm_frontiers.py",
+      "entrypoint": "adapters.intelligence.pslm_frontiers",
+      "sha256": "75dd6bd166bc823d26613d75913a0f42019bf734d29cb44315d1ebd51ee207c2",
+      "size_bytes": 51699
+    }
+  ],
+  "verification_evidence": {
+    "status": "VERIFIED",
+    "verifier": "GitHub Actions PSLM focused verification workflow",
+    "evidence_digest": "a807a537c496ff4b84a2706f5a9bc4826f93c362afc8999f777a1d05d1804832",
+    "checks_passed": 33,
+    "workflow": "PSLM focused verification",
+    "workflow_run_id": 53082715754,
+    "source_revision": "b384a8d4afff545ece121be8e3db25c0b8b877ab",
+    "result": "success",
+    "passed_tests": 33,
+    "test_vectors": [
+      "The Virtual Layer/tests/test_pslm_core.py",
+      "The Virtual Layer/tests/test_pslm_runtime_and_audit.py",
+      "The Virtual Layer/tests/test_pslm_agent_cli_and_vllang.py",
+      "The Virtual Layer/tests/test_pslm_mcp_daemon_and_frontiers.py",
+      "The Virtual Layer/tests/test_pslm_capability_envelope.py"
+    ]
+  },
+  "resource_requirements": {
+    "max_memory_mb": 256,
+    "max_time_ms": 120000,
+    "network_required": true,
+    "external_packages": [
+      "numpy>=1.26 (optional acceleration; pure-Python fallback supported)"
+    ]
+  },
+  "compatibility": {
+    "python_min": "3.12",
+    "platforms": [
+      "linux",
+      "windows",
+      "darwin"
+    ],
+    "zero_float_wire": false,
+    "protocol_version": "vl.capability-envelope.v1"
+  },
+  "provenance": {
+    "created_by": "Kier73",
+    "created_at": "2026-12-31T22:25:02Z",
+    "parent_capabilities": [],
+    "lineage_kind": "atomic_peer",
+    "supersedes": null,
+    "envelope_sha256": "878d6a4f082bda310951e047b36452171169b34c33e18420482dc764522e5413"
+  }
+}

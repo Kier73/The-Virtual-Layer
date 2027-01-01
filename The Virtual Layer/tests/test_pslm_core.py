@@ -15,6 +15,7 @@ from adapters.intelligence.pslm_core import (
     ProceduralLM,
     Scope,
     SheafTruthAuditor,
+    SourcePin,
     TemporalBounds,
     TypedProp,
     verify_pslm_motion_receipt,
@@ -255,6 +256,85 @@ def test_sheaf_truth_auditor_three_way_resolution_and_k3() -> None:
     assert auditor.eval_k3("pluto", "is_a", "planet", context_id="iau_1930")[0] is K3.FALSE
 
 
+def test_provenance_references_follow_active_claims_and_horn_premises() -> None:
+    engine = InMotionPSLM(max_local_bytes=8192)
+    pin_a = SourcePin(
+        url="https://fixture.test/a",
+        payload_sha256="a" * 64,
+        media_type="text/plain",
+        byte_start=0,
+        byte_end=12,
+    )
+    pid_a = engine.provenance.intern(pin_a)
+    prop_a = TypedProp(
+        "pluto", "is_a", "planet",
+        scope=Scope(context_id="ctx_a"),
+        temporal=TemporalBounds(1),
+    )
+    assert engine.sheaf.audit_and_admit(prop_a, pid_a).action == "ADMIT"
+    engine._retain_horn_pin(prop_a.triple, pid_a)
+    engine._reconcile_provenance()
+    assert engine.provenance.refcount(pid_a) == 2
+
+    # One source pin may support claims in multiple contexts. Superseding one
+    # context must not hide or release the still-active claim in another.
+    pid_a_other = engine.provenance.intern(pin_a)
+    prop_a_other = TypedProp(
+        "pluto", "is_a", "planet",
+        scope=Scope(context_id="ctx_b"),
+        temporal=TemporalBounds(1),
+    )
+    assert engine.sheaf.audit_and_admit(prop_a_other, pid_a_other).action == "ADMIT"
+    engine._retain_horn_pin(prop_a_other.triple, pid_a_other)
+    engine._reconcile_provenance()
+    assert engine.provenance.refcount(pid_a) == 4
+
+    pin_b = SourcePin(
+        url="https://fixture.test/b",
+        payload_sha256="b" * 64,
+        media_type="text/plain",
+        byte_start=0,
+        byte_end=13,
+    )
+    pid_b = engine.provenance.intern(pin_b)
+    prop_b = TypedProp(
+        "pluto", "not_is_a", "planet", polarity="NEG",
+        scope=Scope(context_id="ctx_a"),
+        temporal=TemporalBounds(10),
+    )
+    assert engine.sheaf.audit_and_admit(prop_b, pid_b).action == "TEMPORAL_SUPERSESSION"
+    engine._retain_horn_pin(prop_b.triple, pid_b)
+    engine._reconcile_provenance()
+    assert engine.provenance.refcount(pid_a) == 3  # ctx_b claim + two live Horn references
+    assert engine.sheaf.eval_k3("pluto", "is_a", "planet", context_id="ctx_b")[0] is K3.TRUE
+
+    # DRed removes the old Horn premise references, but the independent ctx_b
+    # claim keeps the shared source pin alive.
+    engine._release_pruned_horn_pins([prop_a.triple])
+    assert engine.provenance.refcount(pid_a) == 1
+    assert engine.provenance.get(pid_a) is not None
+
+    pin_c = SourcePin(
+        url="https://fixture.test/c",
+        payload_sha256="c" * 64,
+        media_type="text/plain",
+        byte_start=0,
+        byte_end=14,
+    )
+    pid_c = engine.provenance.intern(pin_c)
+    prop_c = TypedProp(
+        "pluto", "not_is_a", "planet", polarity="NEG",
+        scope=Scope(context_id="ctx_b"),
+        temporal=TemporalBounds(11),
+    )
+    assert engine.sheaf.audit_and_admit(prop_c, pid_c).action == "TEMPORAL_SUPERSESSION"
+    engine._reconcile_provenance()
+    assert engine.provenance.get(pid_a) is None
+    assert engine.provenance.refcount(pid_b) == 2
+    assert engine.provenance.refcount(pid_c) == 1
+    assert engine.provenance.orphan_count == 0
+
+
 def test_in_motion_pslm_bounded_ram_ssrf_304_drift_and_receipt() -> None:
     u_birds = _u("https", "docs.fixture/birds")
     u_mut = _u("https", "docs.fixture/mutating")
@@ -289,6 +369,8 @@ def test_in_motion_pslm_bounded_ram_ssrf_304_drift_and_receipt() -> None:
     r1 = engine.observe_url(u_birds)
     assert r1["status"] == "OK" and r1["admitted"] == 4
     assert r1["peak_resident_bytes"] <= 8192
+    assert engine.provenance.orphan_count == 0
+    assert all(engine.provenance.get(pid) is not None for pins in engine._triple_pins.values() for pid in pins)
 
     # 3. Repeat fetch hits 304 Not Modified (zero body bytes)
     r2 = engine.observe_url(u_birds)
@@ -312,6 +394,15 @@ def test_in_motion_pslm_bounded_ram_ssrf_304_drift_and_receipt() -> None:
     assert receipt["conditional_304_hits"] == 1
     assert receipt["drift_rejections"] == 1
     assert receipt["hallucination_ppm"] == 0
+    assert receipt["provenance_orphan_count"] == 0
+    assert receipt["provenance_reference_count"] >= receipt["provenance_pin_count"]
+    assert receipt["peak_accounted_bytes"] == receipt["peak_resident_bytes"]
+    assert receipt["whole_process_memory_bound"] == "not_claimed"
+
+    orphaned = copy.deepcopy(receipt)
+    orphaned["provenance_orphan_count"] = 1
+    with pytest.raises(ValueError, match="orphaned provenance"):
+        verify_pslm_motion_receipt(orphaned)
 
     tampered = copy.deepcopy(receipt)
     tampered["hallucination_ppm"] = 1

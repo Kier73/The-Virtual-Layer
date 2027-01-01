@@ -110,3 +110,26 @@ Any exported capability must continue to obey the exact vl.capability-envelope.v
 - Use held-out source identities and held-out semantic families, not just held-out rows from the same generator.
 - Preserve UNKNOWN where observations do not distinguish hypotheses.
 - Every cross-repository result must name the exact source revision, mapping contract, verifier, and evidence scope.
+
+
+## PSLM capability export and synaptic publication
+
+The procedural semantic logic model now has a producer-owned capability envelope at `capabilities/the-virtual-layer.procedural-semantic-logic-model.capability.json`. It preserves the exact 15 top-level keys of `vl.capability-envelope.v1`, pins the source revision and four executable Python modules by SHA-256 and byte length, and exposes `execute_pslm_agent_program` as the primary callable entrypoint. The agent IR remains the actual execution boundary; the other modules are declared support artifacts.
+
+The envelope's input/output contracts are typed and versioned separately from its source code. Its compatibility declaration does not claim zero-float output for every agent result; the motion receipt itself retains its independently verified zero-float protocol. The manifest's local regression test checks the exact key set, envelope digest, evidence digest, source artifact bytes, and a real one-operation agent execution.
+
+The existing `.github/workflows/vl-synapse.yml` already publishes `capabilities/**` changes to both ecosystem hubs when `VL_SYNAPSE_TOKEN` is available, receives peer dispatches, and runs the local strict envelope validator. The focused PSLM workflow now includes the capability manifest and its regression test, so code and capability exports are validated together.
+
+The exported envelope is the first formal PSLM node in the cross-repository capability graph. Contract-compatible edges remain hypotheses until the receiver independently verifies the source envelope, artifact bindings, typed contracts, and execution receipt.
+
+
+## Provenance ownership and memory telemetry refinement
+
+The provenance lifecycle now has two explicit owners:
+
+- **Sheaf claim ownership** is derived from the current claim map. Temporal replacement removes the old claim reference; a shared source pin remains alive if another context still uses it.
+- **Horn premise ownership** is tracked independently in `_triple_pins`. Each retained Horn premise adds a reference; DRed pruning releases those references without deleting a pin that still supports an active sheaf claim.
+
+`ProvenanceIndex.reconcile_refcounts` recomputes reference counts from these authoritative owner maps after admission, quarantine, temporal replacement, and pruning. This prevents both stale references and premature release of a pin shared by another context. K3 evaluation now reads current claims directly instead of globally filtering a pin ID that may still be active elsewhere.
+
+Motion receipts now report live pin count, reference count, orphan count, provenance payload bytes, and a separately named accounted peak. The old receipt key set remains accepted by both Python and JavaScript auditors; the extended key set is validated when present. The receipt explicitly says that whole-process memory is not claimed. Observation-window/provenance over-budget results are no longer clamped into an apparently valid value.
