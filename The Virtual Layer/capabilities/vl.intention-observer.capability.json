@@ -8,7 +8,12 @@
     ],
     "python": ">=3.11"
   },
-  "dependencies": [],
+  "dependencies": [
+    {
+      "identity": "filevisor.range-bus-session",
+      "version_constraint": ">=1.0.0,<2.0.0"
+    }
+  ],
   "executable_artifacts": [
     {
       "entrypoint": "vl.intention_runtime:execute_intention_capability",
@@ -114,7 +119,7 @@
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
     "producer": "The-Virtual-Layer",
-    "envelope_sha256": "91dd7cd583d4668a4490c952e8f7c9cbad1c383b54152450033be7cacc165af9"
+    "envelope_sha256": "b500038b744472171d3e17410808b41ae98b6f11697ba0336bad194c38efc18c"
   },
   "resource_requirements": {
     "deterministic": true,
