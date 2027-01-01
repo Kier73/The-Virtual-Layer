@@ -48,28 +48,16 @@
   ],
   "identity": "vl.compounding-meta-loop",
   "input_contract": {
-    "properties": {
-      "bulk_section_bytes": {
-        "min": 1024,
-        "type": "integer"
-      },
-      "bulk_sections": {
-        "min": 1,
-        "type": "integer"
-      },
-      "vl_repo_root": {
-        "min_length": 1,
-        "type": "string"
-      },
-      "workspace_root": {
-        "min_length": 1,
-        "type": "string"
-      }
-    },
-    "required": [],
     "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "media_type": "application/json",
+    "required_fields": [],
+    "field_types": {
+      "bulk_section_bytes": "int",
+      "bulk_sections": "int",
+      "vl_repo_root": "str",
+      "workspace_root": "str"
+    },
+    "required_invariants": []
   },
   "intention": {
     "domain": "multi-generation-capability-compounding",
@@ -92,112 +80,18 @@
     ]
   },
   "invariants": [
-    {
-      "description": "Compounding meta-loop report status is verified",
-      "field": "status",
-      "id": "inv.status_verified",
-      "op": "eq",
-      "value": "verified"
-    },
-    {
-      "description": "Strict monotone capability growth across Gen 0 -> Gen 1 -> Gen 2",
-      "field": "gen_growth_strict",
-      "id": "inv.gen_growth_strict",
-      "op": "eq",
-      "value": true
-    },
-    {
-      "description": "Gen 1 is reused as a first-class primitive inside Gen 2",
-      "field": "gen2.gen1_reused_as_primitive",
-      "id": "inv.gen1_reused_in_gen2",
-      "op": "eq",
-      "value": true
-    },
-    {
-      "description": "Automated meta-improvement 1.0.0 -> 1.1.0 is verified and promoted",
-      "field": "meta_upgrade_promoted",
-      "id": "inv.meta_upgrade_promoted",
-      "op": "eq",
-      "value": true
-    },
-    {
-      "description": "All adversarial meta-regressions are rejected fail-closed",
-      "field": "adversarial_rejections_all_enforced",
-      "id": "inv.adversarial_rejections_enforced",
-      "op": "eq",
-      "value": true
-    },
-    {
-      "description": "Canonical report digest is valid 64-hex SHA-256",
-      "field": "report_sha256",
-      "id": "inv.report_sha256",
-      "op": "sha256_hex"
-    },
-    {
-      "description": "Compounding ledger head is valid 64-hex SHA-256",
-      "field": "compounding_ledger_head",
-      "id": "inv.ledger_head_sha256",
-      "op": "sha256_hex"
-    }
+    "inv.adversarial_rejections_enforced",
+    "inv.gen1_reused_in_gen2",
+    "inv.gen_growth_strict",
+    "inv.ledger_head_sha256",
+    "inv.meta_upgrade_promoted",
+    "inv.report_sha256",
+    "inv.status_verified"
   ],
   "output_contract": {
-    "properties": {
-      "adversarial_rejections_all_enforced": {
-        "type": "boolean"
-      },
-      "compounding_curve": {
-        "type": "object"
-      },
-      "compounding_ledger": {
-        "min_items": 3,
-        "type": "array"
-      },
-      "compounding_ledger_head": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "gen0": {
-        "type": "object"
-      },
-      "gen1": {
-        "type": "object"
-      },
-      "gen2": {
-        "type": "object"
-      },
-      "gen_growth_strict": {
-        "type": "boolean"
-      },
-      "meta_improvement": {
-        "type": "object"
-      },
-      "meta_upgrade_promoted": {
-        "type": "boolean"
-      },
-      "report_sha256": {
-        "max_length": 64,
-        "min_length": 64,
-        "type": "string"
-      },
-      "schema": {
-        "enum": [
-          "vl.compounding-meta-loop-report.v1"
-        ],
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "verified"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "schema",
-      "status",
-      "gen_growth_strict",
-      "meta_upgrade_promoted",
+    "schema": "vl.contract.v1",
+    "media_type": "application/json",
+    "provided_fields": [
       "adversarial_rejections_all_enforced",
       "compounding_curve",
       "compounding_ledger",
@@ -205,18 +99,35 @@
       "gen0",
       "gen1",
       "gen2",
+      "gen_growth_strict",
       "meta_improvement",
-      "report_sha256"
+      "meta_upgrade_promoted",
+      "report_sha256",
+      "schema",
+      "status"
     ],
-    "schema": "vl.contract.v1",
-    "type": "object",
-    "media_type": "application/json"
+    "field_types": {
+      "adversarial_rejections_all_enforced": "bool",
+      "compounding_curve": "dict",
+      "compounding_ledger": "list",
+      "compounding_ledger_head": "str",
+      "gen0": "dict",
+      "gen1": "dict",
+      "gen2": "dict",
+      "gen_growth_strict": "bool",
+      "meta_improvement": "dict",
+      "meta_upgrade_promoted": "bool",
+      "report_sha256": "str",
+      "schema": "str",
+      "status": "str"
+    },
+    "guaranteed_invariants": []
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-29T16:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "9db01cd7c0951a8032c080a0978d48053e403cb6031618613d0856eb395d7d7d",
+    "envelope_sha256": "772a12ae0a70643962d9495fd5b7d26ea3614b7e22c7e29998b40898cbab3d03",
     "parent_capabilities": [
       "vl.intention-observer",
       "vl.rup-verifier",
