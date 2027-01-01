@@ -127,18 +127,19 @@
   "verification_evidence": {
     "status": "VERIFIED",
     "verifier": "GitHub Actions PSLM focused verification workflow",
-    "evidence_digest": "cb69c0dbd6608503ffd341ad7d96d8001599bbb0544678d1ec7f70ad5e139536",
-    "checks_passed": 28,
+    "evidence_digest": "a807a537c496ff4b84a2706f5a9bc4826f93c362afc8999f777a1d05d1804832",
+    "checks_passed": 33,
     "workflow": "PSLM focused verification",
-    "workflow_run_id": 53048143337,
-    "source_revision": "0d0c4d6af0517998ee86b7a1b0a0edd047d65b37",
+    "workflow_run_id": 53082715754,
+    "source_revision": "b384a8d4afff545ece121be8e3db25c0b8b877ab",
     "result": "success",
-    "passed_tests": 28,
+    "passed_tests": 33,
     "test_vectors": [
       "The Virtual Layer/tests/test_pslm_core.py",
       "The Virtual Layer/tests/test_pslm_runtime_and_audit.py",
       "The Virtual Layer/tests/test_pslm_agent_cli_and_vllang.py",
-      "The Virtual Layer/tests/test_pslm_mcp_daemon_and_frontiers.py"
+      "The Virtual Layer/tests/test_pslm_mcp_daemon_and_frontiers.py",
+      "The Virtual Layer/tests/test_pslm_capability_envelope.py"
     ]
   },
   "resource_requirements": {
@@ -165,6 +166,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "d552f408f85b9028327ba2c3451635ff4f61a03658589d70dfba03a78a25f92b"
+    "envelope_sha256": "878d6a4f082bda310951e047b36452171169b34c33e18420482dc764522e5413"
   }
 }
