@@ -96,7 +96,7 @@
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_agent_ir.py",
       "entrypoint": "adapters.intelligence.pslm_agent_ir:execute_pslm_agent_program",
-      "sha256": "501df6b619b13cb63a0a325280be45206c29c41d09cc6191e1343ab5154cefc1",
+      "sha256": "244486ba2013a1f449fbd990f5b7ab2827a05a489b60c5795b5d6f1cf82032ea",
       "size_bytes": 29049
     },
     {
@@ -104,7 +104,7 @@
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_core.py",
       "entrypoint": "adapters.intelligence.pslm_core",
-      "sha256": "3189d0ea1fcf260fac34fe205420c308c8a4ce0c484d2ff6f7712c12920e72ff",
+      "sha256": "cab36cb5070e76911a393b4e09bbc424b95603c84dcd7578cece2ee12fee9be3",
       "size_bytes": 96799
     },
     {
@@ -112,7 +112,7 @@
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_runtime.py",
       "entrypoint": "adapters.intelligence.pslm_runtime",
-      "sha256": "1b05daecfcb25f0ba5d74eb7fb83869198684a16c6655869e7b67439ac53763f",
+      "sha256": "2fa4cb0dc429af397e7381cdf0ecf612884a8bbfdfd724128ec4a8d87e1adc73",
       "size_bytes": 30708
     },
     {
@@ -120,7 +120,7 @@
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_frontiers.py",
       "entrypoint": "adapters.intelligence.pslm_frontiers",
-      "sha256": "f888138f55f345594a2190e791408d76c04bba901ec9fa36a3df6fdc55a55fbb",
+      "sha256": "75dd6bd166bc823d26613d75913a0f42019bf734d29cb44315d1ebd51ee207c2",
       "size_bytes": 51699
     }
   ],
@@ -165,6 +165,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "db60aa423fe1aba13cf61b85c05b499667e3db1a2230126d6956bd75394aea33"
+    "envelope_sha256": "d552f408f85b9028327ba2c3451635ff4f61a03658589d70dfba03a78a25f92b"
   }
 }
