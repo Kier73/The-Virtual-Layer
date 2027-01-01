@@ -8733,7 +8733,18 @@ export function auditPslmMotionReceipt(bundle) {
     "status",
     "total_state_bytes",
   ];
-  if (!hasExactKeysJs(bundle, expectedKeys)) {
+  const extendedKeys = [
+    ...expectedKeys,
+    "memory_accounting_scope",
+    "whole_process_memory_bound",
+    "peak_accounted_bytes",
+    "provenance_pin_count",
+    "provenance_reference_count",
+    "provenance_orphan_count",
+    "provenance_bytes",
+  ];
+  const extended = hasExactKeysJs(bundle, extendedKeys);
+  if (!extended && !hasExactKeysJs(bundle, expectedKeys)) {
     throw new AuditError("PslmMotionReceipt key set mismatch");
   }
   if (bundle.schema !== "vl.pslm-motion.v1") {
@@ -8778,6 +8789,28 @@ export function auditPslmMotionReceipt(bundle) {
   const maxB = reqInt("max_local_bytes", 1);
   const hallPpm = reqInt("hallucination_ppm", 0, 1000000);
   requireSha256HexJs(bundle.prev_receipt_sha256, "prev_receipt_sha256");
+  if (extended) {
+    const accountedB = reqInt("peak_accounted_bytes", 0);
+    const pinCount = reqInt("provenance_pin_count", 0);
+    const referenceCount = reqInt("provenance_reference_count", 0);
+    const orphanCount = reqInt("provenance_orphan_count", 0);
+    reqInt("provenance_bytes", 0);
+    if (typeof bundle.memory_accounting_scope !== "string" || bundle.memory_accounting_scope.length === 0) {
+      throw new AuditError("PslmMotionReceipt invalid memory_accounting_scope");
+    }
+    if (bundle.whole_process_memory_bound !== "not_claimed") {
+      throw new AuditError("PslmMotionReceipt must not claim a whole-process memory bound");
+    }
+    if (accountedB !== peakB) {
+      throw new AuditError("PslmMotionReceipt peak_accounted_bytes mismatch");
+    }
+    if (referenceCount < pinCount) {
+      throw new AuditError("PslmMotionReceipt provenance references below live pin count");
+    }
+    if (status === "OK" && orphanCount !== 0) {
+      throw new AuditError("PslmMotionReceipt OK status contains orphaned provenance pins");
+    }
+  }
   if (totB !== axB + manB) {
     throw new AuditError("PslmMotionReceipt total_state_bytes != axiom_bytes + manifold_bytes");
   }
