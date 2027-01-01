@@ -2203,7 +2203,7 @@ class InMotionPSLM:
             "injection_sanitized_count": self._stats["injection_sanitized_count"],
             "peak_resident_bytes": self._peak_resident_bytes,
             "peak_accounted_bytes": self._peak_resident_bytes,
-            "memory_accounting_scope": "observation_window_plus_source_pin_payload_bytes; excludes Python object overhead and external vision observer state",
+            "memory_accounting_scope": "observation_window_plus_source_pin_payload_bytes; excludes Horn, manifold, cache, Python object overhead, and external vision observer state",
             "whole_process_memory_bound": "not_claimed",
             "provenance_pin_count": self.provenance.pin_count,
             "provenance_reference_count": self.provenance.reference_count,
