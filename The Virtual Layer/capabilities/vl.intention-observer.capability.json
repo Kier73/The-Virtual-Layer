@@ -45,12 +45,6 @@
   ],
   "identity": "vl.intention-observer",
   "input_contract": {
-    "schema": "vl.contract.v1",
-    "media_type": "application/json",
-    "required_fields": [
-      "intention",
-      "url"
-    ],
     "field_types": {
       "allowed_hosts": "list",
       "budget": "dict",
@@ -58,7 +52,13 @@
       "require_strong_etag": "bool",
       "url": "str"
     },
-    "required_invariants": []
+    "media_type": "application/json",
+    "required_fields": [
+      "intention",
+      "url"
+    ],
+    "required_invariants": [],
+    "schema": "vl.contract.v1"
   },
   "intention": {
     "domain": "intention-to-observation",
@@ -88,7 +88,18 @@
     "inv.strong_etag_pinned"
   ],
   "output_contract": {
-    "schema": "vl.contract.v1",
+    "field_types": {
+      "etag": "str",
+      "filevisor_receipts": "list",
+      "receipt_sha256": "str",
+      "result_sha256": "str",
+      "revision_id": "str",
+      "schema": "str",
+      "status": "str",
+      "structure": "dict",
+      "telemetry": "dict"
+    },
+    "guaranteed_invariants": [],
     "media_type": "application/json",
     "provided_fields": [
       "etag",
@@ -101,25 +112,14 @@
       "structure",
       "telemetry"
     ],
-    "field_types": {
-      "etag": "str",
-      "filevisor_receipts": "list",
-      "receipt_sha256": "str",
-      "result_sha256": "str",
-      "revision_id": "str",
-      "schema": "str",
-      "status": "str",
-      "structure": "dict",
-      "telemetry": "dict"
-    },
-    "guaranteed_invariants": []
+    "schema": "vl.contract.v1"
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "producer": "The-Virtual-Layer",
-    "envelope_sha256": "38c92f062f83e3d6a963f510036365770d3eb1b010fc3ca7d0c813fbcc4cc2c8"
+    "envelope_sha256": "4a447a79bf18626899743380ef402d84dab17f42987583bcad8e5e699e0608c1",
+    "producer": "The-Virtual-Layer"
   },
   "resource_requirements": {
     "deterministic": true,
@@ -132,25 +132,15 @@
   "source_repository": "The Virtual Layer",
   "source_revision": "546b632d86718b48550c9b49e6585004461cf54d",
   "verification_evidence": {
-    "failed_count": 0,
-    "passed": true,
-    "protocol": "FileVisor HTTP-206 Range + If-Match Strong-ETag + HTTP 412 Fail-Closed",
-    "status": "verified",
-    "suite": "tests/test_stage32_capability_and_intention_runtime.py",
     "cross_repository_handoffs": [
       {
-        "evidence_id": "filevisor-intention-observer-53163811134",
-        "evidence_status": "verified",
-        "edge_kind": "DECLARED_DEPENDENCY",
-        "provider_identity": "filevisor.range-bus-session",
-        "provider_repository": "Kier73/FileVisor",
-        "provider_revision": "0a791332d9499d09bcf8f133377ce86d57c88f96",
-        "provider_artifact_sha256": "149e0b2536440fa33891ed324f09704ea0e061faf03377947a54908cc7f3182c",
+        "consumer_artifact_sha256": "7e3b8476a00f04730592fe6bf76cd904cf97f94631b367a8e8c42f28974507ad",
         "consumer_identity": "vl.intention-observer",
         "consumer_repository": "Kier73/The-Virtual-Layer",
         "consumer_revision": "546b632d86718b48550c9b49e6585004461cf54d",
-        "consumer_artifact_sha256": "7e3b8476a00f04730592fe6bf76cd904cf97f94631b367a8e8c42f28974507ad",
-        "schema": "vl.dependency.v1",
+        "edge_kind": "DECLARED_DEPENDENCY",
+        "evidence_id": "filevisor-intention-observer-53163811134",
+        "evidence_status": "verified",
         "matched_fields": [],
         "preserved_invariants": [
           "strong_etag",
@@ -158,14 +148,24 @@
           "receipt_verified",
           "byte_budget"
         ],
+        "provider_artifact_sha256": "149e0b2536440fa33891ed324f09704ea0e061faf03377947a54908cc7f3182c",
+        "provider_identity": "filevisor.range-bus-session",
+        "provider_repository": "Kier73/FileVisor",
+        "provider_revision": "0a791332d9499d09bcf8f133377ce86d57c88f96",
+        "schema": "vl.dependency.v1",
+        "test_case": "test_real_vl_exported_capabilities_discovery_dag_and_execution",
+        "test_suite": "The Virtual Layer/tests/test_stage32_capability_and_intention_runtime.py",
+        "workflow_run_conclusion": "success",
         "workflow_run_id": 53163811134,
         "workflow_run_repository": "Kier73/The-Virtual-Layer",
-        "workflow_run_url": "https://github.com/Kier73/The-Virtual-Layer/actions/runs/53163811134",
-        "workflow_run_conclusion": "success",
-        "test_suite": "The Virtual Layer/tests/test_stage32_capability_and_intention_runtime.py",
-        "test_case": "test_real_vl_exported_capabilities_discovery_dag_and_execution"
+        "workflow_run_url": "https://github.com/Kier73/The-Virtual-Layer/actions/runs/53163811134"
       }
-    ]
+    ],
+    "failed_count": 0,
+    "passed": true,
+    "protocol": "FileVisor HTTP-206 Range + If-Match Strong-ETag + HTTP 412 Fail-Closed",
+    "status": "verified",
+    "suite": "tests/test_stage32_capability_and_intention_runtime.py"
   },
   "version": "1.0.0"
 }
