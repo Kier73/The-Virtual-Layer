@@ -3,7 +3,7 @@
   "identity": "the-virtual-layer.procedural-semantic-logic-model",
   "version": "1.0.0",
   "source_repository": "The-Virtual-Layer",
-  "source_revision": "a34ed25976835081b706f9b2889cdb5ba7b77cfd",
+  "source_revision": "a7ce126d9aa8ccd29f15f684d972d168ae0d907a",
   "intention": {
     "domain": "procedural-semantic-inference",
     "goal": "Compile source-pinned observations into typed semantic propositions, preserve K3 uncertainty and contradiction evidence, support bounded foraging and multimodal observation, and emit independently auditable motion receipts.",
@@ -87,10 +87,18 @@
   "dependencies": [],
   "executable_artifacts": [
     {
+      "artifact_id": "pslm_agent_ir",
+      "kind": "python_module",
+      "path": "adapters/intelligence/pslm_agent_ir.py",
+      "entrypoint": "adapters.intelligence.pslm_agent_ir:execute_pslm_agent_program",
+      "sha256": "6474d85cdeaecbc9afb77ad04e53b9b0c72ccc997aba06504a3ca3a30244221a",
+      "size_bytes": 29049
+    },
+    {
       "artifact_id": "pslm_core",
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_core.py",
-      "entrypoint": "adapters.intelligence.pslm_core:InMotionPSLM",
+      "entrypoint": "adapters.intelligence.pslm_core",
       "sha256": "0da60a0009207ebb93e385e153606da2cf2980afb3edf0dba958240637ae57e8",
       "size_bytes": 92978
     },
@@ -98,23 +106,15 @@
       "artifact_id": "pslm_runtime",
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_runtime.py",
-      "entrypoint": "adapters.intelligence.pslm_runtime:LiveInternetPSLMBridge",
+      "entrypoint": "adapters.intelligence.pslm_runtime",
       "sha256": "454cb9d1edb368c9e7e3a16ef13b9658f87dd1f99bf2fa8f3e0dd4a43bb61a37",
       "size_bytes": 30798
-    },
-    {
-      "artifact_id": "pslm_agent_ir",
-      "kind": "python_module",
-      "path": "adapters/intelligence/pslm_agent_ir.py",
-      "entrypoint": "adapters.intelligence.pslm_agent_ir:PSLMAgentExecutor",
-      "sha256": "f508b13b861ef9eea9ece88e439e77ed926f36c15d07c1ce6cc0eddfa403cdf4",
-      "size_bytes": 28686
     },
     {
       "artifact_id": "pslm_frontiers",
       "kind": "python_module",
       "path": "adapters/intelligence/pslm_frontiers.py",
-      "entrypoint": "adapters.intelligence.pslm_frontiers:SelfCompoundingPSLMLoop",
+      "entrypoint": "adapters.intelligence.pslm_frontiers",
       "sha256": "75dd6bd166bc823d26613d75913a0f42019bf734d29cb44315d1ebd51ee207c2",
       "size_bytes": 51699
     }
@@ -160,6 +160,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "6f0fa21593c8d8cd7b5e512e8fa33fc17ceca4cc992b1a8879ccaf1d76d88d79"
+    "envelope_sha256": "c03a0e6fe5f06bdea58f6d51e22e383194ef272b57c19e7b825c9307b5313f1c"
   }
 }
