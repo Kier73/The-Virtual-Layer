@@ -211,11 +211,10 @@ class LiveInternetPSLMBridge:
             self._observed_history.append(rep)
             return rep
 
-        if self.observer.peak_resident_bytes > self.pslm._peak_resident_bytes:
-            self.pslm._peak_resident_bytes = min(
-                self.pslm.max_local_bytes,
-                self.observer.peak_resident_bytes,
-            )
+        self.pslm._peak_resident_bytes = max(
+            self.pslm._peak_resident_bytes,
+            self.observer.peak_resident_bytes,
+        )
 
         if doc.from_304_cache:
             self.pslm._stats["conditional_304_hits"] += 1
