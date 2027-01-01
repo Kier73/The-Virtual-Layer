@@ -3,6 +3,9 @@ name: PSLM focused verification
 on:
   pull_request:
     paths:
+      - "capabilities/**"
+      - ".github/workflows/vl-synapse.yml"
+      - "The Virtual Layer/tests/test_pslm_capability_envelope.py"
       - "The Virtual Layer/adapters/intelligence/pslm_*.py"
       - "The Virtual Layer/tests/test_pslm_*.py"
       - "The Virtual Layer/python/vl/__main__.py"
@@ -15,6 +18,9 @@ on:
       - main
       - "pslm/**"
     paths:
+      - "capabilities/**"
+      - ".github/workflows/vl-synapse.yml"
+      - "The Virtual Layer/tests/test_pslm_capability_envelope.py"
       - "The Virtual Layer/adapters/intelligence/pslm_*.py"
       - "The Virtual Layer/tests/test_pslm_*.py"
       - "The Virtual Layer/python/vl/__main__.py"
@@ -59,3 +65,4 @@ jobs:
           tests/test_pslm_runtime_and_audit.py
           tests/test_pslm_agent_cli_and_vllang.py
           tests/test_pslm_mcp_daemon_and_frontiers.py
+          tests/test_pslm_capability_envelope.py
