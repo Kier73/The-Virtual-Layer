@@ -398,6 +398,11 @@ def test_in_motion_pslm_bounded_ram_ssrf_304_drift_and_receipt() -> None:
     assert receipt["peak_accounted_bytes"] == receipt["peak_resident_bytes"]
     assert receipt["whole_process_memory_bound"] == "not_claimed"
 
+    orphaned = copy.deepcopy(receipt)
+    orphaned["provenance_orphan_count"] = 1
+    with pytest.raises(ValueError, match="orphaned provenance"):
+        verify_pslm_motion_receipt(orphaned)
+
     tampered = copy.deepcopy(receipt)
     tampered["hallucination_ppm"] = 1
     with pytest.raises(ValueError, match="receipt_digest mismatch"):
