@@ -119,7 +119,7 @@
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
     "producer": "The-Virtual-Layer",
-    "envelope_sha256": "b500038b744472171d3e17410808b41ae98b6f11697ba0336bad194c38efc18c"
+    "envelope_sha256": "38c92f062f83e3d6a963f510036365770d3eb1b010fc3ca7d0c813fbcc4cc2c8"
   },
   "resource_requirements": {
     "deterministic": true,
@@ -136,7 +136,36 @@
     "passed": true,
     "protocol": "FileVisor HTTP-206 Range + If-Match Strong-ETag + HTTP 412 Fail-Closed",
     "status": "verified",
-    "suite": "tests/test_stage32_capability_and_intention_runtime.py"
+    "suite": "tests/test_stage32_capability_and_intention_runtime.py",
+    "cross_repository_handoffs": [
+      {
+        "evidence_id": "filevisor-intention-observer-53163811134",
+        "evidence_status": "verified",
+        "edge_kind": "DECLARED_DEPENDENCY",
+        "provider_identity": "filevisor.range-bus-session",
+        "provider_repository": "Kier73/FileVisor",
+        "provider_revision": "0a791332d9499d09bcf8f133377ce86d57c88f96",
+        "provider_artifact_sha256": "149e0b2536440fa33891ed324f09704ea0e061faf03377947a54908cc7f3182c",
+        "consumer_identity": "vl.intention-observer",
+        "consumer_repository": "Kier73/The-Virtual-Layer",
+        "consumer_revision": "546b632d86718b48550c9b49e6585004461cf54d",
+        "consumer_artifact_sha256": "7e3b8476a00f04730592fe6bf76cd904cf97f94631b367a8e8c42f28974507ad",
+        "schema": "vl.dependency.v1",
+        "matched_fields": [],
+        "preserved_invariants": [
+          "strong_etag",
+          "range_integrity",
+          "receipt_verified",
+          "byte_budget"
+        ],
+        "workflow_run_id": 53163811134,
+        "workflow_run_repository": "Kier73/The-Virtual-Layer",
+        "workflow_run_url": "https://github.com/Kier73/The-Virtual-Layer/actions/runs/53163811134",
+        "workflow_run_conclusion": "success",
+        "test_suite": "The Virtual Layer/tests/test_stage32_capability_and_intention_runtime.py",
+        "test_case": "test_real_vl_exported_capabilities_discovery_dag_and_execution"
+      }
+    ]
   },
   "version": "1.0.0"
 }
