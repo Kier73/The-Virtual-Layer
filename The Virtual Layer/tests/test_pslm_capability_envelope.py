@@ -70,7 +70,7 @@ def test_pslm_verification_evidence_is_recomputable_and_points_to_existing_suite
     }
     assert evidence["status"] == "VERIFIED"
     assert evidence["result"] == "success"
-    assert evidence["checks_passed"] == evidence["passed_tests"] == 28
+    assert evidence["checks_passed"] == evidence["passed_tests"] == 33
     assert evidence["evidence_digest"] == sha256(canonical_bytes(payload))
     for relative in evidence["test_vectors"]:
         assert (REPO_ROOT / relative).is_file()
