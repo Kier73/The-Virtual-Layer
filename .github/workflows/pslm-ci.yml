@@ -6,6 +6,7 @@ on:
       - "capabilities/**"
       - ".github/workflows/vl-synapse.yml"
       - "The Virtual Layer/tests/test_pslm_capability_envelope.py"
+      - "The Virtual Layer/tests/test_stage32_capability_and_intention_runtime.py"
       - "The Virtual Layer/verifiers/audit.py"
       - "The Virtual Layer/verifiers/audit.mjs"
       - "The Virtual Layer/adapters/intelligence/pslm_*.py"
@@ -39,7 +40,7 @@ permissions:
 jobs:
   pslm:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       FILEVISOR_SRC: ${{ github.workspace }}/peer/FileVisor/src
     steps:
@@ -50,7 +51,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Kier73/FileVisor
-          ref: 68ba7f50e3718a092774e600f75bb333b953826d
+          ref: 1395525b41a1ed72628e80962cec4224e5d3bbdc
           path: peer/FileVisor
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -70,3 +71,4 @@ jobs:
           tests/test_pslm_agent_cli_and_vllang.py
           tests/test_pslm_mcp_daemon_and_frontiers.py
           tests/test_pslm_capability_envelope.py
+          tests/test_stage32_capability_and_intention_runtime.py
