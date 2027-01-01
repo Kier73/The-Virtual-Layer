@@ -165,6 +165,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "bf7598677cae9e8f3696a96200d1c278baae8ab4138e1843a3caa1596538c627"
+    "envelope_sha256": "9b2eaa9bde1c9929c8ed5e5e5a0e28671e093728462c4ebdaa68edb5b317f480"
   }
 }
