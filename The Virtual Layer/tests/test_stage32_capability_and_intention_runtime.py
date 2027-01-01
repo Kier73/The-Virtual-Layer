@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 import socket
 import struct
@@ -42,6 +43,8 @@ from typing import Any
 import pytest
 
 VL_ROOT = Path(__file__).resolve().parents[1]
+FILEVISOR_SRC = Path(os.environ.get("FILEVISOR_SRC", str(VL_ROOT.parents[1] / "FileVisor-main" / "src"))).resolve()
+FILEVISOR_ROOT = FILEVISOR_SRC.parent
 for _p in (str(VL_ROOT / "python"), str(VL_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -975,6 +978,13 @@ def test_real_vl_exported_capabilities_discovery_dag_and_execution() -> None:
     resolver = CapabilityResolver()
     discovered = resolver.discover([VL_ROOT], strict=True)
     assert resolver.rejected_manifests == []
+
+    # Register the exact FileVisor capability required by vl.intention-observer.
+    # This exercises dependency closure against the real peer manifest and source artifact.
+    filevisor_manifest = FILEVISOR_ROOT / "capabilities" / "filevisor.range-bus-session.capability.json"
+    filevisor_envelope = load_capability_envelope(filevisor_manifest, repo_root=FILEVISOR_ROOT)
+    resolver.register_envelope(filevisor_envelope, repo_root=FILEVISOR_ROOT)
+
     discovered_ids = {c.identity for c in discovered}
     assert {
         "vl.intention-observer",
@@ -1055,6 +1065,10 @@ def test_real_vl_exported_capabilities_discovery_dag_and_execution() -> None:
             },
         )
         assert verify_execution_receipt(obs_cap_receipt) is True
+        assert [d["identity"] for d in obs_cap_receipt.data["dependency_plan"]] == [
+            "filevisor.range-bus-session",
+            "vl.intention-observer",
+        ]
         assert obs_cap_receipt.output["telemetry"]["observation_ratio"] < 0.005
         assert verify_intention_observation_receipt(obs_cap_receipt.output) is True
 
@@ -1065,6 +1079,7 @@ def test_real_vl_exported_capabilities_discovery_dag_and_execution() -> None:
         )
         assert verify_execution_receipt(dag_receipt) is True
         assert [d["identity"] for d in dag_receipt.data["dependency_plan"]] == [
+            "filevisor.range-bus-session",
             "vl.intention-observer",
             "vl.rup-verifier",
             "vl.remote-proof-observer",
