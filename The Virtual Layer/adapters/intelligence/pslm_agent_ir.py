@@ -628,10 +628,18 @@ class PSLMAgentExecutor:
         raise ValueError(f"Unknown PSLM agent op {op_name!r}.")
 
 
+def execute_pslm_agent_program(program: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute one typed PSLM JSON-IR program through the capability entrypoint."""
+    if not isinstance(program, Mapping):
+        raise TypeError("PSLM capability input must be a mapping.")
+    return PSLMAgentExecutor().execute_program(program)
+
+
 __all__ = [
     "PSLM_AGENT_PROGRAM_SCHEMA",
     "PSLM_AGENT_RESULT_SCHEMA",
     "PSLMAgentExecutor",
+    "execute_pslm_agent_program",
     "get_pslm_agent_schema",
     "parse_pslm_dsl",
 ]
