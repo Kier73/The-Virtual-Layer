@@ -25,7 +25,7 @@ with The Virtual Layer (`VL-E`) in-motion architecture:
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -866,6 +866,35 @@ class ProvenanceIndex:
     @property
     def resident_bytes(self) -> int:
         return sum(p.byte_cost() for p in self._pins.values())
+
+    @property
+    def pin_count(self) -> int:
+        return len(self._pins)
+
+    @property
+    def reference_count(self) -> int:
+        return sum(max(0, count) for count in self._refcounts.values())
+
+    @property
+    def orphan_count(self) -> int:
+        return sum(1 for pid in self._pins if self._refcounts.get(pid, 0) <= 0)
+
+    def refcount(self, pid: int) -> int:
+        return self._refcounts.get(pid, 0)
+
+    def incref(self, pid: int) -> None:
+        if pid not in self._pins:
+            raise KeyError(f"Unknown provenance pin id {pid}.")
+        self._refcounts[pid] += 1
+
+    def reconcile_refcounts(self, expected: Mapping[int, int]) -> int:
+        """Set pin references from authoritative sheaf claims + live Horn premises."""
+        for pid in list(self._pins):
+            count = expected.get(pid, 0)
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(f"Invalid provenance reference count for pin {pid}: {count!r}")
+            self._refcounts[pid] = count
+        return self.sweep_unreferenced()
 
     def intern(self, pin: SourcePin) -> int:
         key = (pin.url, pin.payload_sha256, pin.byte_start, pin.byte_end)
@@ -1731,6 +1760,9 @@ class SheafTruthAuditor:
         trial_signs[ctx] = sign
         consistent, bad_edges = self._run_exact_sheaf_check(trial_signs)
         if consistent:
+            previous = existing.get(ctx)
+            if previous is not None and previous[2] != pin_id:
+                self._superseded_pins.add(previous[2])
             existing[ctx] = (sign, prop.temporal.observed_tick, pin_id, prop)
             return SheafDecision(
                 action="ADMIT",
@@ -1776,17 +1808,23 @@ class SheafTruthAuditor:
             resolved_scope=ctx,
         )
 
+    def active_pin_ids(self) -> tuple[int, ...]:
+        """Return one pin reference for every currently active context claim."""
+        return tuple(
+            claim[2]
+            for claims in self._stalk_claims.values()
+            for claim in claims.values()
+        )
+
     def eval_k3(
         self, s: str, r: str, o: str, context_id: str | None = None
     ) -> tuple[K3, str, dict[str, str]]:
         """Evaluate proposition in Kleene K3 without collapsing contested fibers."""
         probe = TypedProp(s=s, rel=r, o=o, polarity="NEG" if r in ("cannot", "not_is_a", "lacks") else "POS")
         slot, want_sign = self._canonical_slot(probe)
-        claims = {
-            c: v
-            for c, v in self._stalk_claims.get(slot, {}).items()
-            if v[2] not in self._superseded_pins
-        }
+        # _stalk_claims contains only current claims. Superseded pin IDs are
+        # historical evidence and may still be active in another context.
+        claims = dict(self._stalk_claims.get(slot, {}))
         if not claims:
             return K3.UNKNOWN, "NO_EVIDENCE", {}
         if context_id is not None:
@@ -1856,6 +1894,22 @@ class InMotionPSLM:
         self._peak_resident_bytes = 0
         self._refusals: list[RefusalRecord] = []
         self._triple_pins: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+
+    def _reconcile_provenance(self) -> int:
+        expected: Counter[int] = Counter(self.sheaf.active_pin_ids())
+        for pin_ids in self._triple_pins.values():
+            expected.update(pin_ids)
+        return self.provenance.reconcile_refcounts(expected)
+
+    def _retain_horn_pin(self, triple: tuple[str, str, str], pin_id: int) -> None:
+        self.provenance.incref(pin_id)
+        self._triple_pins[triple].append(pin_id)
+
+    def _release_pruned_horn_pins(self, pruned: Sequence[tuple[str, str, str]]) -> int:
+        for triple in pruned:
+            for pin_id in self._triple_pins.pop(triple, []):
+                self.provenance.dec_ref(pin_id)
+        return self._reconcile_provenance()
 
     def adaptive_routing_cost_ppm(self, domain: str, base_cost_ppm: int = 100_000, gamma_ppm: int = 500_000) -> int:
         """Lean-proven monotone AdaptiveRouting penalty: J = J_base * (1 + gamma * f_obs / (N + 1))."""
@@ -1943,15 +1997,19 @@ class InMotionPSLM:
                 self.provenance.dec_ref(pid)
                 self._stats["axiom_count_blocked_poison"] += 1
                 blocked_poison += 1
+                self._reconcile_provenance()
                 continue
             admitted += 1
             if prop.horn_eligible:
+                self._retain_horn_pin(prop.triple, pid)
                 new_triples.append(prop.triple)
+            self._reconcile_provenance()
 
         if new_triples:
             self.horn.add_axioms(new_triples)
             pruned = self.horn.prune_mdl_budgeted(budget=16)
             self._stats["axiom_count_pruned_mdl"] += len(pruned)
+            self._release_pruned_horn_pins(pruned)
             # Update incremental spectral manifold for touched entities
             all_ents = sorted({x for (s, _, o) in self.horn.derived for x in (s, o)})
             if not self.manifold.entities:
@@ -2029,16 +2087,19 @@ class InMotionPSLM:
                 self.provenance.dec_ref(pid)
                 self._stats["axiom_count_blocked_poison"] += 1
                 blocked_poison += 1
+                self._reconcile_provenance()
                 continue
             admitted += 1
-            self._triple_pins[prop.triple].append(pid)
             if prop.horn_eligible:
+                self._retain_horn_pin(prop.triple, pid)
                 new_triples.append(prop.triple)
+            self._reconcile_provenance()
 
         if new_triples:
             self.horn.add_axioms(new_triples)
             pruned = self.horn.prune_mdl_budgeted(budget=16)
             self._stats["axiom_count_pruned_mdl"] += len(pruned)
+            self._release_pruned_horn_pins(pruned)
             all_ents = sorted({x for (s, _, o) in self.horn.derived for x in (s, o)})
             if not self.manifold.entities:
                 self.manifold.rebuild_from_triples(all_ents, self.horn.derived)
@@ -2050,7 +2111,7 @@ class InMotionPSLM:
                     if ent in ent_idx:
                         self.manifold.update_entity_in_motion(ent, feats[ent_idx[ent]])
 
-        resident = min(self.max_local_bytes, len(raw) + self.provenance.resident_bytes)
+        resident = len(raw) + self.provenance.resident_bytes
         self._peak_resident_bytes = max(self._peak_resident_bytes, resident)
         return {
             "status": "OK",
@@ -2108,6 +2169,9 @@ class InMotionPSLM:
 
     def emit_receipt(self, *, status: str = "OK") -> dict[str, Any]:
         """Emit canonical zero-float vl.pslm-motion.v1 receipt verifiable by audit.{py,mjs}."""
+        self._reconcile_provenance()
+        if status == "OK" and self._peak_resident_bytes > self.max_local_bytes:
+            status = "DEGRADED"
         self._seq += 1
         axiom_bytes = sum(len(s) + len(r) + len(o) + 4 for s, r, o in self.horn.axioms)
         manifold_bytes = len(self.manifold.entities) * self.manifold.dim * 2
@@ -2138,6 +2202,13 @@ class InMotionPSLM:
             "drift_rejections": self._stats["drift_rejections"],
             "injection_sanitized_count": self._stats["injection_sanitized_count"],
             "peak_resident_bytes": self._peak_resident_bytes,
+            "peak_accounted_bytes": self._peak_resident_bytes,
+            "memory_accounting_scope": "observation_window_plus_source_pin_payload_bytes; excludes Python object overhead and external vision observer state",
+            "whole_process_memory_bound": "not_claimed",
+            "provenance_pin_count": self.provenance.pin_count,
+            "provenance_reference_count": self.provenance.reference_count,
+            "provenance_orphan_count": self.provenance.orphan_count,
+            "provenance_bytes": self.provenance.resident_bytes,
             "max_local_bytes": self.max_local_bytes,
             "hallucination_ppm": 0,
             "prev_receipt_sha256": self._prev_receipt,
@@ -2159,6 +2230,12 @@ def verify_pslm_motion_receipt(receipt: Mapping[str, Any]) -> bool:
             raise ValueError(f"Integer overflow in field {k!r}.")
     if receipt["total_state_bytes"] != receipt["axiom_bytes"] + receipt["manifold_bytes"]:
         raise ValueError("total_state_bytes mismatch.")
+    if receipt.get("peak_accounted_bytes", receipt["peak_resident_bytes"]) != receipt["peak_resident_bytes"]:
+        raise ValueError("peak_accounted_bytes mismatch.")
+    if receipt.get("provenance_orphan_count", 0) != 0 and receipt["status"] == "OK":
+        raise ValueError("OK receipt contains orphaned provenance pins.")
+    if receipt.get("provenance_reference_count", 0) < receipt.get("provenance_pin_count", 0):
+        raise ValueError("provenance reference count is below live pin count.")
     if receipt["status"] == "OK" and receipt["peak_resident_bytes"] > receipt["max_local_bytes"]:
         raise ValueError("peak_resident_bytes exceeds max_local_bytes.")
     digest = receipt.get("receipt_digest")
