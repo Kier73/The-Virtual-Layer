@@ -8,13 +8,18 @@
     "domain": "procedural-semantic-inference",
     "goal": "Compile source-pinned observations into typed semantic propositions, preserve K3 uncertainty and contradiction evidence, support bounded foraging and multimodal observation, and emit independently auditable motion receipts.",
     "operations": [
-      "compile_semantics",
-      "observe_pinned_source",
-      "forage_epistemically",
-      "stream_vision_observation",
-      "query_k3",
-      "execute_agent_program",
-      "audit_motion_receipt"
+      "pslm.init",
+      "pslm.ingest_payload",
+      "pslm.observe_url",
+      "pslm.forage",
+      "pslm.stream_vision",
+      "pslm.query",
+      "pslm.realize",
+      "pslm.foraging_plan",
+      "pslm.snapshot",
+      "pslm.restore",
+      "pslm.vllang_bridge",
+      "pslm.emit_receipt"
     ],
     "tags": [
       "pslm",
@@ -160,6 +165,6 @@
     "parent_capabilities": [],
     "lineage_kind": "atomic_peer",
     "supersedes": null,
-    "envelope_sha256": "c03a0e6fe5f06bdea58f6d51e22e383194ef272b57c19e7b825c9307b5313f1c"
+    "envelope_sha256": "87391cb22ceff41261bf25e82c61987593ce323d0e0c05cee9f6570c199e5b16"
   }
 }
