@@ -5879,13 +5879,24 @@ _PSLM_MOTION_REQUIRED_KEYS: frozenset[str] = frozenset({
     "status",
     "total_state_bytes",
 })
+_PSLM_MOTION_EXTENDED_KEYS: frozenset[str] = _PSLM_MOTION_REQUIRED_KEYS | frozenset({
+    "memory_accounting_scope",
+    "whole_process_memory_bound",
+    "peak_accounted_bytes",
+    "provenance_pin_count",
+    "provenance_reference_count",
+    "provenance_orphan_count",
+    "provenance_bytes",
+})
 
 
 def audit_pslm_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     r"""Verify canonical zero-float In-Motion PSLM receipt (`vl.pslm-motion.v1`)."""
     if not isinstance(bundle, Mapping):
         raise AuditError("PslmMotionReceipt must be a JSON object.")
-    if set(bundle.keys()) != _PSLM_MOTION_REQUIRED_KEYS:
+    keys = set(bundle.keys())
+    extended = keys == _PSLM_MOTION_EXTENDED_KEYS
+    if not extended and keys != _PSLM_MOTION_REQUIRED_KEYS:
         raise AuditError("PslmMotionReceipt key set mismatch.")
     if bundle["schema"] != "vl.pslm-motion.v1":
         raise AuditError("PslmMotionReceipt schema must be vl.pslm-motion.v1.")
@@ -5926,6 +5937,22 @@ def audit_pslm_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     max_b = _req_i("max_local_bytes", 1)
     hall_ppm = _req_i("hallucination_ppm", 0, 1_000_000)
     _require_sha256_hex(bundle["prev_receipt_sha256"], "prev_receipt_sha256")
+    if extended:
+        accounted_b = _req_i("peak_accounted_bytes", 0)
+        pin_count = _req_i("provenance_pin_count", 0)
+        reference_count = _req_i("provenance_reference_count", 0)
+        orphan_count = _req_i("provenance_orphan_count", 0)
+        _req_i("provenance_bytes", 0)
+        if type(bundle["memory_accounting_scope"]) is not str or not bundle["memory_accounting_scope"]:
+            raise AuditError("PslmMotionReceipt invalid memory_accounting_scope.")
+        if bundle["whole_process_memory_bound"] != "not_claimed":
+            raise AuditError("PslmMotionReceipt must not claim a whole-process memory bound.")
+        if accounted_b != peak_b:
+            raise AuditError("PslmMotionReceipt peak_accounted_bytes != peak_resident_bytes.")
+        if reference_count < pin_count:
+            raise AuditError("PslmMotionReceipt provenance references below live pin count.")
+        if status == "OK" and orphan_count != 0:
+            raise AuditError("PslmMotionReceipt OK status contains orphaned provenance pins.")
 
     if tot_b != ax_b + man_b:
         raise AuditError("PslmMotionReceipt total_state_bytes != axiom_bytes + manifold_bytes.")
