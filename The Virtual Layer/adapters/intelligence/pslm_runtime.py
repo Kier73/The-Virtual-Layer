@@ -37,7 +37,10 @@ from adapters.intelligence.internet_vi import (
 from adapters.intelligence.pslm_core import (
     ForagingSubGoal,
     InMotionPSLM,
+    Scope,
     SourcePin,
+    TemporalBounds,
+    TypedProp,
     verify_pslm_motion_receipt,
 )
 from vl.authority import AuthorityRefusedError
@@ -639,13 +642,47 @@ class PSLMCapsuleCodec:
                     }
                 )
 
+        sheaf_claims_serialized: list[dict[str, Any]] = []
+        for slot in sorted(pslm.sheaf._stalk_claims.keys()):
+            ctx_map = pslm.sheaf._stalk_claims[slot]
+            for ctx in sorted(ctx_map.keys()):
+                sgn, tick, pin_id, prop = ctx_map[ctx]
+                if pin_id in pslm.sheaf._superseded_pins:
+                    continue
+                sheaf_claims_serialized.append(
+                    {
+                        "slot": [slot[0], slot[1], slot[2]],
+                        "context_id": ctx,
+                        "sign": int(sgn),
+                        "tick": int(tick),
+                        "pin_id": int(pin_id),
+                        "prop": {
+                            "s": prop.s,
+                            "rel": prop.rel,
+                            "o": prop.o,
+                            "polarity": prop.polarity,
+                            "modality": prop.modality,
+                            "context_id": prop.scope.context_id,
+                            "observed_tick": int(prop.temporal.observed_tick),
+                        },
+                    }
+                )
+        sheaf_splits_serialized: list[dict[str, Any]] = [
+            {"slot": [slot[0], slot[1], slot[2]], "fibers": list(pslm.sheaf._split_fibers[slot])}
+            for slot in sorted(pslm.sheaf._split_fibers.keys())
+            if pslm.sheaf._split_fibers[slot]
+        ]
+
         body: dict[str, Any] = {
             "schema": cls.SNAPSHOT_SCHEMA,
             "max_local_bytes": pslm.max_local_bytes,
             "manifold_dim": pslm.manifold.dim,
             "axioms": [list(a) for a in axioms_sorted],
             "provenance_pins": pins_serialized,
+            "sheaf_stalk_claims": sheaf_claims_serialized,
+            "sheaf_split_fibers": sheaf_splits_serialized,
             "receipt": receipt,
+            "constraint_receipts": list(pslm.constraint_receipts),
             "observer_capsule": observer_capsule.to_dict() if observer_capsule is not None else None,
         }
         snap_digest = domain_digest(cls.SNAPSHOT_SCHEMA, body)
@@ -696,6 +733,31 @@ class PSLMCapsuleCodec:
             restored.horn.add_axioms(triples)
             all_ents = sorted({x for (s, _, o) in restored.horn.derived for x in (s, o)})
             restored.manifold.rebuild_from_triples(all_ents, restored.horn.derived)
+        for rec in snapshot.get("sheaf_stalk_claims", ()):
+            slot_t = (str(rec["slot"][0]), str(rec["slot"][1]), str(rec["slot"][2]))
+            ctx_id = str(rec["context_id"])
+            p_rec = rec["prop"]
+            prop_obj = TypedProp(
+                s=str(p_rec["s"]),
+                rel=str(p_rec["rel"]),
+                o=str(p_rec["o"]),
+                polarity=str(p_rec.get("polarity", "POS")),  # type: ignore[arg-type]
+                modality=str(p_rec.get("modality", "ASSERTED")),  # type: ignore[arg-type]
+                scope=Scope(context_id=str(p_rec.get("context_id", ctx_id))),
+                temporal=TemporalBounds(observed_tick=int(p_rec.get("observed_tick", 0))),
+            )
+            restored.sheaf._stalk_claims[slot_t][ctx_id] = (
+                int(rec["sign"]),
+                int(rec["tick"]),
+                int(rec["pin_id"]),
+                prop_obj,
+            )
+        for sp_rec in snapshot.get("sheaf_split_fibers", ()):
+            slot_t = (str(sp_rec["slot"][0]), str(sp_rec["slot"][1]), str(sp_rec["slot"][2]))
+            restored.sheaf._split_fibers[slot_t] = [str(f) for f in sp_rec.get("fibers", ())]
+        restored._constraint_receipts = [
+            dict(r) for r in snapshot.get("constraint_receipts", ())
+        ]
         return restored
 
 

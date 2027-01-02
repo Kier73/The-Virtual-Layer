@@ -1894,6 +1894,7 @@ class InMotionPSLM:
         self._peak_resident_bytes = 0
         self._refusals: list[RefusalRecord] = []
         self._triple_pins: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+        self._constraint_receipts: list[dict[str, Any]] = []
 
     def _reconcile_provenance(self) -> int:
         expected: Counter[int] = Counter(self.sheaf.active_pin_ids())
@@ -2000,7 +2001,7 @@ class InMotionPSLM:
                 self._reconcile_provenance()
                 continue
             admitted += 1
-            if prop.horn_eligible:
+            if prop.horn_eligible and dec.action != "CONTEXT_SURGERY":
                 self._retain_horn_pin(prop.triple, pid)
                 new_triples.append(prop.triple)
             self._reconcile_provenance()
@@ -2090,7 +2091,7 @@ class InMotionPSLM:
                 self._reconcile_provenance()
                 continue
             admitted += 1
-            if prop.horn_eligible:
+            if prop.horn_eligible and dec.action != "CONTEXT_SURGERY":
                 self._retain_horn_pin(prop.triple, pid)
                 new_triples.append(prop.triple)
             self._reconcile_provenance()
@@ -2166,6 +2167,119 @@ class InMotionPSLM:
                 priority=5,
             )
         ]
+
+    @property
+    def constraint_receipts(self) -> tuple[dict[str, Any], ...]:
+        """Verified `vl.constraint-motion.v1` receipts emitted during constraint solves."""
+        return tuple(self._constraint_receipts)
+
+    def solve_constraints(
+        self,
+        formula_or_clauses: Any,
+        *,
+        n_variables: int | None = None,
+        sfast_steps: int = 35000,
+        dpll_max_nodes: int = 10000,
+        check_automorphisms: bool = True,
+        seed: int = 0,
+    ) -> Any:
+        """Solve raw CNF or ConstraintFormula via the 6-stage lifted constraint engine."""
+        from adapters.intelligence.vl_lifted_constraint_engine import (
+            ConstraintFormula,
+            solve_lifted_cnf,
+        )
+
+        if isinstance(formula_or_clauses, ConstraintFormula):
+            formula = formula_or_clauses
+        else:
+            if n_variables is None:
+                n_variables = max(
+                    (v + 1 for cl in formula_or_clauses for v, _ in cl),
+                    default=0,
+                )
+            formula = ConstraintFormula.from_clauses(n_variables, formula_or_clauses)
+
+        res = solve_lifted_cnf(
+            formula,
+            sfast_steps=sfast_steps,
+            dpll_max_nodes=dpll_max_nodes,
+            check_automorphisms=check_automorphisms,
+            seed=seed,
+        )
+        res.verify(formula)
+        self._stats["constraint_solves"] += 1
+        if res.status == "SAT":
+            self._stats["constraint_sat"] += 1
+        elif res.status == "UNSAT":
+            self._stats["constraint_unsat"] += 1
+        else:
+            self._stats["constraint_unresolved"] += 1
+        self._constraint_receipts.append(
+            {**res.receipt.payload(), "receipt_digest": res.receipt.receipt_digest}
+        )
+        return res
+
+    def audit_horn_constraints(
+        self,
+        *,
+        mutex_groups: Sequence[Sequence[tuple[str, str, str]]] = (),
+        extra_clauses: Sequence[Sequence[tuple[tuple[str, str, str], int]]] = (),
+        sfast_steps: int = 35000,
+        dpll_max_nodes: int = 10000,
+        seed: int = 0,
+    ) -> dict[str, Any]:
+        """Compile active Horn-derived triples + mutex/relational clauses to CNF and certify via K3."""
+        from adapters.intelligence.vl_lifted_constraint_engine import ConstraintFormula
+
+        ms = MeaningSpace()
+        def _norm_triple(t: tuple[str, str, str]) -> tuple[str, str, str]:
+            return (ms._norm(t[0]), t[1], ms._norm(t[2]))
+
+        triple_to_var: dict[tuple[str, str, str], int] = {}
+        def _vid(t: tuple[str, str, str]) -> int:
+            nt = _norm_triple(t)
+            if nt not in triple_to_var:
+                triple_to_var[nt] = len(triple_to_var)
+            return triple_to_var[nt]
+
+        raw_clauses: list[list[tuple[int, int]]] = []
+        contested_excluded = 0
+        # Assert uncontested entailed Horn triples as positive unit clauses
+        for t in sorted(self.horn.derived):
+            k3_s, reason_s, _ = self.sheaf.eval_k3(t[0], t[1], t[2])
+            if k3_s is K3.UNKNOWN and reason_s == "CONTESTED_MULTI_CONTEXT":
+                contested_excluded += 1
+                continue
+            raw_clauses.append([(_vid(t), 1)])
+        # Add pairwise mutex exclusions (-t_i v -t_j)
+        for grp in mutex_groups:
+            vids = [_vid(t) for t in grp]
+            for i in range(len(vids)):
+                for j in range(i + 1, len(vids)):
+                    raw_clauses.append([(vids[i], -1), (vids[j], -1)])
+        # Add arbitrary extra relational/disjunctive clauses
+        for cl in extra_clauses:
+            raw_clauses.append([(_vid(t), 1 if s > 0 else -1) for t, s in cl])
+
+        formula = ConstraintFormula.from_clauses(len(triple_to_var), raw_clauses)
+        res = self.solve_constraints(
+            formula,
+            sfast_steps=sfast_steps,
+            dpll_max_nodes=dpll_max_nodes,
+            seed=seed,
+        )
+        k3_val = (
+            K3.TRUE if res.status == "SAT" else (K3.FALSE if res.status == "UNSAT" else K3.UNKNOWN)
+        )
+        return {
+            "k3": k3_val,
+            "status": res.status,
+            "decided_by_stage": res.decided_by_stage,
+            "contested_triples_excluded": contested_excluded,
+            "triple_index": triple_to_var,
+            "result": res,
+            "receipt": {**res.receipt.payload(), "receipt_digest": res.receipt.receipt_digest},
+        }
 
     def emit_receipt(self, *, status: str = "OK") -> dict[str, Any]:
         """Emit canonical zero-float vl.pslm-motion.v1 receipt verifiable by audit.{py,mjs}."""
