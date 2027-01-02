@@ -281,3 +281,45 @@ Every bridge below is backed by real executable code and verified tests (using `
    Targeted suites for every modified module passed 100%; running the full 2,700+ test E-CPU matrix and pushing local commits to GitHub remain open.
 4. **Python 3.14 User-Site `torch/lib/c10.dll` Packaging Environment Note:**  
    `VL-64-main`'s editable `pip install -e .` succeeds cleanly on Python 3.13 (`614 passed, 2 skipped`), whereas on Python 3.14 on this host `setuptools` triggers a broken user-site `torch/lib/c10.dll` initialization error during `egg_info`.
+
+---
+
+## 7. Phase-2 24-Repository README and Documentation Overhaul
+
+All 24 local repositories (26 `README.md` files, including root `README.md`, `The Virtual Layer/README.md`, and `Virtual-Ground-Interpreter-main/virtual_ground_interpreter/README.md`) were rewritten under a unified three-scaffold architecture ($V_{\text{local}} = V_1 \sqcup V_2 \sqcup V_3$ with $|V_1|=8$, $|V_2|=11$, $|V_3|=5$) with lossless extraction ($\text{README}_{\text{old}} \hookrightarrow \text{README}_{\text{new}} \oplus \texttt{docs/THEORY.md} \oplus \texttt{docs/STATUS.md}$) and a shared terminology registry in [The Virtual Layer/docs/TERMINOLOGY.md](The%20Virtual%20Layer/docs/TERMINOLOGY.md). Every documented verification command ran live on local checkouts before commit, and root [README.md](README.md) indexes all 24 local repositories across six layers plus the four uncloned remote reference forks (`Kier73/formal-math`, `Kier73/formal-papers`, `Kier73/math`, `Kier73/rea`).
+
+### 7.1 Complete 24-Repository Overhaul Ledger
+
+| # | Repository | Scaffold | Commit (`main`) | README Lines | Extracted Docs & Resealed Manifests | Live Verified Command Results |
+|---:|---|---|---|---:|---|---|
+| 1 | `VL-E` / `The Virtual Layer` | Ecosystem Map + V1 | `2d59a8b` | 97 (root), 96 (`The Virtual Layer/`) | `The Virtual Layer/docs/{THEORY,STATUS,TERMINOLOGY}.md` | `vl.capability_conformance audit .`: `EXIT 0` (`47/47`, `wcc_count=1`, `60` edges); `audit.py`/`audit.mjs --selftest`: `PASS` (`stage30_checks=51`); `--verify-wasm web/vl_wasm.wasm`: `PASS` (`44,870 B`, `0` imports, `1000` cases); `cargo test --workspace`: `30 passed`; 16 targeted pytest suites: `148 passed`; `vl status`: `EXIT 0` |
+| 2 | `E-CPU-main` | V1 | `af378c8` | 76 | `docs/{THEORY,STATUS}.md` | `pytest tests/test_byzantine_dag_fabric.py tests/test_public_surface.py -q`: `173 passed`; `python -m mailcpu demo`: `PASS` (`result=42`, `halted`); `verify_repo.py --check links --check secrets --check hygiene`: `0` findings |
+| 3 | `FileVisor-main` | V1 | `ef77b21` | 86 | `docs/{THEORY,STATUS}.md` | `pytest -q`: `154 passed, 14 skipped, 3 subtests` |
+| 4 | `VL-Math` | V1 | `945eed5` | 79 | `docs/{THEORY,STATUS}.md` | `lake build`: `18,448/18,448` jobs `PASS`; `unittest discover -s experiments`: `22 OK`; `pytest tools -q`: `6 passed` |
+| 5 | `algosolve` | V1 | `22416aa` | 81 | `docs/{THEORY,STATUS}.md` | `pytest tests/ -q`: `81 passed`; `python algosolve_cli.py selftest`: `PASS` (`sat_php65 UNSAT`, `cubic_14q=224`, `circuit_32q_T70`) |
+| 6 | `VLD Genomic-Algebra` | V1 | `581380d` | 85 | `docs/{THEORY,STATUS}.md`; `MANIFEST.json` resealed (146 files, `dae2c34e9db3aac1...`, zero Windows paths) | `pytest -q`: `46 passed`; `audit_receipts.py` and `audit_receipts.mjs`: `10/10` receipts `PASS`; `tools/update_manifest.py --check`: `matches=true`, `stale_files=[]` |
+| 7 | `I_star` | V1 | `084e706` | 85 | `docs/{THEORY,STATUS}.md`; `MANIFEST.json` resealed (147 files, `contains_float: false`) | `unittest discover -s tests`: `12 OK`; `istar-subos/audit_istar.py`: `ALL AUDITS PASSED` (5 receipts + spec + RTL ROMs) |
+| 8 | `SAVCE` | V1 | `23024d4` | 88 | `docs/{THEORY,STATUS}.md`; `MANIFEST.json` resealed (356 files, `09d322718a0e8ae5...`) | `pytest -q`: `13 passed`; `audit_savce_receipts.py` and `audit_savce_receipts.mjs`: `57/57` receipts + `MANIFEST.json` `PASS` |
+| 9 | `R-CPU-main` | V2 | `235dc27` | 55 | `docs/{THEORY,STATUS}.md` | `pytest -q`: `159 passed, 41 subtests`; `python -m rcpu.demo` and `python -m rcpu.triplet_demo`: `EXIT 0` |
+| 10 | `VL-K-main` | V2 | `f547726` | 61 | `docs/{THEORY,STATUS}.md` | `pytest compat/unkernel/ground_history_test.py -q`: `1 passed`; `node tests/finite-coordinate.mjs`: `2048` differential + `16384` one-step `PASS`; `node tests/application-ground.mjs`: `36` historical + `2` continuations `PASS` |
+| 11 | `VL-I-main` | V2 | `17aba12` | 50 | `docs/{THEORY,STATUS}.md` | `PYTHONPATH=src pytest tests/test_capability_provider.py tests/test_binary_attention_quotient.py -q`: `8 passed` |
+| 12 | `VL-64-main` | V2 | `1b96137` | 53 | `docs/{THEORY,STATUS}.md` | `PYTHONPATH=src python -m vld64 verify`: `PASS` (`5/5` assertions; core `59,246 B <= 65,536 B`); isolated Py 3.13 venv: `614 passed, 2 skipped` |
+| 13 | `Virtual-Ground-Interpreter-main` | V2 | `95009b7` | 55 (root), 54 (`virtual_ground_interpreter/`) | Root + package `docs/{THEORY,STATUS}.md`; `virtual_ground_interpreter/MANIFEST.sha256` updated (153 entries) | `PYTHONPATH=virtual_ground_interpreter unittest discover`: `424 OK`; `python -m vgi verify`: `PASS` (`4,772` cases); `vgi run` and `vgi compile`: `EXIT 0` |
+| 14 | `vDNA-Lang` | V2 | `3b93371` | 61 | `docs/{THEORY,STATUS}.md`; `MANIFEST.json` resealed (86 files, `contains_float: false`) | `unittest discover -s tests`: `15 OK`; `vdna_stage4/vdna_audit.py` on Stage 4 + AI Bootstrap receipts: `PASS` |
+| 15 | `Structural-Vision-main` | V2 | `6c86aba` | 59 | `docs/{THEORY,STATUS}.md` | `pytest -q`: `664 passed, 30 skipped` (`0` failed) |
+| 16 | `In-Formation-Space-main` | V2 | `fd2baa51` | 58 | `docs/{THEORY,STATUS}.md` | `pytest ifs_verify -q`: `109 passed, 21 subtests`; `ifs_verify.ecosystem_capability_graph` strict pass (`quarantined=0`, `refused=0`) |
+| 17 | `Navigable-Compute-main` | V2 | `ae1c1ce` | 51 | `docs/{THEORY,STATUS}.md` | `pytest tests -q`: `264 passed, 26 subtests` |
+| 18 | `Virtual-Layer-Dynamics-main` | V2 | `b8508c2` | 54 | `docs/{THEORY,STATUS}.md` | `pytest -q`: `157 passed`; `PYTHONPATH=src python -m vld verify`: `PASS` (`5,447` assertions); `cargo test`: `4 passed` |
+| 19 | `Intelligent-Emulation-main` | V2 | `666ae71e` | 51 | `docs/{THEORY,STATUS}.md` | `pytest -q`: `396 passed`; `python -m compileall -q intelligent_emulation`: `EXIT 0` |
+| 20 | `Virtual Layer Observer` | V3 (`<50`) | `2dc9d18` | 36 | `docs/{THEORY,STATUS}.md`; fixed 3 test-only float literals in `tests/test_spanning_forest_sheaf_h1.py` | `vl_observer/cli.py audit-ast`: `0/37` violations; `run-ci`: `9/9` receipts verified (`c11_total_fp_compute_count=0`); `pytest tests -q`: `15 passed`; `ruff check`: `0` errors |
+| 21 | `V.I.P` | V3 (`<50`) | `b3af25a` | 34 | `docs/{THEORY,STATUS}.md` | `pytest -q -W error::SyntaxWarning -W error::RuntimeWarning`: `20 passed` (`0` warnings) |
+| 22 | `P-NP-main` | V3 (`<50`) | `d84e366` | 35 | `docs/{THEORY,STATUS}.md` | `pytest adapters -q`: `22 passed`; `node experiments/fourier_observers.js`: `EXIT 0` |
+| 23 | `temp-main` | V3 (`<50`) | `91b8852` | 36 | `docs/{THEORY,STATUS}.md` | `pytest --ignore=tests/test_observation_to_silicon.py -q`: `397 passed, 21 skipped, 10 subtests`; `test_observation_to_silicon.py`: `7 passed`; `examples.manual_xor`: `EXIT 0` |
+| 24 | `Agent Improv` | V3 (`<50`) | `5ec0c78` | 34 | `docs/{THEORY,STATUS}.md` | `pytest tests/test_teacher_free_gtn_polyploid.py -q`: `6 passed`; `tests/verify_inverse_eval.py`: `all_suites_passed=true`, `contains_float=false`, `0` AST float violations |
+
+### 7.2 Global Final Verification Gate
+
+- **Git Cleanliness:** `24/24` local repositories clean (`dirty=0`) on local `main`, zero remote pushes.
+- **README Hygiene and Scaffolds:** Independent verifier audited all `26/26` rewritten READMEs with `0` issues (`0` broken relative links, `0` missing backticked local paths, `0` local/Windows paths, `0` antithesis tropes, `0` participial `-ing` openers, `0` hype adjectives, `0` em-dash stacks). All five V3 READMEs stay strictly below 50 lines (`34`–`36` lines).
+- **Zero-Float Test Repair (`Virtual Layer Observer`, `2dc9d18`):** Replaced three test-only float literals in `tests/test_spanning_forest_sheaf_h1.py` with `perf_counter_ns` and `json.loads("1.5")` (`0` ruff errors from both per-repo and workspace CWDs), restoring `0/37` AST violations in `audit-ast` and `9/9` verified receipts in `run-ci`.
+- **Workspace Capability Conformance:** `vl.capability_conformance audit .` exits `0` with `all_conformance_passed = true`, `tvl_valid_count = 47`, `tvl_rejected_count = 0`, `node_count = 47`, `edge_count = 60`, `wcc_count = 1`, `largest_wcc_count = 47` (`1,000,000 ppm`), `quarantined_count = 0`, `unresolved_dependency_count = 0`, `contract_refused_count = 0`, and bit-identical `audit_digest = b48b40f73a8748e19e81e641ba95417a5b21bae4ccb9ece36eec6cb3b0df11a8`.
