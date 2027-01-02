@@ -11,30 +11,34 @@ Designed strictly for AI/agent consumption:
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
 import json
-from pathlib import Path
 import shlex
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+from vl.canonical import sha256_hex
+from vl.capsule import KeyStateCapsule
+from vl.triad import k3_to_wire_str
+from vl.vl_lang import VLLangRuntime
+
 from adapters.intelligence.pslm_core import (
-    InMotionPSLM,
     PSLM_MOTION_SCHEMA,
+    InMotionPSLM,
     verify_pslm_motion_receipt,
 )
 from adapters.intelligence.pslm_runtime import (
     CausalOrderPSLMReducer,
     EpistemicForagingController,
     LiveInternetPSLMBridge,
-    PSLMCapsuleCodec,
     ProvenanceGroundedRealizer,
+    PSLMCapsuleCodec,
     StreamingVisionPSLMBridge,
 )
-from vl.canonical import sha256_hex
-from vl.capsule import KeyStateCapsule
-from vl.triad import k3_to_wire_str
-from verifiers.audit import audit_constraint_motion_receipt, audit_vllang_execution_receipt
-from vl.vl_lang import VLLangRuntime
+from verifiers.audit import (
+    audit_constraint_motion_receipt,
+    audit_vllang_execution_receipt,
+)
 
 PSLM_AGENT_PROGRAM_SCHEMA: str = "vl.pslm-agent-program.v1"
 PSLM_AGENT_RESULT_SCHEMA: str = "vl.pslm-agent-result.v1"
@@ -176,6 +180,24 @@ def get_pslm_agent_schema() -> dict[str, Any]:
                     "constraint_receipt",
                 ],
             },
+            "pslm.verify_rup_refutation": {
+                "args": {
+                    "n_vars": "int>=1 (required)",
+                    "formula_clauses": "list[list[int]] DIMACS literals (required)",
+                    "proof_clauses": "list[list[int]] RUP proof clauses ending with [] (required)",
+                },
+                "returns": [
+                    "status",
+                    "valid",
+                    "error",
+                    "n_vars",
+                    "formula_clause_count",
+                    "proof_clause_count",
+                    "formula_sha256",
+                    "proof_sha256",
+                    "result_sha256",
+                ],
+            },
             "pslm.emit_receipt": {
                 "args": {"status": "OK|DEGRADED|REFUSED (default OK)"},
                 "returns": ["receipt"],
@@ -200,7 +222,7 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
     ops: list[dict[str, Any]] = []
     for lineno, raw_line in enumerate(source.splitlines(), start=1):
         line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("//"):
+        if not line or line.startswith(("#", "//")):
             continue
         if line.endswith(";"):
             line = line[:-1].strip()
@@ -250,10 +272,10 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
         if missing:
             raise ValueError(f"Line {lineno}: missing required argument(s) for {verb}: {sorted(missing)!r}.")
 
-        def _b(val: str) -> bool:
+        def _b(val: str, *, _lineno: int = lineno) -> bool:
             normalized = val.lower()
             if normalized not in ("1", "true", "yes", "0", "false", "no"):
-                raise ValueError(f"Line {lineno}: expected boolean value, got {val!r}.")
+                raise ValueError(f"Line {_lineno}: expected boolean value, got {val!r}.")
             return normalized in ("1", "true", "yes")
 
         if verb == "init":
@@ -627,7 +649,7 @@ class PSLMAgentExecutor:
         if op_name == "pslm.restore":
             if "snapshot" in spec and spec["snapshot"] is not None:
                 snap_obj = spec["snapshot"]
-            elif "path" in spec and spec["path"]:
+            elif spec.get("path"):
                 snap_obj = json.loads(Path(str(spec["path"])).read_text(encoding="utf-8"))
             else:
                 raise ValueError("pslm.restore requires 'path' or 'snapshot'.")
@@ -676,7 +698,7 @@ class PSLMAgentExecutor:
             norm_clauses: list[list[tuple[int, int]]] = []
             for ci, cl in enumerate(raw_clauses):
                 if not isinstance(cl, (list, tuple)):
-                    raise ValueError(f"pslm.solve_constraints clauses[{ci}] must be a list of [var, sign] pairs.")
+                    raise TypeError(f"pslm.solve_constraints clauses[{ci}] must be a list of [var, sign] pairs.")
                 norm_cl: list[tuple[int, int]] = []
                 for li, pair in enumerate(cl):
                     if not isinstance(pair, (list, tuple)) or len(pair) != 2:
@@ -735,7 +757,7 @@ class PSLMAgentExecutor:
             mutex_groups: list[list[tuple[str, str, str]]] = []
             for gi, grp in enumerate(raw_mutex):
                 if not isinstance(grp, (list, tuple)):
-                    raise ValueError(f"pslm.audit_horn_constraints mutex_groups[{gi}] must be a list.")
+                    raise TypeError(f"pslm.audit_horn_constraints mutex_groups[{gi}] must be a list.")
                 g_out: list[tuple[str, str, str]] = []
                 for ti, t in enumerate(grp):
                     if not isinstance(t, (list, tuple)) or len(t) != 3:
@@ -750,7 +772,7 @@ class PSLMAgentExecutor:
             extra_clauses: list[list[tuple[tuple[str, str, str], int]]] = []
             for ci, cl in enumerate(raw_extra):
                 if not isinstance(cl, (list, tuple)):
-                    raise ValueError(f"pslm.audit_horn_constraints extra_clauses[{ci}] must be a list.")
+                    raise TypeError(f"pslm.audit_horn_constraints extra_clauses[{ci}] must be a list.")
                 c_out: list[tuple[tuple[str, str, str], int]] = []
                 for li, item in enumerate(cl):
                     if (
@@ -794,6 +816,24 @@ class PSLMAgentExecutor:
                 "contested_triples_excluded": int(out["contested_triples_excluded"]),
                 "constraint_receipt": receipt_dict,
             }
+
+        if op_name == "pslm.verify_rup_refutation":
+            from vl.capability_entrypoints import run_rup_verifier
+
+            n_vars_rup = spec.get("n_vars")
+            formula_raw = spec.get("formula_clauses")
+            proof_raw = spec.get("proof_clauses")
+            if type(n_vars_rup) is not int or n_vars_rup < 1:
+                raise ValueError("pslm.verify_rup_refutation requires n_vars int >= 1.")
+            if not isinstance(formula_raw, list) or not isinstance(proof_raw, list):
+                raise TypeError("pslm.verify_rup_refutation requires formula_clauses and proof_clauses lists.")
+            return run_rup_verifier(
+                {
+                    "formula_clauses": formula_raw,
+                    "n_vars": n_vars_rup,
+                    "proof_clauses": proof_raw,
+                }
+            )
 
         if op_name == "pslm.emit_receipt":
             status = str(spec.get("status", "OK"))

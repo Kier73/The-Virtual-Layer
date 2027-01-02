@@ -8,7 +8,13 @@
     ],
     "python": ">=3.11"
   },
-  "dependencies": [],
+  "dependencies": [
+    {
+      "identity": "vl.rup-verifier",
+      "optional": true,
+      "version_constraint": ">=1.0.0,<2.0.0"
+    }
+  ],
   "executable_artifacts": [
     {
       "entrypoint": "vl.capability_entrypoints:run_stabilizer_rank_f12",
@@ -19,7 +25,7 @@
         "python",
         "."
       ],
-      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+      "sha256": "650e6894ab1127d7193ab929e3ada70e8fca1efdd1b63b2cda1e597ca13c9073"
     },
     {
       "entrypoint": [
@@ -35,7 +41,7 @@
         "python",
         "."
       ],
-      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+      "sha256": "650e6894ab1127d7193ab929e3ada70e8fca1efdd1b63b2cda1e597ca13c9073"
     },
     {
       "entrypoint": "adapters.algosolve_bridge.stabilizer_rank:eval_clifford_t_amplitudes",
@@ -51,13 +57,6 @@
   ],
   "identity": "vl.stabilizer-rank.f12",
   "input_contract": {
-    "schema": "vl.contract.v1",
-    "media_type": "application/json",
-    "required_fields": [
-      "basis_states",
-      "gates",
-      "n_qubits"
-    ],
     "field_types": {
       "backend": "str",
       "basis_states": "list",
@@ -66,7 +65,14 @@
       "n_qubits": "int",
       "n_threads": "int"
     },
-    "required_invariants": []
+    "media_type": "application/json",
+    "required_fields": [
+      "basis_states",
+      "gates",
+      "n_qubits"
+    ],
+    "required_invariants": [],
+    "schema": "vl.contract.v1"
   },
   "intention": {
     "domain": "quantum-simulation",
@@ -91,7 +97,16 @@
     "inv.status_verified"
   ],
   "output_contract": {
-    "schema": "vl.contract.v1",
+    "field_types": {
+      "amplitudes": "list",
+      "backend": "str",
+      "n_branches": "int",
+      "n_qubits": "int",
+      "result_sha256": "str",
+      "status": "str",
+      "t_count": "int"
+    },
+    "guaranteed_invariants": [],
     "media_type": "application/json",
     "provided_fields": [
       "amplitudes",
@@ -102,23 +117,14 @@
       "status",
       "t_count"
     ],
-    "field_types": {
-      "amplitudes": "list",
-      "backend": "str",
-      "n_branches": "int",
-      "n_qubits": "int",
-      "result_sha256": "str",
-      "status": "str",
-      "t_count": "int"
-    },
-    "guaranteed_invariants": []
+    "schema": "vl.contract.v1"
   },
   "provenance": {
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "producer": "The-Virtual-Layer",
-    "envelope_sha256": "232042ee302a60436a0790f848b2b181c196bff457d4f2065a64ad0ec5dc2931"
+    "envelope_sha256": "df18bda7a4536903db1e28b3f9fefa67764f378d191e6a2c7abbdbe58404f7d5",
+    "producer": "The-Virtual-Layer"
   },
   "resource_requirements": {
     "deterministic": true,

@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "capabilities/**"
+      - "The Virtual Layer/capabilities/**"
   repository_dispatch:
     types: [vl-capability-updated, vl-capability-graph-updated]
   workflow_dispatch:
   pull_request:
     paths:
       - "capabilities/**"
+      - "The Virtual Layer/capabilities/**"
       - ".github/workflows/vl-synapse.yml"
 
 permissions:

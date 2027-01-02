@@ -13,16 +13,13 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
-from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+import contextlib
 import hashlib
 import hmac
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
-from pathlib import Path
 import re
 import socket
 import ssl
@@ -32,15 +29,24 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from vl.accel import BRIDGE
-from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
+from vl.authority import (
+    AuthorityRefusedError,
+    EffectLedger,
+    ReceiverHypervisor,
+    advisory_file_lock,
+)
 from vl.canonical import CanonicalError, domain_digest, parse_strict_json
 from vl.capsule import CapsuleError, decode_vlkc_binary
 from vl.external_bus import (
-    ActivePathComputeFabric,
     DEFAULT_ALLOWED_HOSTS,
+    ActivePathComputeFabric,
     ExternalBusError,
     ExternalMemoryBus,
     HttpRangeSpaceMount,
@@ -241,7 +247,7 @@ class MeshBroker:
         decode_ok = True
         try:
             sub_wire = base64.b64decode(output_wire_b64.encode("ascii"), validate=True)
-        except Exception:
+        except (ValueError, UnicodeEncodeError, TypeError):
             decode_ok = False
 
         sha_format_ok = _MESH_HEX64_RE.fullmatch(output_wire_sha256) is not None
@@ -583,10 +589,8 @@ def workbench_solve_in_session(
         cal_state = session.get_calibrator_state()
         raw_state = cal_state.get("raw_state")
         if isinstance(raw_state, Mapping) and raw_state:
-            try:
+            with contextlib.suppress(ValueError, TypeError, KeyError, RuntimeError):
                 nav.load_state(raw_state)
-            except Exception:
-                pass
         try:
             if (
                 effective_kind == "bqp"
@@ -935,8 +939,8 @@ class VLDaemonRuntime:
             raise VLRouterError("observe_raw requires 'text' or 'data_b64'.")
         dim = payload.get("dimension", 64)
         top_k = payload.get("top_k", 5)
-        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
-            raise VLRouterError("observe_raw 'dimension' must be an integer >= 1.")
+        if isinstance(dim, bool) or not isinstance(dim, int) or not (1 <= dim <= 4096):
+            raise VLRouterError("observe_raw 'dimension' must be an integer in [1, 4096].")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 256):
             raise VLRouterError("observe_raw 'top_k' must be an integer in [0, 256].")
         return inspect_raw_artifact(
@@ -1006,7 +1010,9 @@ class VLDaemonRuntime:
         """Synthesize a zero-download `ProceduralModelGenome`, verify with `audit.py`, and optionally execute it."""
         _ensure_workspace_root()
         from adapters.intelligence.inference import StreamingTransformerEngine
-        from adapters.intelligence.weight_store import synthesize_procedural_model_genome
+        from adapters.intelligence.weight_store import (
+            synthesize_procedural_model_genome,
+        )
 
         def _req_int(key: str, default: int, lo: int, hi: int) -> int:
             val = payload.get(key, default)
@@ -1028,13 +1034,12 @@ class VLDaemonRuntime:
         sparse_nnz = _req_int("sparse_nnz", 8, 0, 256)
         use_mhc = bool(payload.get("use_mhc", False))
         layer_types = payload.get("layer_types")
-        if layer_types is not None:
-            if (
-                isinstance(layer_types, (str, bytes))
-                or not isinstance(layer_types, list)
-                or any(not isinstance(lt, str) for lt in layer_types)
-            ):
-                raise VLRouterError("synthesize_procedural 'layer_types' must be a list of strings.")
+        if layer_types is not None and (
+            isinstance(layer_types, (str, bytes))
+            or not isinstance(layer_types, list)
+            or any(not isinstance(lt, str) for lt in layer_types)
+        ):
+            raise VLRouterError("synthesize_procedural 'layer_types' must be a list of strings.")
 
         genome = synthesize_procedural_model_genome(
             model_id,
@@ -1555,9 +1560,10 @@ class VLDaemonRuntime:
 
     def pslm_bench(self) -> dict[str, Any]:
         """Run the deterministic `vl.pslm-motion.v1` benchmark and return its verified receipt."""
-        from vl.bench import _bench_pslm_motion
+        self._ensure_pslm_importable()
+        from adapters.intelligence.pslm_runtime import run_pslm_motion_benchmark
 
-        return dict(_bench_pslm_motion())
+        return dict(run_pslm_motion_benchmark())
 
     def pslm_exec(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Execute a deterministic PSLM Agent-IR program (ops list or `.vl-pslm` DSL) under daemon sandbox."""
@@ -1690,10 +1696,8 @@ class VLDaemonRuntime:
     def close_workbench_sessions(self) -> None:
         with self._workbench_lock:
             for sess in list(self._workbench_sessions.values()):
-                try:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
                     sess.close()
-                except Exception:
-                    pass
             self._workbench_sessions.clear()
 
     def session_status(self, session_id: str | None = None) -> dict[str, Any]:
@@ -2116,7 +2120,7 @@ class VLDaemonHTTPServer:
                 self.wfile.write(raw)
                 self.wfile.flush()
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
                     # Public static UI/WASM bundle allowlist (zero daemon state/secrets;
@@ -2277,7 +2281,7 @@ class VLDaemonHTTPServer:
                 except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 try:
                     if not self._check_auth():
                         return

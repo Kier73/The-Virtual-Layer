@@ -9,7 +9,13 @@
     "python_min": "3.12",
     "zero_float_wire": false
   },
-  "dependencies": [],
+  "dependencies": [
+    {
+      "identity": "vl.rup-verifier",
+      "optional": true,
+      "version_constraint": ">=1.0.0,<2.0.0"
+    }
+  ],
   "executable_artifacts": [
     {
       "artifact_id": "pslm_agent_ir",
@@ -20,8 +26,8 @@
       "pythonpath": [
         "The Virtual Layer"
       ],
-      "sha256": "19b55bcc756d96a6febb06a6c30463d552ea2dc5936eef0512add67d42249a43",
-      "size_bytes": 38329
+      "sha256": "e9434bbdf22ac27bd1165b021ffbe9942a2b5efeefdcf2bc9b4095dcdc2ddafe",
+      "size_bytes": 39874
     },
     {
       "artifact_id": "pslm_core",
@@ -97,7 +103,8 @@
       "pslm.vllang_bridge",
       "pslm.emit_receipt",
       "pslm.solve_constraints",
-      "pslm.audit_horn_constraints"
+      "pslm.audit_horn_constraints",
+      "pslm.verify_rup_refutation"
     ],
     "tags": [
       "pslm",
@@ -154,7 +161,7 @@
   "provenance": {
     "created_at": "2026-12-31T22:25:02Z",
     "created_by": "Kier73",
-    "envelope_sha256": "bf82056f6244139cbbf261faeb5cc6fe4e5788a3a8056560569f06efd6f1a2f2",
+    "envelope_sha256": "e0dd79612fe0faf2dff615eaaf8cc6e491e38ef300db23fa3a34d98629f92ac9",
     "lineage_kind": "atomic_peer",
     "parent_capabilities": [],
     "supersedes": null

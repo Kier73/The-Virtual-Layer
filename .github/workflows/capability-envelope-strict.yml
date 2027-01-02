@@ -4,11 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - "capabilities/**"
       - "The Virtual Layer/capabilities/**"
       - ".gitattributes"
       - ".github/workflows/capability-envelope-strict*.yml"
   pull_request:
     paths:
+      - "capabilities/**"
       - "The Virtual Layer/capabilities/**"
       - ".gitattributes"
       - ".github/workflows/capability-envelope-strict*.yml"
@@ -22,3 +24,7 @@ jobs:
     uses: ./.github/workflows/capability-envelope-strict-reusable.yml
     with:
       capability_root: "The Virtual Layer"
+  strict-root:
+    uses: ./.github/workflows/capability-envelope-strict-reusable.yml
+    with:
+      capability_root: "."

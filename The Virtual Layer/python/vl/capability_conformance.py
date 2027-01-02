@@ -144,7 +144,7 @@ def normalize_contract_block(
     elif isinstance(out.get("required"), list):
         fields_list = list(dict.fromkeys(str(f) for f in out["required"] if isinstance(f, str) and f))
     elif role == "output" and props:
-        fields_list = sorted(str(k) for k in props.keys())
+        fields_list = sorted(str(k) for k in props)
     else:
         fields_list = []
     out[field_key] = fields_list
@@ -289,7 +289,9 @@ def audit_workspace_conformance(
         ifs_str = str(ifs_dir)
         if ifs_str not in sys.path:
             sys.path.insert(0, ifs_str)
-        from ifs_verify.capability_contract_adapter import scan_capability_manifest_roots
+        from ifs_verify.capability_contract_adapter import (
+            scan_capability_manifest_roots,
+        )
         from ifs_verify.capability_inheritance import CapabilityExchangeHub
         from ifs_verify.ecosystem_capability_graph import weakly_connected_components
 
@@ -297,7 +299,7 @@ def audit_workspace_conformance(
         strict_err: str | None = None
         try:
             hub.discover_from_repositories(cap_roots, strict=True)
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, LookupError, OSError, RuntimeError, ImportError) as exc:
             strict_err = f"{type(exc).__name__}: {exc}"
             hub = CapabilityExchangeHub()
             hub.discover_from_repositories(cap_roots, strict=False)

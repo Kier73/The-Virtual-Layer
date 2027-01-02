@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +37,7 @@ def _run_vl_cli(args: list[str]) -> tuple[int, dict[str, object]]:
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     parsed = json.loads(proc.stdout)
     return proc.returncode, parsed
@@ -202,10 +203,10 @@ def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:
 
     # 4. Live loopback vl pslm forage + snapshot + vl pslm query
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: object) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             body = b"<html><body><p>Photon is a boson. Boson carries force.</p></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -256,7 +257,10 @@ def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:
 
 def test_pslm_agent_ir_constraint_ops_and_dual_py_js_audit_parity(tmp_path: Path) -> None:
     """Verify pslm.solve_constraints + pslm.audit_horn_constraints + Python/Node dual audit parity."""
-    from adapters.intelligence.pslm_agent_ir import execute_pslm_agent_program, parse_pslm_dsl
+    from adapters.intelligence.pslm_agent_ir import (
+        execute_pslm_agent_program,
+        parse_pslm_dsl,
+    )
     from verifiers.audit import AuditError, audit_constraint_motion_receipt
 
     # 1. JSON-IR program executing SAT + UNSAT lifted constraint solves AND Horn mutex audit
@@ -420,3 +424,23 @@ def test_pslm_agent_ir_constraint_ops_and_dual_py_js_audit_parity(tmp_path: Path
     ):
         with pytest.raises(ValueError):
             execute_pslm_agent_program({"schema": "vl.pslm-agent-program.v1", "ops": [bad_op]})
+
+    # 8. Verify `pslm.verify_rup_refutation` delegates live to `vl.rup-verifier`!
+    rup_prog = execute_pslm_agent_program(
+        {
+            "schema": "vl.pslm-agent-program.v1",
+            "ops": [
+                {
+                    "op": "pslm.verify_rup_refutation",
+                    "n_vars": 2,
+                    "formula_clauses": [[1, 2], [1, -2], [-1, 2], [-1, -2]],
+                    "proof_clauses": [[1], []],
+                },
+            ],
+        }
+    )
+    assert rup_prog["status"] == "OK"
+    rup_out = rup_prog["results"][0]["output"]
+    assert rup_out["status"] == "verified"
+    assert rup_out["valid"] is True
+    assert len(rup_out["result_sha256"]) == 64

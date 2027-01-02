@@ -82,6 +82,15 @@ def run_stabilizer_rank_f12(payload: Mapping[str, Any]) -> dict[str, Any]:
         "status": "verified",
         "t_count": int(meta["t_count"]),
     }
+    rup_obstruction = payload.get("rup_obstruction")
+    if rup_obstruction is not None:
+        if not isinstance(rup_obstruction, Mapping):
+            raise ValueError("rup_obstruction must be a JSON object when provided.")
+        rup_res = run_rup_verifier(rup_obstruction)
+        out_body["rup_obstruction_verified"] = bool(rup_res["valid"])
+        out_body["rup_obstruction_result_sha256"] = str(rup_res["result_sha256"])
+        if not rup_res["valid"]:
+            out_body["status"] = "refused"
     out_body["result_sha256"] = sha256_hex(canonical_bytes(out_body))
     return out_body
 

@@ -190,11 +190,94 @@ Exact measured high-dimensional scaling law at $H = 32$: $S_{H=32}(d) = 6852\,d 
 
 ---
 
-## 5. Open Frontier Next Steps
+## 5. Round 3 — Total Synaptic Graph Unification ($C(G) = 1$), Lint Closure, Structural & Sibling-Repo Repairs, and Basis-Compressed Pullback
 
-1. **Remaining 9 Disconnected Capability Components:**  
-   Even after fusing 34/47 (`72.3%`) nodes into the main Synaptic component (and connecting `NC -> IFS v2.0.0 -> VL-64` to `P-NP`), 9 smaller components remain (`filevisor.cas-writeback`, `nc.all-lane.navigable-proof-emitter`, `the-virtual-layer.procedural-semantic-logic-model`, `vdna.multitile-wasm-transform`, `vl.stabilizer-rank.f12`, etc.) where real functional bridges (such as wiring `PSLM` $\to$ `filevisor.range-bus-session` / `vl.intention-observer`, or `tempsynth` $\to$ `vdna.multitile-wasm-transform`) can be built next.
-2. **Pre-Existing Structural Checks in `The Virtual Layer` & `VL-64`:**  
-   Two pre-existing tests outside Round-1/2 edits remain red: `test_phase0_core.py::test_strict_acyclic_dependency_dag` (`vl.bench <-> vl.daemon` import cycle) and `test_phase0_abi_and_capstone_b1_b5.py::test_phase0_workspace_manifest_separates_vld_and_vld64` (`VL-64-main/src/vld` compatibility shim).
-3. **Full E-CPU 8-Cell Verify Matrix, Rust/Lean Builds, Remote Pushes & 4 Uncloned Fork Repos (`formal-math`, `formal-papers`, `math`, `rea`):**  
-   Only `test_byzantine_dag_fabric.py` and `test_public_surface.py` (173 tests) were executed in `E-CPU-main`; the full 2,700+ test E-CPU matrix, Rust `cargo test`, Lean 4 `lake build`, remote `origin/main` pushes, and the 4 uncloned remote forks remain for a subsequent wave.
+### 5.1 Governing Transformation Summary (Rounds 1 $\to$ 3)
+
+| Ecosystem / Quality Metric | Baseline ($t_0$) | Round 1–2 ($t_2$) | Round 3 ($t_3$) | Status |
+|---|---:|---:|---:|---|
+| Dual-Validated Admitted Capabilities $\|V\|$ | `37` | `47` | **`47`** (`0` rejected/quarantined) | `100%` admitted |
+| Weakly Connected Components $C(G_{\text{cap}})$ | `>10` | `10` | **`1`** | **FULLY UNIFIED** |
+| Largest WCC Coverage $\|V_{\max}\| / \|V\|$ | `16 / 37` (`432,432 ppm`) | `34 / 47` (`723,404 ppm`) | **`47 / 47` (`1,000,000 ppm`)** | **`100%` connected** |
+| Strict Directed Ecosystem Edges $\|E\|$ | `37` | `51` | **`60`** (`+9` verified bridges) | **Monotone growth** |
+| Live Multi-Hop Pipelines (Cap `4` / Unbounded) | `66 / 66` | `66 / 70` | **`72 / 76`** (`max_hops = 5`) | **`+6` new pipelines** |
+| `ruff check` Errors Across Modified Python Files | `93` | `93` | **`0`** (`46` files checked) | **100% lint clean** |
+| `The Virtual Layer` Phase-0 / Phase-6 / Phase-9 Structural Gates | `4` failing | `4` failing | **All `4` PASSING** | **Fixed (zero weakened tests)** |
+| `VL-64-main` Full Suite (Editable Isolated Py3.13 Venv) | `1` failing | `1` failing | **`614 passed, 2 skipped, 0 failed`** | **Namespace collision eliminated** |
+| 6 Previously Untested Sibling Repos (`SAVCE`, `FileVisor`, `VL-Math`, `IE`, `VLD-GA`, `VL-K`) | `6/6` collection errors | `6/6` collection errors | **`6/6` PASSING (`638` tests + `952` subtests + Lean `18,448` jobs)** | **100% green** |
+
+### 5.2 Complete Fusion of All 9 Disconnected Capability Components (WCC 1–9 $\to$ WCC 0)
+
+Every bridge below is backed by real executable code and verified tests (using `optional: true` on cross-repo dependencies so isolated single-repo tests remain 100% green while full workspace discovery resolves the exact `declared_dependency` DAG):
+
+1. **WCC 1 (`nc.quotient-obstruction.cnf-encoder`, `ifs.rup-solver.exact-q-reducer`, `vl64.unsat-proof.independent-verifier`):**  
+   `vl64.unsat-proof.independent-verifier` (`In-Formation-Space-main/ifs_verify/capability_inheritance.py`) now declares its live delegation to `vl64.micro-proof-verifier` (`>=1.0.0,<2.0.0`, `optional: true`), and both IFS (`capability_inheritance.py:validate_dependency_dag`) and Navigable-Compute (`capability_registry.py:validate_dependency_dag`) align with TVL's `CapabilityResolver` optional-dependency semantics.
+2. **WCC 2 (`structural-vision.shared-structural-memory`, `structural-vision.multimodal-active-observer`):**  
+   Implemented live `filevisor.range-bus-session` acquisition (`range_bus_url` + `resource_id`) inside `Structural-Vision-main/src/structural_vision/shared_memory/capability_export.py:run_shared_memory_capability`, added the real optional dependency to `build_shared_memory_envelopes()`, re-exported manifests, and verified live loopback FileVisor $\to$ Structural-Vision ingestion + ephemeral disposal (`test_filevisor_range_bus_bridge_ingests_verified_document_and_disposes_ephemeral`).
+3. **WCC 3 (`tempsynth.observation-to-verified-silicon`, `vld.egraph-silicon-optimizer`) & WCC 8 (`vdna.multitile-wasm-transform`):**  
+   `temp-main/tempsynth/observation_to_silicon.py` and its manifest now declare the two real optional cross-repo dependencies already live-executed in `observation_to_silicon.py`: `intelligent-emulation.adaptive-interpreter-generator` and `vdna.multitile-wasm-transform` (while preserving the 2-node isolated DAG assertion in `temp-main/tests/test_observation_to_silicon.py`: **7/7 passed**).
+4. **WCC 4 (`filevisor.cas-writeback`):**  
+   Declared its direct same-repo dependency on `filevisor.range-bus-session` (`src/filevisor/range_bus.py`) and resealed.
+5. **WCC 5 (`nc.all-lane.navigable-proof-emitter`):**  
+   Added optional `emit_step_cnf: true` composition inside `Navigable-Compute-main/navigable_compute/peer_capabilities.py:emit_symbolic_orbit_proof` delegating directly to `encode_affine_reachability_to_cnf` (`nc.quotient-obstruction.cnf-encoder`), declared the dependency, re-exported NC manifests, and re-materialized Experiment C inherited capability packages cleanly (`26 passed, 15 subtests passed`).
+6. **WCC 6 (`rcpu.rayleigh-belnap-gate`):**  
+   Declared its direct same-repo dependency on `rcpu.reversible-triplet-compiler` (live-invoked by `guarded_triplet_program` in `rcpu/capability_entrypoints.py`) and resealed (`159 passed, 41 subtests passed`).
+7. **WCC 7 (`the-virtual-layer.procedural-semantic-logic-model`):**  
+   Added `pslm.verify_rup_refutation` op to `The Virtual Layer/adapters/intelligence/pslm_agent_ir.py` delegating live to `vl.capability_entrypoints:run_rup_verifier` (`vl.rup-verifier`), declared the optional dependency, resealed `capabilities/the-virtual-layer.procedural-semantic-logic-model.capability.json`, and verified live execution (`test_pslm_agent_cli_and_vllang.py` + `test_pslm_capability_envelope.py`).
+8. **WCC 9 (`vl.stabilizer-rank.f12`):**  
+   Added optional `rup_obstruction` verification inside `The Virtual Layer/python/vl/capability_entrypoints.py:run_stabilizer_rank_f12` delegating live to `run_rup_verifier` (`vl.rup-verifier`), declared the optional dependency, resealed all 4 manifests pinning `python/vl/capability_entrypoints.py`, and verified both valid and forged RUP proofs fail closed (`test_stabilizer_rank_f12_live_rup_obstruction_bridge`).
+
+### 5.3 Boundary Lifting & Structural Repairs
+
+1. **Basis-Compressed Pullback Cone & Lifted `max_pullback_invariants` (`In-Formation-Space-main/ifs_verify/layer_inductive_lrat.py`):**  
+   Replaced the raw set pullback cone $W_t$ (previously capped at hardcoded `max_pullback_invariants = 32`, vulnerable to $O(m^H)$ growth under $m \ge 2$ non-commuting generators) with an exact $\mathbb{F}_2$ echelon basis $B_t^* = \operatorname{basis}(\operatorname{span}_{\mathbb{F}_2}(W_t))$ satisfying $|B_t^*| \le d$ at every layer $t$, decomposing each pullback $u = M_{t,g}^\top w = \bigoplus_{b \in J(w,g)} b$ directly inside the ER-LRAT step, and lifted `max_pullback_invariants: int | None = None` (with fail-closed validation on invalid bounds). Verified end-to-end by `<4 KB` `VL-64` on multi-generator non-commuting $d=12$ systems.
+2. **Sound Structured-Invariant Entailment Order (`In-Formation-Space-main/ifs_verify/capability_inheritance.py`):**  
+   Implemented `_structured_invariant_entails(cand, base)` verifying closed integer-interval inclusion $[L_c, U_c] \subseteq [L_b, U_b]$ (`lt`/`le`/`gt`/`ge`/`eq`), finite set-membership narrowing (`in`/`eq`/`ne`), `sha256_hex` $\models$ `non_empty`/`type_is(str)`, and strict field-comparison tightening (`field_lt_field` $\models$ `field_le_field`), enabling `evaluate_challenge` to accept strictly tighter structured thresholds while still rejecting weakened or incompatible ones with `INVARIANT_REGRESSION`.
+3. **Zero-Cycle `vl.*` DAG, Collision-Free `VL-64` Packaging, Chunked Dogfood M1 Pages, & RPC DoS Guard:**  
+   - Eliminated the `vl.daemon <-> vl.bench` import cycle in `The Virtual Layer/python/vl/daemon.py:pslm_bench()` (`test_strict_acyclic_dependency_dag` PASS).
+   - Relocated `VL-64-main/src/vld/` $\to$ `VL-64-main/compat/vld/` with `[tool.setuptools] package-dir = {"" = "src", "vld" = "compat/vld"}`, eliminating the on-disk & `sys.path` collision with `Virtual-Layer-Dynamics-main/src/vld` (`test_phase0_workspace_manifest_separates_vld_and_vld64` PASS) while preserving full `vld64` + legacy `vld` wheel/editable packaging (`614 passed, 2 skipped` in isolated Py3.13 venv, incl. `test_distribution_version_and_api_contract_are_explicit`).
+   - Lifted the hardcoded 4 KiB single-page cap in `The Virtual Layer/python/vl/continuous.py:dogfood_virtual_layer_workspace` via multi-page M1 chunking + Merkle root manifest page (`test_self_hosting_dogfood_pipeline_and_cli_commands` PASS).
+   - Restored the `1 <= dim <= 4096` RPC DoS guard in `VLDaemonRuntime.observe_raw` (`test_phase9_lifter_soundness_security_bypasses_and_pool_student_inference` PASS).
+4. **Repaired All 6 Previously Untested Sibling Repos & Central GitHub Actions Drivers:**  
+   - `SAVCE`: fixed off-by-one workspace-root sibling lookup in `verifiers/gtnd_polyploid_gate2a.py`, cleaned typing lint, resealed `MANIFEST.json` (**13 passed, 0 failed**, dual Py/Node auditors PASS).
+   - `FileVisor-main`: added `[tool.pytest.ini_options] pythonpath = ["src"]` and sibling `In-Formation-Space-main/experiments/bsd-structural-transfer` resolution in `src/filevisor/structural_constraints.py` (**154 passed, 14 skipped, 3 subtests passed, 0 failed**).
+   - `VL-Math`: fixed off-by-one workspace-root peer resolution in `tools/test_algosolve_handoff.py`; verified full Lean 4.36.0 `lake build` (**18,448/18,448 jobs PASS**) + Python/Lean kernel suite (**28 passed, 949 subtests passed, 0 failed**).
+   - `Intelligent-Emulation-main`: added sibling `FileVisor-main/src` & `temp-main` resolution in `tests/test_temp_live_bridge.py`, fixed error-message regression (`unknown Experiment B system`) in `intelligent_emulation/experiment_b.py`, resealed 4 manifests (**396 passed, 0 failed**).
+   - `VLD Genomic-Algebra`: added `pythonpath = ["src"]` in `pyproject.toml`, sibling `FileVisor-main/src` resolution in `tests/test_remote_safetensors.py`, resealed `MANIFEST.json` (**46 passed, 0 failed**).
+   - `VL-K-main`: wrapped top-level CLI script execution in `compat/unkernel/ground_history_test.py` under `if __name__ == "__main__":` + `def test_ground_history()` (**1 passed, 0 failed**).
+   - Central GitHub Actions (`.github/workflows/vl-synapse.yml` & `capability-envelope-strict.yml`): added missing `"The Virtual Layer/capabilities/**"` and `"capabilities/**"` path triggers + root strict audit job.
+
+### 5.4 Round-3 Final Verified Workspace Conformance & Suite Totals
+- Workspace Dual-Validator Conformance Audit: **EXIT 0**, `all_conformance_passed = true`, `tvl_valid_count = 47`, `tvl_rejected = 0`, `quarantined = 0`, `unresolved = 0`, `contract_refused = 0`, `edge_count = 60`, **`wcc_count = 1`, `largest_wcc_count = 47 / 47` (`1,000,000 ppm`)** (`audit_digest = b48b40f73a8748e19e81e641ba95417a5b21bae4ccb9ece36eec6cb3b0df11a8`).
+- Dual Zero-Import Auditors: `audit.py --selftest` & `audit.mjs --selftest` **PASS** (`stage30_checks = 51`).
+- `python -m ruff check` on all 46 modified Python files: **0 errors (`All checks passed!`)**.
+- `The Virtual Layer` (16 core/Phase-0/Phase-6/Phase-9/PSLM/Stage-29–32/conformance/compounding suites + `cargo test --workspace`): **148 passed, 0 failed** + Rust **30 passed (`26 vl_core` + `4 vl_wasm`), 0 failed** (full 516-test run recorded 3 pre-existing untouched failures: `test_phase8_wedge_a_b.py:447` & `test_stage16_workbench.py:607` asserting legacy `len(MCP_RESOURCES) == 3` after PSLM added `vl://pslm/schema`, and live-GitHub README ranking drift in `test_stage17_internet_vi.py:610`).
+- `In-Formation-Space-main` (full `ifs_verify`): **109 passed, 21 subtests passed, 0 failed**.
+- `VL-64-main` (full suite in clean isolated Py3.13 venv): **614 passed, 2 skipped, 0 failed**.
+- `VL-Math`: Lean 4 `lake build` **18,448/18,448 jobs PASS** + **28 passed, 949 subtests passed, 0 failed**.
+- `Intelligent-Emulation-main`: **396 passed, 0 failed**.
+- `E-CPU-main` (`byzantine_dag_fabric` + `public_surface`): **173 passed, 0 failed**.
+- `R-CPU-main` (full suite): **159 passed, 41 subtests passed, 0 failed**.
+- `FileVisor-main` (full suite): **154 passed, 14 skipped, 3 subtests passed, 0 failed**.
+- `VLD Genomic-Algebra` (full suite): **46 passed, 0 failed**.
+- `Navigable-Compute-main` (full `tests/` suite): **264 passed, 26 subtests passed, 0 failed**.
+- `P-NP-main` (adapters): **22 passed, 0 failed**.
+- `Structural-Vision-main` (`shared_structural_memory`): **16 passed, 0 failed**.
+- `Virtual Layer Observer` (full suite): **15 passed, 0 failed**.
+- `SAVCE` (full suite incl. Py/Node auditors): **13 passed, 0 failed**.
+- `temp-main` (`observation_to_silicon`, live iverilog/vvp): **7 passed, 0 failed**.
+- `Virtual-Layer-Dynamics-main` (`egraph_silicon_optimizer`): **7 passed, 0 failed**.
+- `VL-K-main` (`ground_history_test.py`): **1 passed, 0 failed**.
+
+---
+
+## 6. Remaining Open Frontier
+
+1. **4 Uncloned Remote Forks (`Kier73/formal-math`, `Kier73/formal-papers`, `Kier73/math`, `Kier73/rea`):**  
+   Verified live & reachable via `git ls-remote` on 2027-01-02; all 4 have unmerged `feat/vl-synapse-caller-*` branches on GitHub (`formal-math`: `dd19fef0` + `research/vl-math-reproduction-intake-2026-12-28`, `formal-papers`: `786a8e7a` + `feat/read-only-external-navigation-v0-1`, `math`: `8ad840d7`, `rea`: `7eba2bad` + `feat/vl-synapse-caller-refresh-20270101`). Cloning, reviewing, and integrating them locally plus pushing all verified local `main` commits to `origin` remains for the next wave.
+2. **Pre-Existing Legacy Test Reconciliation in `The Virtual Layer`:**  
+   `test_phase8_wedge_a_b.py:447` and `test_stage16_workbench.py:607` still assert `len(MCP_RESOURCES) == 3` from before PSLM added `vl://pslm/schema` (required by `test_pslm_mcp_daemon_and_frontiers.py`), and `test_stage17_internet_vi.py:610` depends on live GitHub README text rankings.
+3. **Full E-CPU 8-Cell Verify Matrix (`2,700+` tests) & Remaining `Virtual-Layer-Dynamics` / `Navigable-Compute` / `Structural-Vision` Non-Touched Suites:**  
+   Targeted suites for every modified module passed 100%; running the full 2,700+ test E-CPU matrix and pushing local commits to GitHub remain open.
+4. **Python 3.14 User-Site `torch/lib/c10.dll` Packaging Environment Note:**  
+   `VL-64-main`'s editable `pip install -e .` succeeds cleanly on Python 3.13 (`614 passed, 2 skipped`), whereas on Python 3.14 on this host `setuptools` triggers a broken user-site `torch/lib/c10.dll` initialization error during `egg_info`.

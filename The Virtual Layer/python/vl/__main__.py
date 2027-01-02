@@ -533,7 +533,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "compile-fsm":
         _ensure_workspace_root()
         import numpy as np
-        from adapters.intelligence import compile_fsm_to_neural, eval_fsm_neural, widen_block_dyadic
+
+        from adapters.intelligence import (
+            compile_fsm_to_neural,
+            eval_fsm_neural,
+            widen_block_dyadic,
+        )
 
         m_raw = MooreMachine(
             states=("s0", "s1", "s2", "s3"),
@@ -723,6 +728,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "navigate-raw":
         _ensure_workspace_root()
         import base64
+
         from vl.daemon import VLDaemonRuntime
 
         rt = VLDaemonRuntime(ns.data_dir)
@@ -1050,7 +1056,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if target_path.is_dir():
                 from vl.handles import ensure_filevisor_importable
-                from vl.session import VLWorkbenchSession, verify_workbench_session_receipt
+                from vl.session import (
+                    VLWorkbenchSession,
+                    verify_workbench_session_receipt,
+                )
 
                 ensure_filevisor_importable()
                 from filevisor.journal import JournalReader
@@ -1206,7 +1215,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if cmd == "bench":
         _ensure_workspace_root()
-        from vl.bench import format_scorecard_markdown, run_benchmark_suite, verify_benchmark_scorecard
+        from vl.bench import (
+            format_scorecard_markdown,
+            run_benchmark_suite,
+            verify_benchmark_scorecard,
+        )
 
         try:
             res = run_benchmark_suite(scorecard_id=ns.scorecard_id)

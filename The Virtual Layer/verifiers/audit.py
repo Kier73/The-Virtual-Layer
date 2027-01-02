@@ -6055,9 +6055,8 @@ def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
             raise AuditError("ConstraintMotionReceipt UNSAT status requires clauses >= 1 and unsatisfied >= 1.")
         if assign_sha != GENESIS_DIGEST:
             raise AuditError("ConstraintMotionReceipt UNSAT status requires zero assignment_sha256.")
-    elif status == "UNRESOLVED":
-        if clauses < 1 or unsatisfied < 1:
-            raise AuditError("ConstraintMotionReceipt UNRESOLVED status requires clauses >= 1 and unsatisfied >= 1.")
+    elif status == "UNRESOLVED" and (clauses < 1 or unsatisfied < 1):
+        raise AuditError("ConstraintMotionReceipt UNRESOLVED status requires clauses >= 1 and unsatisfied >= 1.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}

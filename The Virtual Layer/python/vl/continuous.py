@@ -8,16 +8,17 @@ $$\mathbf{C}^*_{\text{Pass 2}} \prec \mathbf{C}^*_{\text{Pass 1}} \quad \text{wi
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from vl.authority import (
+    PAGE_SIZE_BYTES,
     AuthorityRefusedError,
     CasQuantumRegister,
     ContinuityStageSpec,
@@ -26,7 +27,12 @@ from vl.authority import (
     PageSpace,
     ReceiverHypervisor,
 )
-from vl.canonical import Ed25519Keypair, domain_digest, encode_canonical_metadata_v1
+from vl.canonical import (
+    Ed25519Keypair,
+    domain_digest,
+    encode_canonical_metadata_v1,
+    sha256_hex,
+)
 from vl.compiler import ProofProducingEGraph, RewriteRule
 from vl.data_ground import admit_byte_window
 from vl.fabric import ReliableChannel, TerminalDataflowFabric
@@ -73,6 +79,7 @@ class HeadlessProcessDomain:
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            check=False,
         )
         if proc.returncode != 0:
             return {"exit_code": proc.returncode, "ok": False, "stderr": proc.stderr.strip()}
@@ -324,7 +331,23 @@ def dogfood_virtual_layer_workspace(state_dir: Path | None = None) -> dict[str, 
                 env = admit_byte_window(raw, requested_lens="utf8")
                 file_digests[p.name] = env.raw_sha256
             meta_bytes = encode_canonical_metadata_v1({"files": file_digests, "seed": seed_tag})
-            page_dg = sys_rt.page_space.put_page(meta_bytes)
+            if len(meta_bytes) <= PAGE_SIZE_BYTES:
+                page_dg = sys_rt.page_space.put_page(meta_bytes)
+            else:
+                chunk_digests = [
+                    sys_rt.page_space.put_page(meta_bytes[offset : offset + PAGE_SIZE_BYTES])
+                    for offset in range(0, len(meta_bytes), PAGE_SIZE_BYTES)
+                ]
+                root_manifest = encode_canonical_metadata_v1(
+                    {
+                        "chunk_digests": chunk_digests,
+                        "file_count": len(file_digests),
+                        "manifest_bytes": len(meta_bytes),
+                        "manifest_sha256": sha256_hex(meta_bytes),
+                        "seed": seed_tag,
+                    }
+                )
+                page_dg = sys_rt.page_space.put_page(root_manifest)
             return {"file_count": len(file_digests), "manifest_page": page_dg}
 
         # Stage 1: Certify orbit law + transmit over lossy ReliableChannel

@@ -40,7 +40,7 @@
         "python",
         "."
       ],
-      "sha256": "58268a267831d6c95a7dda5fa9bcacde5149e227fb2cd1f7acf6d9994710ee47"
+      "sha256": "650e6894ab1127d7193ab929e3ada70e8fca1efdd1b63b2cda1e597ca13c9073"
     }
   ],
   "identity": "vl.intention-observer",
@@ -118,7 +118,7 @@
     "author": "The Virtual Layer",
     "created_at": "2026-12-28T23:00:00Z",
     "digest_algorithm": "sha256",
-    "envelope_sha256": "4a447a79bf18626899743380ef402d84dab17f42987583bcad8e5e699e0608c1",
+    "envelope_sha256": "babb6421a389e46c566ce1b8c6e6b232fe03ef7c887c85e539a3ce6f87d2fceb",
     "producer": "The-Virtual-Layer"
   },
   "resource_requirements": {

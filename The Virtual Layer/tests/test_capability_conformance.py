@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import sys
 from pathlib import Path
 
@@ -156,12 +155,56 @@ def test_live_workspace_dual_validator_conformance_zero_quarantines() -> None:
     assert ifs["quarantined_count"] == 0, ifs["quarantined"]
     assert ifs["unresolved_dependency_count"] == 0, ifs["unresolved_dependencies"]
     assert ifs["contract_refused_count"] == 0, ifs["contract_refused"]
+    assert ifs["wcc_count"] == 1
+    assert ifs["largest_wcc_count"] == ifs["node_count"] == 47
+    assert ifs["largest_wcc_ratio_ppm"] == 1_000_000
     assert report["all_conformance_passed"] is True
+
+
+def test_stabilizer_rank_f12_live_rup_obstruction_bridge() -> None:
+    """Verify `vl.stabilizer-rank.f12` live optional RUP obstruction bridge to `vl.rup-verifier`."""
+    from vl.capability_entrypoints import run_stabilizer_rank_f12
+
+    base_req = {
+        "n_qubits": 1,
+        "gates": [["H", [0]], ["T", [0]]],
+        "basis_states": [0, 1],
+        "backend": "python",
+    }
+    valid_res = run_stabilizer_rank_f12(
+        {
+            **base_req,
+            "rup_obstruction": {
+                "n_vars": 2,
+                "formula_clauses": [[1, 2], [1, -2], [-1, 2], [-1, -2]],
+                "proof_clauses": [[1], []],
+            },
+        }
+    )
+    assert valid_res["status"] == "verified"
+    assert valid_res["rup_obstruction_verified"] is True
+    assert len(valid_res["rup_obstruction_result_sha256"]) == 64
+
+    refused_res = run_stabilizer_rank_f12(
+        {
+            **base_req,
+            "rup_obstruction": {
+                "n_vars": 2,
+                "formula_clauses": [[1, 2]],
+                "proof_clauses": [[]],
+            },
+        }
+    )
+    assert refused_res["status"] == "refused"
+    assert refused_res["rup_obstruction_verified"] is False
 
 
 def test_validate_contract_payload_accepts_synthetic_derived_json_object_schema() -> None:
     """Synthetic `vl.derived-json-object.v1:<hash>` contract IDs validate typed fields without requiring a wire schema."""
-    from vl.capability_protocol import CapabilityContractError, validate_contract_payload
+    from vl.capability_protocol import (
+        CapabilityContractError,
+        validate_contract_payload,
+    )
 
     contract = {
         "schema": "vl.derived-json-object.v1:" + "a" * 64,
