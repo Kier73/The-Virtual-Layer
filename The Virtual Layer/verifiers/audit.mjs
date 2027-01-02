@@ -3048,11 +3048,27 @@ export function runSelftest(vectorsPath = null) {
     throw new AuditError("Valid UNSAT vl.constraint-motion.v1 failed selftest");
   }
   stage30Checks++;
+  const cmUnresBody = {
+    ...cmSatBody,
+    decided_by_stage: "4_DPLL",
+    status: "UNRESOLVED",
+    unsatisfied: 2,
+  };
+  const cmUnresOk = { ...cmUnresBody, receipt_digest: domainDigest("vl.constraint-motion.v1", cmUnresBody) };
+  if (auditConstraintMotionReceipt(cmUnresOk).status !== "PASS") {
+    throw new AuditError("Valid UNRESOLVED vl.constraint-motion.v1 failed selftest");
+  }
+  stage30Checks++;
   for (const badCb of [
     { ...cmSatBody, unsatisfied: 1 },
     { ...cmSatBody, assignment_sha256: "0".repeat(64) },
+    { ...cmSatBody, certificate_sha256: "0".repeat(64) },
+    { ...cmSatBody, decided_by_stage: "\u0085" },
     { ...cmUnsatBody, assignment_sha256: "1".repeat(64) },
     { ...cmUnsatBody, certificate_sha256: "0".repeat(64) },
+    { ...cmUnsatBody, unsatisfied: 0 },
+    { ...cmUnsatBody, unsatisfied: 99 },
+    { ...cmUnresBody, unsatisfied: 0 },
   ]) {
     const badC = { ...badCb, receipt_digest: domainDigest("vl.constraint-motion.v1", badCb) };
     let rejected = false;
@@ -8937,12 +8953,15 @@ export function auditConstraintMotionReceipt(bundle) {
     throw new AuditError(`ConstraintMotionReceipt invalid status ${status}`);
   }
   const stage = bundle.decided_by_stage;
-  if (typeof stage !== "string" || stage.trim().length === 0) {
-    throw new AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty string");
+  if (typeof stage !== "string" || !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(stage)) {
+    throw new AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty printable ASCII string");
   }
   const variables = reqInt("variables", 0);
   const clauses = reqInt("clauses", 0);
   const unsatisfied = reqInt("unsatisfied", 0);
+  if (unsatisfied > clauses) {
+    throw new AuditError("ConstraintMotionReceipt unsatisfied cannot exceed clauses");
+  }
   reqInt("verified_flips", 0);
   reqInt("weight_events", 0);
   reqInt("dpll_nodes", 0);
@@ -8954,6 +8973,9 @@ export function auditConstraintMotionReceipt(bundle) {
   const assignSha = requireSha256HexJs(bundle.assignment_sha256, "assignment_sha256");
   const certSha = requireSha256HexJs(bundle.certificate_sha256, "certificate_sha256");
   const zero64 = "0".repeat(64);
+  if (certSha === zero64) {
+    throw new AuditError("ConstraintMotionReceipt requires non-zero certificate_sha256");
+  }
   if (status === "SAT") {
     if (unsatisfied !== 0) {
       throw new AuditError("ConstraintMotionReceipt SAT status requires unsatisfied == 0");
@@ -8962,11 +8984,15 @@ export function auditConstraintMotionReceipt(bundle) {
       throw new AuditError("ConstraintMotionReceipt SAT status requires non-zero assignment_sha256");
     }
   } else if (status === "UNSAT") {
+    if (clauses < 1 || unsatisfied < 1) {
+      throw new AuditError("ConstraintMotionReceipt UNSAT status requires clauses >= 1 and unsatisfied >= 1");
+    }
     if (assignSha !== zero64) {
       throw new AuditError("ConstraintMotionReceipt UNSAT status requires zero assignment_sha256");
     }
-    if (certSha === zero64) {
-      throw new AuditError("ConstraintMotionReceipt UNSAT status requires non-zero certificate_sha256");
+  } else if (status === "UNRESOLVED") {
+    if (clauses < 1 || unsatisfied < 1) {
+      throw new AuditError("ConstraintMotionReceipt UNRESOLVED status requires clauses >= 1 and unsatisfied >= 1");
     }
   }
   const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");

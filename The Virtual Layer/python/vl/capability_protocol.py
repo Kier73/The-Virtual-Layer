@@ -629,7 +629,11 @@ def validate_contract_payload(contract: Mapping[str, Any], payload: Any, path: s
         typed_fields = contract.get("required_fields") or contract.get("provided_fields") or []
         if typed_fields:
             c_schema = contract.get("schema")
-            if type(c_schema) is str and c_schema != CONTRACT_SCHEMA_DEFAULT and payload.get("schema") != c_schema:
+            is_synthetic_schema = (
+                c_schema == CONTRACT_SCHEMA_DEFAULT
+                or (type(c_schema) is str and c_schema.startswith("vl.derived-json-object.v1:"))
+            )
+            if type(c_schema) is str and not is_synthetic_schema and payload.get("schema") != c_schema:
                 raise CapabilityContractError(
                     f"{path}: payload schema {payload.get('schema')!r} != contract schema {c_schema!r}."
                 )

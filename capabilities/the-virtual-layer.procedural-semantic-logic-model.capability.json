@@ -20,8 +20,8 @@
       "pythonpath": [
         "The Virtual Layer"
       ],
-      "sha256": "347229a70db89e3e0b08e2ff9e0b84744017541babd57e939626cca0d4ddf069",
-      "size_bytes": 33369
+      "sha256": "19b55bcc756d96a6febb06a6c30463d552ea2dc5936eef0512add67d42249a43",
+      "size_bytes": 38329
     },
     {
       "artifact_id": "pslm_core",
@@ -154,7 +154,7 @@
   "provenance": {
     "created_at": "2026-12-31T22:25:02Z",
     "created_by": "Kier73",
-    "envelope_sha256": "bd1585a4b7fd912909b0bba1b278bd54e27c10a046844d59c8b3812ba282614f",
+    "envelope_sha256": "bf82056f6244139cbbf261faeb5cc6fe4e5788a3a8056560569f06efd6f1a2f2",
     "lineage_kind": "atomic_peer",
     "parent_capabilities": [],
     "supersedes": null

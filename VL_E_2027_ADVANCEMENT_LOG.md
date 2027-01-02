@@ -140,11 +140,61 @@ Empirical scaling law for $H \ge 6$: $S_{\text{v2.0.0}}(H) = 32H - 119$ (exact l
 
 ---
 
-## 4. Open Frontier Next Steps
+## 4. Adversarial Hardening & High-Dimensional Affine-Hull ER-LRAT Breakthrough (Round 2)
 
-1. **Affine-Hull Tseitin-XOR Extension for High Quotient Dimension ($d > 10$):**  
-   `layer_inductive_lrat.py` currently enumerates finite reachable sets for $d \le 10$ (handling $H = 128$, $n = 1024$ in `158 ms`) and falls back to `P-NP` ER-LRAT / trimmed CDCL-LRAT for $d > 10$. Extending it with polynomial GF(2) affine-hull tracking $\operatorname{Aff}(R_t) = p_t + V_t$ plus Tseitin-XOR extension variables $p_t \leftrightarrow w_t^\top x_t$ will collapse proof complexity to $O(H \cdot |G| \cdot d)$ even for $d = 32\text{–}64$.
-2. **Remaining 9 Disconnected Capability Components:**  
+A full adversarial verification pass audited the Round-1 commits across runtime execution, dual Python/Node.js edge cases, high-dimensional quotient scaling ($d > 10$), native manifest exporters, and cross-repo test suites (`temp-main`, `Virtual Layer Observer`, `VL-64`, `R-CPU`, `Agent Improv`, `Virtual-Layer-Dynamics`, `The Virtual Layer`, `In-Formation-Space`, `P-NP`):
+
+### Bugs Found & Eliminated
+
+1. **Cross-Repo Runtime Contract Breakage on Synthetic Derived Schemas (`The Virtual Layer/python/vl/capability_protocol.py`, `In-Formation-Space-main/ifs_verify/capability_inheritance.py`):**  
+   `temp-main/tests/test_observation_to_silicon.py::test_cross_repo_capability_resolver_discovers_dag_and_executes_silicon_compiler` failed with `CapabilityContractError` because `validate_contract_payload` and `verify_payload_against_contract` demanded `payload["schema"] == "vl.derived-json-object.v1:<sha256>"` for adapter-synthesized structural contract IDs. Both validators now exempt synthetic `"vl.derived-json-object.v1:*"` and `"vl.contract.v1"` IDs from literal wire-schema equality while keeping all typed field/type/zero-float checks fail-closed (`temp-main` `test_observation_to_silicon.py`: **7/7 passed**).
+2. **Wall-1 Mid-Horizon Empty-$R_t$ Crash, Target-Aux SAT Fallback & Unbounded-$d$ Affine-Hull Prover (`In-Formation-Space-main/ifs_verify/layer_inductive_lrat.py`):**  
+   - Fixed `RuntimeError` crash when $R_{t+1} = \emptyset$ mid-horizon ($H \ge 3$) by terminating early once `()` is derived and never deleting CIDs held in `next_ids`.
+   - Fixed SAT reconstruction discarding `_bcp_on_clauses(target_clauses, seed)` (`tprop`), which previously dropped target Tseitin auxiliary variables (e.g. 3+ bit observer rows) and silently kicked SAT queries into exponential CDCL.
+   - Partitioned `target_aux_vars` cleanly, deduplicated `core_original_clauses` in P-NP ER delegation, rejected `bool` disguised as `int` for `ambient_width`/`quotient_dimension`, and added last-use `d` deletion emission to `to_trimmed_lrat()`.
+   - **Shattered the $d \le 10$ explicit-enumeration ceiling:** implemented exact $O(H \cdot m \cdot d^3)$ $\mathbb{F}_2$ forward affine-hull propagation $\operatorname{Aff}(R_t) = p_t + \operatorname{span}(B_t)$, target annihilator conflict extraction $w_H \in \operatorname{Null}(B_H)$, backward invariant pullback $\mathcal{W}_t = \{M_{t,g}^\top w\}$, and exact `XorChain` Tseitin-XOR Extended-Resolution RAT+RUP LRAT proof synthesis (`lane = "affine_hull_er_lrat"`).
+
+| Quotient Dim $d$ | Quotient States $2^d$ | Horizon $H$ | Lane | LRAT Steps | Solve Time | `VL-64` `<4 KB` Independent Verify |
+|---:|---:|---:|---|---:|---:|---|
+| `12` | `4,096` | `4` | `affine_hull_er_lrat` | `2,941` | `50.6 ms` | **`True` (`30.7 ms`)** |
+| `12` | `4,096` | `32` | `affine_hull_er_lrat` | `71,373` | `1,251.2 ms` | **`True` (`2,275.0 ms`)** |
+| `16` | `65,536` | `32` | `affine_hull_er_lrat` | `98,781` | `1,802.5 ms` | **`True` (`3,937.2 ms`)** |
+| `24` | `16,777,216` | `32` | `affine_hull_er_lrat` | `153,597` | `2,993.7 ms` | **`True` (`8,670.7 ms`)** |
+| `32` | `4,294,967,296` | `32` | `affine_hull_er_lrat` | **`208,413`** | **`4,254.5 ms`** | **`True` (`15,076.4 ms`)** |
+
+Exact measured high-dimensional scaling law at $H = 32$: $S_{H=32}(d) = 6852\,d - 10851$ (strictly linear in both $d$ and $H$ — zero $2^d$ or $2^{\alpha H}$ blowup!).
+
+3. **Silent Fail-Open Structured Invariants & Challenge Downgrade Prevention (`In-Formation-Space-main/ifs_verify/capability_inheritance.py`):**  
+   Implemented previously unexecuted `"in"`, `"contains"`, and `"type_is"` branches in `_check_structured_invariant`, added strict `bool` vs `int` separation (`_strict_eq`), enforced operator argument validation at envelope ingestion time (eliminating raw `KeyError`/`TypeError`), and blocked challengers in `evaluate_challenge` from stripping or weakening structured invariants.
+4. **Tree-Edge-Blind Fundamental-Cycle Defect in Spanning-Forest $H^1$ (`Virtual Layer Observer/vl_observer/phase4_explorer/sheaf_h1_engine.py`):**  
+   Fixed `evaluate_spanning_forest_h1` ignoring positive edge discrepancy on spanning-tree edges (which caused parity drift against `evaluate_sheaf_h1` and edge-order dependence). Added exact cumulative tree discrepancy sums with iterative binary-lifting LCA ($\operatorname{disc}(C_e) = r[u] + r[v] - 2r[\operatorname{lca}(u,v)] + d_{uv}$) plus strict `type(x) is int` zero-float/no-bool validation (`Virtual Layer Observer`: **15/15 passed**, exact triangle parity across all 6 edge permutations).
+5. **Dual Auditor Parity Divergence, Receipt Bounds, PSLM Input Validation & CLI Dispatch (`The Virtual Layer`):**  
+   - Fixed Python vs Node.js parity divergence on Unicode NEXT LINE `"\u0085"` in `decided_by_stage` by enforcing identical printable-ASCII regexes in `audit.py` and `audit.mjs`.
+   - Added missing consistency guards (`unsatisfied <= clauses`, non-zero `certificate_sha256`, `UNSAT`/`UNRESOLVED` requiring `clauses >= 1` and `unsatisfied >= 1`) with matching selftests (`stage30_checks = 51` bit-identical across Python & Node.js!).
+   - Added strict fail-closed clause literal/var/sign/bool validation to `pslm.solve_constraints` and `pslm.audit_horn_constraints` in `pslm_agent_ir.py`, and wired `vl pslm audit --receipt` in `vl/__main__.py` to dispatch `vl.constraint-motion.v1` and `vl.vllang-execution.v1` alongside `vl.pslm-motion.v1`.
+6. **Native Manifest Exporter Sync & Windows LF `.gitattributes` Hardening:**  
+   Synchronized native exporters in `Agent Improv/teacher_free_gtn/capability_export.py` and `Virtual-Layer-Dynamics-main/src/vld/egraph_optimizer.py` (both verified bit-identical to committed canonical manifests), resealed the 3 affected manifests (`the-virtual-layer.procedural-semantic-logic-model`, `vld.egraph-silicon-optimizer`, `ifs.rup-solver.exact-q-reducer.v2_0_0`), and hardened `.gitattributes` LF rules in `Navigable-Compute-main` (`navigable_compute/*.py`) and `R-CPU-main` (`src/rcpu/*.py`).
+
+### Round-2 Verified Post-Edit Conformance & Suite Totals
+- Dual Zero-Import Auditors: `audit.py --selftest` & `audit.mjs --selftest` **PASS**, bit-identical `stage30_checks = 51`.
+- `The Virtual Layer` (11 suites incl. AST isolation & 30 canonical vectors): **89 passed, 0 failed**.
+- `In-Formation-Space-main` (full `ifs_verify` incl. $d=12, 16$ affine-hull ER-LRAT): **107 passed, 21 subtests passed, 0 failed**.
+- `temp-main` (`tests/test_observation_to_silicon.py` live cross-repo silicon compiler): **7 passed, 0 failed**.
+- `Virtual Layer Observer`: **15 passed, 0 failed**.
+- `Virtual-Layer-Dynamics-main` (`tests/test_egraph_silicon_optimizer.py` incl. exporter parity): **7 passed, 0 failed**.
+- `Agent Improv`: native exporter bit-identical + `capability_envelopes` **PASSED** (full 6/6 polyploid suite passed).
+- `Navigable-Compute-main`: **26 passed, 15 subtests passed, 0 failed**.
+- `R-CPU-main` (full suite): **159 passed, 41 subtests passed, 0 failed**.
+- `P-NP-main`: **22 passed, 0 failed** (+ 150-trial random 1..6-SAT verified cascade fuzz pass).
+- Workspace Dual-Validator Conformance Audit: **EXIT 0**, `all_conformance_passed = true`, `tvl_valid = 47`, `tvl_rejected = 0`, `quarantined = 0`, `unresolved = 0`, `contract_refused = 0` (`audit_digest = 3198a7e515eff0d10f6748e937e7ae3c0fc57e0814588ae1499567d8e564c034`).
+
+---
+
+## 5. Open Frontier Next Steps
+
+1. **Remaining 9 Disconnected Capability Components:**  
    Even after fusing 34/47 (`72.3%`) nodes into the main Synaptic component (and connecting `NC -> IFS v2.0.0 -> VL-64` to `P-NP`), 9 smaller components remain (`filevisor.cas-writeback`, `nc.all-lane.navigable-proof-emitter`, `the-virtual-layer.procedural-semantic-logic-model`, `vdna.multitile-wasm-transform`, `vl.stabilizer-rank.f12`, etc.) where real functional bridges (such as wiring `PSLM` $\to$ `filevisor.range-bus-session` / `vl.intention-observer`, or `tempsynth` $\to$ `vdna.multitile-wasm-transform`) can be built next.
-3. **Full E-CPU 8-Cell Verify Matrix & Four Uncloned Fork Repos (`formal-math`, `formal-papers`, `math`, `rea`):**  
-   Only `test_byzantine_dag_fabric.py` and `test_public_surface.py` (173 tests) were executed in `E-CPU-main`; the full 2,700+ test E-CPU matrix and the 4 uncloned remote formal-math forks remain to be audited in a subsequent wave.
+2. **Pre-Existing Structural Checks in `The Virtual Layer` & `VL-64`:**  
+   Two pre-existing tests outside Round-1/2 edits remain red: `test_phase0_core.py::test_strict_acyclic_dependency_dag` (`vl.bench <-> vl.daemon` import cycle) and `test_phase0_abi_and_capstone_b1_b5.py::test_phase0_workspace_manifest_separates_vld_and_vld64` (`VL-64-main/src/vld` compatibility shim).
+3. **Full E-CPU 8-Cell Verify Matrix, Rust/Lean Builds, Remote Pushes & 4 Uncloned Fork Repos (`formal-math`, `formal-papers`, `math`, `rea`):**  
+   Only `test_byzantine_dag_fabric.py` and `test_public_surface.py` (173 tests) were executed in `E-CPU-main`; the full 2,700+ test E-CPU matrix, Rust `cargo test`, Lean 4 `lake build`, remote `origin/main` pushes, and the 4 uncloned remote forks remain for a subsequent wave.

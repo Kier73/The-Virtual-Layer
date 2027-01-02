@@ -381,7 +381,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pslm.add_argument("--snapshot", type=str, default=None, help="Snapshot JSON path for query restore.")
     p_pslm.add_argument("--snapshot-out", type=str, default=None, help="Output path to save verified snapshot JSON.")
     p_pslm.add_argument("--triple", type=str, default=None, help="Comma-separated 'subject,relation,object' triple for query.")
-    p_pslm.add_argument("--receipt", type=str, default=None, help="Path to vl.pslm-motion.v1 receipt JSON for audit.")
+    p_pslm.add_argument(
+        "--receipt",
+        type=str,
+        default=None,
+        help="Path to vl.pslm-motion.v1, vl.constraint-motion.v1, or vl.vllang-execution.v1 receipt JSON for audit.",
+    )
 
     ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     cmd = ns.cmd or "status"
@@ -1328,7 +1333,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             get_pslm_agent_schema,
         )
         from adapters.intelligence.pslm_runtime import run_pslm_motion_benchmark
-        from verifiers.audit import audit_pslm_motion_receipt
+        from verifiers.audit import (
+            audit_constraint_motion_receipt,
+            audit_pslm_motion_receipt,
+            audit_vllang_execution_receipt,
+        )
 
         try:
             act = str(ns.action)
@@ -1342,7 +1351,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not ns.receipt:
                     raise ValueError("--receipt is required for 'vl pslm audit'.")
                 raw_rcpt = json.loads(Path(ns.receipt).read_text(encoding="utf-8"))
-                _print_json(audit_pslm_motion_receipt(raw_rcpt))
+                schema = raw_rcpt.get("schema") if isinstance(raw_rcpt, dict) else None
+                if schema == "vl.constraint-motion.v1":
+                    _print_json(audit_constraint_motion_receipt(raw_rcpt))
+                elif schema == "vl.vllang-execution.v1":
+                    _print_json(audit_vllang_execution_receipt(raw_rcpt))
+                else:
+                    _print_json(audit_pslm_motion_receipt(raw_rcpt))
                 return 0
             if act == "exec":
                 ex = PSLMAgentExecutor()

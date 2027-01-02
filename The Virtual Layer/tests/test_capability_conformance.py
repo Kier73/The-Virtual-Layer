@@ -157,3 +157,32 @@ def test_live_workspace_dual_validator_conformance_zero_quarantines() -> None:
     assert ifs["unresolved_dependency_count"] == 0, ifs["unresolved_dependencies"]
     assert ifs["contract_refused_count"] == 0, ifs["contract_refused"]
     assert report["all_conformance_passed"] is True
+
+
+def test_validate_contract_payload_accepts_synthetic_derived_json_object_schema() -> None:
+    """Synthetic `vl.derived-json-object.v1:<hash>` contract IDs validate typed fields without requiring a wire schema."""
+    from vl.capability_protocol import CapabilityContractError, validate_contract_payload
+
+    contract = {
+        "schema": "vl.derived-json-object.v1:" + "a" * 64,
+        "media_type": "application/json",
+        "required_fields": ["artifact_path"],
+        "field_types": {"artifact_path": "str", "trace_count": "int"},
+        "required_invariants": [],
+    }
+    validate_contract_payload(contract, {"artifact_path": "demo.json", "trace_count": 5})
+
+    with pytest.raises(CapabilityContractError, match="missing typed contract field"):
+        validate_contract_payload(contract, {"trace_count": 5})
+
+    # Non-synthetic concrete wire schemas still enforce exact payload['schema'] matching fail-closed!
+    wire_contract = {
+        "schema": "nc.affine-reachability-problem.v1",
+        "required_fields": ["width"],
+        "field_types": {"width": "int"},
+    }
+    with pytest.raises(CapabilityContractError, match="payload schema"):
+        validate_contract_payload(wire_contract, {"width": 4})
+    validate_contract_payload(
+        wire_contract, {"schema": "nc.affine-reachability-problem.v1", "width": 4}
+    )

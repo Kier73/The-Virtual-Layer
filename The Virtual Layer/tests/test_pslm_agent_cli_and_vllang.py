@@ -365,3 +365,58 @@ def test_pslm_agent_ir_constraint_ops_and_dual_py_js_audit_parity(tmp_path: Path
     assert dsl_prog["ops"][-1] == {"op": "pslm.audit_horn_constraints", "seed": 7}
     dsl_res = execute_pslm_agent_program(dsl_prog)
     assert dsl_res["results"][-1]["output"]["k3"] == "true"
+
+    # 5. Verify `python -m vl pslm audit --receipt` dispatches `vl.constraint-motion.v1`!
+    sat_path = tmp_path / "constraint_sat.json"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{vl_root / 'python'}{os.pathsep}{vl_root}"
+    p_cli = subprocess.run(
+        [sys.executable, "-m", "vl", "pslm", "audit", "--receipt", str(sat_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert p_cli.returncode == 0, p_cli.stderr
+    assert json.loads(p_cli.stdout) == audit_constraint_motion_receipt(sat_out["constraint_receipt"])
+
+    # 6. Verify Py/JS strict edge parity (NEL whitespace, unsatisfied > clauses, UNSAT/UNRESOLVED bounds, zero cert)!
+    from verifiers.audit import domain_digest
+
+    base_body = {k: v for k, v in sat_out["constraint_receipt"].items() if k != "receipt_digest"}
+    for idx, bad_body in enumerate(
+        (
+            {**base_body, "decided_by_stage": "\u0085"},
+            {**base_body, "status": "UNSAT", "assignment_sha256": "0" * 64, "unsatisfied": 999},
+            {**base_body, "status": "UNSAT", "assignment_sha256": "0" * 64, "unsatisfied": 0},
+            {**base_body, "status": "UNRESOLVED", "unsatisfied": 0},
+            {**base_body, "certificate_sha256": "0" * 64},
+        )
+    ):
+        sealed_bad = {**bad_body, "receipt_digest": domain_digest("vl.constraint-motion.v1", bad_body)}
+        bp = tmp_path / f"constraint_edge_bad_{idx}.json"
+        bp.write_text(json.dumps(sealed_bad, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        rp = subprocess.run(
+            [sys.executable, str(vl_root / "verifiers" / "audit.py"), "--bundle", str(bp)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        rj = subprocess.run(
+            ["node", str(vl_root / "verifiers" / "audit.mjs"), "--bundle", str(bp)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rp.returncode != 0, f"audit.py unexpectedly accepted edge case {idx}"
+        assert rj.returncode != 0, f"audit.mjs unexpectedly accepted edge case {idx}"
+
+    # 7. Verify `pslm.solve_constraints` rejects malformed clauses and bools fail-closed!
+    for bad_op in (
+        {"op": "pslm.solve_constraints", "clauses": [[[0, 0]]], "n_variables": 1},
+        {"op": "pslm.solve_constraints", "clauses": [[[-1, 1]]], "n_variables": 1},
+        {"op": "pslm.solve_constraints", "clauses": [[[3, 1]]], "n_variables": 2},
+        {"op": "pslm.solve_constraints", "clauses": [[[True, 1]]], "n_variables": 2},
+    ):
+        with pytest.raises(ValueError):
+            execute_pslm_agent_program({"schema": "vl.pslm-agent-program.v1", "ops": [bad_op]})

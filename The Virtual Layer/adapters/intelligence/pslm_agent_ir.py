@@ -667,18 +667,56 @@ class PSLMAgentExecutor:
             raw_clauses = spec.get("clauses")
             if not isinstance(raw_clauses, list):
                 raise ValueError("pslm.solve_constraints requires a 'clauses' list.")
-            norm_clauses = [
-                [(int(pair[0]), int(pair[1])) for pair in cl]
-                for cl in raw_clauses
-            ]
             n_vars_raw = spec.get("n_variables")
+            n_vars_val: int | None = None
+            if n_vars_raw is not None:
+                if type(n_vars_raw) is not int or n_vars_raw < 0:
+                    raise ValueError("pslm.solve_constraints n_variables must be a non-negative int.")
+                n_vars_val = n_vars_raw
+            norm_clauses: list[list[tuple[int, int]]] = []
+            for ci, cl in enumerate(raw_clauses):
+                if not isinstance(cl, (list, tuple)):
+                    raise ValueError(f"pslm.solve_constraints clauses[{ci}] must be a list of [var, sign] pairs.")
+                norm_cl: list[tuple[int, int]] = []
+                for li, pair in enumerate(cl):
+                    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                        raise ValueError(
+                            f"pslm.solve_constraints clauses[{ci}][{li}] must be a 2-element [var, sign] pair."
+                        )
+                    v_raw, s_raw = pair[0], pair[1]
+                    if type(v_raw) is not int or v_raw < 0:
+                        raise ValueError(
+                            f"pslm.solve_constraints clauses[{ci}][{li}] var index must be an int >= 0, got {v_raw!r}."
+                        )
+                    if type(s_raw) is not int or s_raw not in (-1, 1):
+                        raise ValueError(
+                            f"pslm.solve_constraints clauses[{ci}][{li}] sign must be -1 or 1, got {s_raw!r}."
+                        )
+                    if n_vars_val is not None and v_raw >= n_vars_val:
+                        raise ValueError(
+                            f"pslm.solve_constraints clauses[{ci}][{li}] var {v_raw} >= n_variables {n_vars_val}."
+                        )
+                    norm_cl.append((v_raw, s_raw))
+                norm_clauses.append(norm_cl)
+            sfast_steps = spec.get("sfast_steps", 35_000)
+            dpll_max_nodes = spec.get("dpll_max_nodes", 10_000)
+            check_aut = spec.get("check_automorphisms", True)
+            seed_val = spec.get("seed", 0)
+            if type(sfast_steps) is not int or sfast_steps < 1:
+                raise ValueError("pslm.solve_constraints sfast_steps must be an int >= 1.")
+            if type(dpll_max_nodes) is not int or dpll_max_nodes < 1:
+                raise ValueError("pslm.solve_constraints dpll_max_nodes must be an int >= 1.")
+            if type(check_aut) is not bool:
+                raise ValueError("pslm.solve_constraints check_automorphisms must be a bool.")
+            if type(seed_val) is not int:
+                raise ValueError("pslm.solve_constraints seed must be an int.")
             res = self.pslm.solve_constraints(
                 norm_clauses,
-                n_variables=int(n_vars_raw) if n_vars_raw is not None else None,
-                sfast_steps=int(spec.get("sfast_steps", 35_000)),
-                dpll_max_nodes=int(spec.get("dpll_max_nodes", 10_000)),
-                check_automorphisms=bool(spec.get("check_automorphisms", True)),
-                seed=int(spec.get("seed", 0)),
+                n_variables=n_vars_val,
+                sfast_steps=sfast_steps,
+                dpll_max_nodes=dpll_max_nodes,
+                check_automorphisms=check_aut,
+                seed=seed_val,
             )
             receipt_dict = {**res.receipt.payload(), "receipt_digest": res.receipt.receipt_digest}
             audit_constraint_motion_receipt(receipt_dict)
@@ -691,20 +729,61 @@ class PSLMAgentExecutor:
             }
 
         if op_name == "pslm.audit_horn_constraints":
-            mutex_groups = [
-                [(str(t[0]), str(t[1]), str(t[2])) for t in grp]
-                for grp in spec.get("mutex_groups", ())
-            ]
-            extra_clauses = [
-                [((str(item[0][0]), str(item[0][1]), str(item[0][2])), int(item[1])) for item in cl]
-                for cl in spec.get("extra_clauses", ())
-            ]
+            raw_mutex = spec.get("mutex_groups", ())
+            if not isinstance(raw_mutex, (list, tuple)):
+                raise ValueError("pslm.audit_horn_constraints mutex_groups must be a list.")
+            mutex_groups: list[list[tuple[str, str, str]]] = []
+            for gi, grp in enumerate(raw_mutex):
+                if not isinstance(grp, (list, tuple)):
+                    raise ValueError(f"pslm.audit_horn_constraints mutex_groups[{gi}] must be a list.")
+                g_out: list[tuple[str, str, str]] = []
+                for ti, t in enumerate(grp):
+                    if not isinstance(t, (list, tuple)) or len(t) != 3:
+                        raise ValueError(
+                            f"pslm.audit_horn_constraints mutex_groups[{gi}][{ti}] must be a 3-element triple."
+                        )
+                    g_out.append((str(t[0]), str(t[1]), str(t[2])))
+                mutex_groups.append(g_out)
+            raw_extra = spec.get("extra_clauses", ())
+            if not isinstance(raw_extra, (list, tuple)):
+                raise ValueError("pslm.audit_horn_constraints extra_clauses must be a list.")
+            extra_clauses: list[list[tuple[tuple[str, str, str], int]]] = []
+            for ci, cl in enumerate(raw_extra):
+                if not isinstance(cl, (list, tuple)):
+                    raise ValueError(f"pslm.audit_horn_constraints extra_clauses[{ci}] must be a list.")
+                c_out: list[tuple[tuple[str, str, str], int]] = []
+                for li, item in enumerate(cl):
+                    if (
+                        not isinstance(item, (list, tuple))
+                        or len(item) != 2
+                        or not isinstance(item[0], (list, tuple))
+                        or len(item[0]) != 3
+                    ):
+                        raise ValueError(
+                            f"pslm.audit_horn_constraints extra_clauses[{ci}][{li}] must be [[s, r, o], sign]."
+                        )
+                    s_raw = item[1]
+                    if type(s_raw) is not int or s_raw not in (-1, 1):
+                        raise ValueError(
+                            f"pslm.audit_horn_constraints extra_clauses[{ci}][{li}] sign must be -1 or 1, got {s_raw!r}."
+                        )
+                    c_out.append(((str(item[0][0]), str(item[0][1]), str(item[0][2])), s_raw))
+                extra_clauses.append(c_out)
+            sfast_steps = spec.get("sfast_steps", 35_000)
+            dpll_max_nodes = spec.get("dpll_max_nodes", 10_000)
+            seed_val = spec.get("seed", 0)
+            if type(sfast_steps) is not int or sfast_steps < 1:
+                raise ValueError("pslm.audit_horn_constraints sfast_steps must be an int >= 1.")
+            if type(dpll_max_nodes) is not int or dpll_max_nodes < 1:
+                raise ValueError("pslm.audit_horn_constraints dpll_max_nodes must be an int >= 1.")
+            if type(seed_val) is not int:
+                raise ValueError("pslm.audit_horn_constraints seed must be an int.")
             out = self.pslm.audit_horn_constraints(
                 mutex_groups=mutex_groups,
                 extra_clauses=extra_clauses,
-                sfast_steps=int(spec.get("sfast_steps", 35_000)),
-                dpll_max_nodes=int(spec.get("dpll_max_nodes", 10_000)),
-                seed=int(spec.get("seed", 0)),
+                sfast_steps=sfast_steps,
+                dpll_max_nodes=dpll_max_nodes,
+                seed=seed_val,
             )
             receipt_dict = dict(out["receipt"])
             audit_constraint_motion_receipt(receipt_dict)

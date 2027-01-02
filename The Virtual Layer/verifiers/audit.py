@@ -5998,6 +5998,9 @@ _CONSTRAINT_MOTION_REQUIRED_KEYS: frozenset[str] = frozenset({
 })
 
 
+_CONSTRAINT_MOTION_STAGE_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?\Z")
+
+
 def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     r"""Verify canonical zero-float, zero-bool Lifted Constraint Engine receipt (`vl.constraint-motion.v1`)."""
     if not isinstance(bundle, Mapping):
@@ -6021,12 +6024,14 @@ def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
     if type(status) is not str or status not in ("SAT", "UNSAT", "UNRESOLVED"):
         raise AuditError(f"ConstraintMotionReceipt invalid status {status!r}.")
     stage = bundle["decided_by_stage"]
-    if type(stage) is not str or not stage.strip():
-        raise AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty string.")
+    if type(stage) is not str or _CONSTRAINT_MOTION_STAGE_RE.match(stage) is None:
+        raise AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty printable ASCII string.")
 
     variables = _req_i("variables", 0)
     clauses = _req_i("clauses", 0)
     unsatisfied = _req_i("unsatisfied", 0)
+    if unsatisfied > clauses:
+        raise AuditError("ConstraintMotionReceipt unsatisfied cannot exceed clauses.")
     _req_i("verified_flips", 0)
     _req_i("weight_events", 0)
     _req_i("dpll_nodes", 0)
@@ -6037,6 +6042,8 @@ def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
     _require_sha256_hex(bundle["source_digest"], "source_digest")
     assign_sha = _require_sha256_hex(bundle["assignment_sha256"], "assignment_sha256")
     cert_sha = _require_sha256_hex(bundle["certificate_sha256"], "certificate_sha256")
+    if cert_sha == GENESIS_DIGEST:
+        raise AuditError("ConstraintMotionReceipt requires non-zero certificate_sha256.")
 
     if status == "SAT":
         if unsatisfied != 0:
@@ -6044,10 +6051,13 @@ def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]
         if assign_sha == GENESIS_DIGEST:
             raise AuditError("ConstraintMotionReceipt SAT status requires non-zero assignment_sha256.")
     elif status == "UNSAT":
+        if clauses < 1 or unsatisfied < 1:
+            raise AuditError("ConstraintMotionReceipt UNSAT status requires clauses >= 1 and unsatisfied >= 1.")
         if assign_sha != GENESIS_DIGEST:
             raise AuditError("ConstraintMotionReceipt UNSAT status requires zero assignment_sha256.")
-        if cert_sha == GENESIS_DIGEST:
-            raise AuditError("ConstraintMotionReceipt UNSAT status requires non-zero certificate_sha256.")
+    elif status == "UNRESOLVED":
+        if clauses < 1 or unsatisfied < 1:
+            raise AuditError("ConstraintMotionReceipt UNRESOLVED status requires clauses >= 1 and unsatisfied >= 1.")
 
     decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
     body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
@@ -8100,11 +8110,25 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     cm_unsat_ok = {**cm_unsat_body, "receipt_digest": domain_digest("vl.constraint-motion.v1", cm_unsat_body)}
     assert audit_constraint_motion_receipt(cm_unsat_ok)["status"] == "PASS"
     stage30_checks += 1
+    cm_unres_body: dict[str, Any] = {
+        **cm_sat_body,
+        "decided_by_stage": "4_DPLL",
+        "status": "UNRESOLVED",
+        "unsatisfied": 2,
+    }
+    cm_unres_ok = {**cm_unres_body, "receipt_digest": domain_digest("vl.constraint-motion.v1", cm_unres_body)}
+    assert audit_constraint_motion_receipt(cm_unres_ok)["status"] == "PASS"
+    stage30_checks += 1
     for bad_cb in (
         {**cm_sat_body, "unsatisfied": 1},
         {**cm_sat_body, "assignment_sha256": zero64},
+        {**cm_sat_body, "certificate_sha256": zero64},
+        {**cm_sat_body, "decided_by_stage": "\u0085"},
         {**cm_unsat_body, "assignment_sha256": "1" * 64},
         {**cm_unsat_body, "certificate_sha256": zero64},
+        {**cm_unsat_body, "unsatisfied": 0},
+        {**cm_unsat_body, "unsatisfied": 99},
+        {**cm_unres_body, "unsatisfied": 0},
     ):
         bad_c = {**bad_cb, "receipt_digest": domain_digest("vl.constraint-motion.v1", bad_cb)}
         try:
