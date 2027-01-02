@@ -789,9 +789,11 @@ def validate_capability_envelope(
     for idx, art in enumerate(artifacts):
         if not isinstance(art, Mapping):
             raise CapabilityValidationError(f"executable_artifacts[{idx}] must be a JSON object.")
-        art_id = art.get("id", art.get("name"))
+        art_id = art.get("id", art.get("name", art.get("artifact_id")))
         if not _is_non_empty_str(art_id):
-            raise CapabilityValidationError(f"executable_artifacts[{idx}] requires non-empty 'id' or 'name'.")
+            raise CapabilityValidationError(
+                f"executable_artifacts[{idx}] requires non-empty 'id', 'name', or 'artifact_id'."
+            )
         if art_id in seen_art_ids:
             raise CapabilityValidationError(f"Duplicate artifact id {art_id!r} in {identity!r}.")
         seen_art_ids.add(art_id)
@@ -920,8 +922,8 @@ def validate_capability_envelope(
     prov = envelope["provenance"]
     if not isinstance(prov, Mapping) or not prov:
         raise CapabilityValidationError("provenance must be a non-empty object.")
-    if not any(_is_non_empty_str(prov.get(k)) for k in ("author", "producer", "publisher", "source_repository")):
-        raise CapabilityValidationError("provenance must identify an author/producer/publisher.")
+    if not any(_is_non_empty_str(prov.get(k)) for k in ("author", "producer", "publisher", "source_repository", "created_by")):
+        raise CapabilityValidationError("provenance must identify an author/producer/publisher/created_by.")
     if "digest_algorithm" in prov and prov["digest_algorithm"] != "sha256":
         raise CapabilityValidationError(
             f"Unsupported provenance.digest_algorithm {prov['digest_algorithm']!r}; expected 'sha256'."
@@ -1790,7 +1792,7 @@ class CapabilityResolver:
         arts = cap.envelope["executable_artifacts"]
         if artifact_id is not None:
             for art in arts:
-                if art.get("id", art.get("name")) == artifact_id:
+                if art.get("id", art.get("name", art.get("artifact_id"))) == artifact_id:
                     return dict(art)
             raise CapabilityExecutionError(
                 f"Artifact {artifact_id!r} not found in capability {cap.identity!r}."
@@ -2032,7 +2034,7 @@ class CapabilityResolver:
             "source_repository": str(cap.envelope["source_repository"]),
             "source_revision": str(cap.envelope["source_revision"]),
             "dependency_plan": dep_plan_meta,
-            "artifact_id": str(artifact.get("id", artifact.get("name"))),
+            "artifact_id": str(artifact.get("id", artifact.get("name", artifact.get("artifact_id")))),
             "artifact_kind": kind,
             "artifact_path": str(artifact["path"]),
             "artifact_sha256": str(artifact["sha256"]),

@@ -3013,6 +3013,58 @@ export function runSelftest(vectorsPath = null) {
     stage30Checks++;
   }
 
+  // Lifted Constraint Engine selftest (`vl.constraint-motion.v1`)
+  const cmSatBody = {
+    assignment_sha256: "1".repeat(64),
+    certificate_sha256: "2".repeat(64),
+    certified_automorphisms: 0,
+    clauses: 6,
+    decided_by_stage: "1_F2_RREF",
+    dpll_nodes: 0,
+    f2_xors_extracted: 3,
+    receipt_version: 1,
+    schema: "vl.constraint-motion.v1",
+    source_digest: "3".repeat(64),
+    status: "SAT",
+    unsatisfied: 0,
+    variables: 4,
+    verified_flips: 0,
+    weight_events: 0,
+    z_adders_lifted: 0,
+  };
+  const cmSatOk = { ...cmSatBody, receipt_digest: domainDigest("vl.constraint-motion.v1", cmSatBody) };
+  if (auditConstraintMotionReceipt(cmSatOk).status !== "PASS") {
+    throw new AuditError("Valid SAT vl.constraint-motion.v1 failed selftest");
+  }
+  stage30Checks++;
+  const cmUnsatBody = {
+    ...cmSatBody,
+    assignment_sha256: "0".repeat(64),
+    status: "UNSAT",
+    unsatisfied: 1,
+  };
+  const cmUnsatOk = { ...cmUnsatBody, receipt_digest: domainDigest("vl.constraint-motion.v1", cmUnsatBody) };
+  if (auditConstraintMotionReceipt(cmUnsatOk).status !== "PASS") {
+    throw new AuditError("Valid UNSAT vl.constraint-motion.v1 failed selftest");
+  }
+  stage30Checks++;
+  for (const badCb of [
+    { ...cmSatBody, unsatisfied: 1 },
+    { ...cmSatBody, assignment_sha256: "0".repeat(64) },
+    { ...cmUnsatBody, assignment_sha256: "1".repeat(64) },
+    { ...cmUnsatBody, certificate_sha256: "0".repeat(64) },
+  ]) {
+    const badC = { ...badCb, receipt_digest: domainDigest("vl.constraint-motion.v1", badCb) };
+    let rejected = false;
+    try {
+      auditConstraintMotionReceipt(badC);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) throw new AuditError("Forged vl.constraint-motion.v1 unexpectedly accepted");
+    stage30Checks++;
+  }
+
   return {
     checks,
     script_dir_exists: fs.existsSync(__dirname),
@@ -8838,6 +8890,104 @@ export function auditPslmMotionReceipt(bundle) {
   };
 }
 
+export function auditConstraintMotionReceipt(bundle) {
+  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+    throw new AuditError("ConstraintMotionReceipt must be a JSON object");
+  }
+  const expectedKeys = [
+    "assignment_sha256",
+    "certificate_sha256",
+    "certified_automorphisms",
+    "clauses",
+    "decided_by_stage",
+    "dpll_nodes",
+    "f2_xors_extracted",
+    "receipt_digest",
+    "receipt_version",
+    "schema",
+    "source_digest",
+    "status",
+    "unsatisfied",
+    "variables",
+    "verified_flips",
+    "weight_events",
+    "z_adders_lifted",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("ConstraintMotionReceipt key set mismatch");
+  }
+  if (bundle.schema !== "vl.constraint-motion.v1") {
+    throw new AuditError("ConstraintMotionReceipt schema must be vl.constraint-motion.v1");
+  }
+  for (const [k, v] of Object.entries(bundle)) {
+    if (typeof v === "boolean" || (typeof v === "number" && !Number.isSafeInteger(v))) {
+      throw new AuditError(`ConstraintMotionReceipt forbidden float/bool in ${k}`);
+    }
+  }
+  const reqInt = (key, lo = 0, hi = Number.MAX_SAFE_INTEGER) => {
+    const val = bundle[key];
+    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < lo || val > hi) {
+      throw new AuditError(`ConstraintMotionReceipt invalid integer ${key}`);
+    }
+    return val;
+  };
+  const rv = reqInt("receipt_version", 1, 1);
+  const status = bundle.status;
+  if (status !== "SAT" && status !== "UNSAT" && status !== "UNRESOLVED") {
+    throw new AuditError(`ConstraintMotionReceipt invalid status ${status}`);
+  }
+  const stage = bundle.decided_by_stage;
+  if (typeof stage !== "string" || stage.trim().length === 0) {
+    throw new AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty string");
+  }
+  const variables = reqInt("variables", 0);
+  const clauses = reqInt("clauses", 0);
+  const unsatisfied = reqInt("unsatisfied", 0);
+  reqInt("verified_flips", 0);
+  reqInt("weight_events", 0);
+  reqInt("dpll_nodes", 0);
+  reqInt("f2_xors_extracted", 0);
+  reqInt("z_adders_lifted", 0);
+  reqInt("certified_automorphisms", 0);
+
+  requireSha256HexJs(bundle.source_digest, "source_digest");
+  const assignSha = requireSha256HexJs(bundle.assignment_sha256, "assignment_sha256");
+  const certSha = requireSha256HexJs(bundle.certificate_sha256, "certificate_sha256");
+  const zero64 = "0".repeat(64);
+  if (status === "SAT") {
+    if (unsatisfied !== 0) {
+      throw new AuditError("ConstraintMotionReceipt SAT status requires unsatisfied == 0");
+    }
+    if (assignSha === zero64) {
+      throw new AuditError("ConstraintMotionReceipt SAT status requires non-zero assignment_sha256");
+    }
+  } else if (status === "UNSAT") {
+    if (assignSha !== zero64) {
+      throw new AuditError("ConstraintMotionReceipt UNSAT status requires zero assignment_sha256");
+    }
+    if (certSha === zero64) {
+      throw new AuditError("ConstraintMotionReceipt UNSAT status requires non-zero certificate_sha256");
+    }
+  }
+  const declRdg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expRdg = domainDigest("vl.constraint-motion.v1", body);
+  if (declRdg !== expRdg) {
+    throw new AuditError("ConstraintMotionReceipt receipt_digest mismatch");
+  }
+  return {
+    clauses,
+    decided_by_stage: stage,
+    receipt_digest: expRdg,
+    receipt_version: rv,
+    status: "PASS",
+    unsatisfied,
+    variables,
+    verdict: status,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -8920,6 +9070,8 @@ export function auditAnyBundle(bundle) {
       return auditHandwrittenAiReceipt(bundle);
     case "vl.pslm-motion.v1":
       return auditPslmMotionReceipt(bundle);
+    case "vl.constraint-motion.v1":
+      return auditConstraintMotionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }
@@ -8967,7 +9119,8 @@ if (isMain) {
         bundle.schema === "vl.epistemic-physics.v1" ||
         bundle.schema === "vl.rup-certificate.v1" ||
         bundle.schema === "vl.handwritten-ai.v1" ||
-        bundle.schema === "vl.pslm-motion.v1")
+        bundle.schema === "vl.pslm-motion.v1" ||
+        bundle.schema === "vl.constraint-motion.v1")
     ) {
       scanStrictJsonTokens(raw, true);
     }

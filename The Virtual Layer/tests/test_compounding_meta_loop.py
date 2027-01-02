@@ -112,8 +112,11 @@ def test_ecosystem_wide_discovery_graph_and_exported_manifest() -> None:
     assert len(graph["graph_digest"]) == 64
 
     # Verify CapabilityResolver DAG resolution for vl.compounding-meta-loop.
+    # vl.intention-observer declares filevisor.range-bus-session as a dependency,
+    # so workspace-wide DAG resolution includes FileVisor ahead of vl.intention-observer.
     dag = resolver.resolve_dependency_dag(META_LOOP_CAPABILITY_IDENTITY)
     assert [c.identity for c in dag] == [
+        "filevisor.range-bus-session",
         "vl.intention-observer",
         "vl.rup-verifier",
         META_LOOP_CAPABILITY_IDENTITY,
@@ -123,7 +126,7 @@ def test_ecosystem_wide_discovery_graph_and_exported_manifest() -> None:
 def test_full_gen0_gen1_gen2_compounding_meta_loop_and_receipt_integrity() -> None:
     """Run the complete Gen 0 -> 1 -> 2 compounding loop via CapabilityResolver.execute and audit every claim."""
     resolver = CapabilityResolver()
-    resolver.discover([VL_ROOT], strict=True)
+    resolver.discover([VL_ROOT, WORKSPACE_ROOT / "FileVisor-main"], strict=True)
 
     receipt = resolver.execute(
         META_LOOP_CAPABILITY_IDENTITY,

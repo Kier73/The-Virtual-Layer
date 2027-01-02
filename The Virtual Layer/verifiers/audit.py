@@ -5977,6 +5977,95 @@ def audit_pslm_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_CONSTRAINT_MOTION_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "assignment_sha256",
+    "certificate_sha256",
+    "certified_automorphisms",
+    "clauses",
+    "decided_by_stage",
+    "dpll_nodes",
+    "f2_xors_extracted",
+    "receipt_digest",
+    "receipt_version",
+    "schema",
+    "source_digest",
+    "status",
+    "unsatisfied",
+    "variables",
+    "verified_flips",
+    "weight_events",
+    "z_adders_lifted",
+})
+
+
+def audit_constraint_motion_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    r"""Verify canonical zero-float, zero-bool Lifted Constraint Engine receipt (`vl.constraint-motion.v1`)."""
+    if not isinstance(bundle, Mapping):
+        raise AuditError("ConstraintMotionReceipt must be a JSON object.")
+    if set(bundle.keys()) != _CONSTRAINT_MOTION_REQUIRED_KEYS:
+        raise AuditError("ConstraintMotionReceipt key set mismatch.")
+    if bundle["schema"] != "vl.constraint-motion.v1":
+        raise AuditError("ConstraintMotionReceipt schema must be vl.constraint-motion.v1.")
+    for k, v in bundle.items():
+        if isinstance(v, (float, bool)):
+            raise AuditError(f"ConstraintMotionReceipt forbidden float/bool in {k!r}.")
+
+    def _req_i(key: str, lo: int = 0, hi: int = MAX_SAFE_INTEGER) -> int:
+        val = bundle[key]
+        if type(val) is not int or val < lo or val > hi:
+            raise AuditError(f"ConstraintMotionReceipt invalid integer {key!r}: {val!r}.")
+        return val
+
+    rv = _req_i("receipt_version", 1, 1)
+    status = bundle["status"]
+    if type(status) is not str or status not in ("SAT", "UNSAT", "UNRESOLVED"):
+        raise AuditError(f"ConstraintMotionReceipt invalid status {status!r}.")
+    stage = bundle["decided_by_stage"]
+    if type(stage) is not str or not stage.strip():
+        raise AuditError("ConstraintMotionReceipt decided_by_stage must be a non-empty string.")
+
+    variables = _req_i("variables", 0)
+    clauses = _req_i("clauses", 0)
+    unsatisfied = _req_i("unsatisfied", 0)
+    _req_i("verified_flips", 0)
+    _req_i("weight_events", 0)
+    _req_i("dpll_nodes", 0)
+    _req_i("f2_xors_extracted", 0)
+    _req_i("z_adders_lifted", 0)
+    _req_i("certified_automorphisms", 0)
+
+    _require_sha256_hex(bundle["source_digest"], "source_digest")
+    assign_sha = _require_sha256_hex(bundle["assignment_sha256"], "assignment_sha256")
+    cert_sha = _require_sha256_hex(bundle["certificate_sha256"], "certificate_sha256")
+
+    if status == "SAT":
+        if unsatisfied != 0:
+            raise AuditError("ConstraintMotionReceipt SAT status requires unsatisfied == 0.")
+        if assign_sha == GENESIS_DIGEST:
+            raise AuditError("ConstraintMotionReceipt SAT status requires non-zero assignment_sha256.")
+    elif status == "UNSAT":
+        if assign_sha != GENESIS_DIGEST:
+            raise AuditError("ConstraintMotionReceipt UNSAT status requires zero assignment_sha256.")
+        if cert_sha == GENESIS_DIGEST:
+            raise AuditError("ConstraintMotionReceipt UNSAT status requires non-zero certificate_sha256.")
+
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.constraint-motion.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("ConstraintMotionReceipt receipt_digest mismatch.")
+    return {
+        "clauses": clauses,
+        "decided_by_stage": stage,
+        "receipt_digest": exp_rdg,
+        "receipt_version": rv,
+        "status": "PASS",
+        "unsatisfied": unsatisfied,
+        "variables": variables,
+        "verdict": status,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -7980,6 +8069,51 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
         else:
             raise AuditError("Forged vl.pslm-motion.v1 unexpectedly accepted!")
 
+    # Lifted Constraint Engine selftest (`vl.constraint-motion.v1`)
+    cm_sat_body: dict[str, Any] = {
+        "assignment_sha256": "1" * 64,
+        "certificate_sha256": "2" * 64,
+        "certified_automorphisms": 0,
+        "clauses": 6,
+        "decided_by_stage": "1_F2_RREF",
+        "dpll_nodes": 0,
+        "f2_xors_extracted": 3,
+        "receipt_version": 1,
+        "schema": "vl.constraint-motion.v1",
+        "source_digest": "3" * 64,
+        "status": "SAT",
+        "unsatisfied": 0,
+        "variables": 4,
+        "verified_flips": 0,
+        "weight_events": 0,
+        "z_adders_lifted": 0,
+    }
+    cm_sat_ok = {**cm_sat_body, "receipt_digest": domain_digest("vl.constraint-motion.v1", cm_sat_body)}
+    assert audit_constraint_motion_receipt(cm_sat_ok)["status"] == "PASS"
+    stage30_checks += 1
+    cm_unsat_body: dict[str, Any] = {
+        **cm_sat_body,
+        "assignment_sha256": zero64,
+        "status": "UNSAT",
+        "unsatisfied": 1,
+    }
+    cm_unsat_ok = {**cm_unsat_body, "receipt_digest": domain_digest("vl.constraint-motion.v1", cm_unsat_body)}
+    assert audit_constraint_motion_receipt(cm_unsat_ok)["status"] == "PASS"
+    stage30_checks += 1
+    for bad_cb in (
+        {**cm_sat_body, "unsatisfied": 1},
+        {**cm_sat_body, "assignment_sha256": zero64},
+        {**cm_unsat_body, "assignment_sha256": "1" * 64},
+        {**cm_unsat_body, "certificate_sha256": zero64},
+    ):
+        bad_c = {**bad_cb, "receipt_digest": domain_digest("vl.constraint-motion.v1", bad_cb)}
+        try:
+            audit_constraint_motion_receipt(bad_c)
+        except AuditError:
+            stage30_checks += 1
+        else:
+            raise AuditError("Forged vl.constraint-motion.v1 unexpectedly accepted!")
+
     return {
         "checks": checks,
         "stage11_checks": stage11_checks,
@@ -8041,6 +8175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vl.rup-certificate.v1",
             "vl.handwritten-ai.v1",
             "vl.pslm-motion.v1",
+            "vl.constraint-motion.v1",
         ):
             def _no_neg_zero(tok: str) -> int:
                 if tok == "-0":
@@ -8135,6 +8270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_handwritten_ai_receipt(bundle)
         elif schema == "vl.pslm-motion.v1":
             res = audit_pslm_motion_receipt(bundle)
+        elif schema == "vl.constraint-motion.v1":
+            res = audit_constraint_motion_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

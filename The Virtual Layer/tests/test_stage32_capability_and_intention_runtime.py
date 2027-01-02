@@ -43,7 +43,12 @@ from typing import Any
 import pytest
 
 VL_ROOT = Path(__file__).resolve().parents[1]
-FILEVISOR_SRC = Path(os.environ.get("FILEVISOR_SRC", str(VL_ROOT.parents[1] / "FileVisor-main" / "src"))).resolve()
+_FILEVISOR_DEFAULT_CANDIDATES = (
+    VL_ROOT.parent / "FileVisor-main" / "src",
+    VL_ROOT.parents[1] / "FileVisor-main" / "src",
+)
+_FILEVISOR_DEFAULT = next((p for p in _FILEVISOR_DEFAULT_CANDIDATES if p.is_dir()), _FILEVISOR_DEFAULT_CANDIDATES[0])
+FILEVISOR_SRC = Path(os.environ.get("FILEVISOR_SRC", str(_FILEVISOR_DEFAULT))).resolve()
 FILEVISOR_ROOT = FILEVISOR_SRC.parent
 for _p in (str(VL_ROOT / "python"), str(VL_ROOT)):
     if _p not in sys.path:

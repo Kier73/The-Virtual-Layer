@@ -33,7 +33,7 @@ from adapters.intelligence.pslm_runtime import (
 from vl.canonical import sha256_hex
 from vl.capsule import KeyStateCapsule
 from vl.triad import k3_to_wire_str
-from verifiers.audit import audit_vllang_execution_receipt
+from verifiers.audit import audit_constraint_motion_receipt, audit_vllang_execution_receipt
 from vl.vl_lang import VLLangRuntime
 
 PSLM_AGENT_PROGRAM_SCHEMA: str = "vl.pslm-agent-program.v1"
@@ -46,7 +46,12 @@ def get_pslm_agent_schema() -> dict[str, Any]:
         "schema": "vl.pslm-agent-schema.v1",
         "program_schema": PSLM_AGENT_PROGRAM_SCHEMA,
         "result_schema": PSLM_AGENT_RESULT_SCHEMA,
-        "receipt_schemas": [PSLM_MOTION_SCHEMA, "vl.vllang-execution.v1", "vl.key-state-capsule.v1"],
+        "receipt_schemas": [
+            PSLM_MOTION_SCHEMA,
+            "vl.constraint-motion.v1",
+            "vl.vllang-execution.v1",
+            "vl.key-state-capsule.v1",
+        ],
         "cli": {
             "entrypoint": "python -m vl pslm",
             "subcommands": ["schema", "exec", "forage", "query", "bench", "audit"],
@@ -138,6 +143,39 @@ def get_pslm_agent_schema() -> dict[str, Any]:
                 },
                 "returns": ["vllang_receipt", "stages_executed", "bit_identical"],
             },
+            "pslm.solve_constraints": {
+                "args": {
+                    "clauses": "list[list[[var_index:int, sign:-1|1]]] (required)",
+                    "n_variables": "int|null (optional; inferred from clauses if omitted)",
+                    "sfast_steps": "int>=1 (default 35000)",
+                    "dpll_max_nodes": "int>=1 (default 10000)",
+                    "check_automorphisms": "bool (default true)",
+                    "seed": "int (default 0)",
+                },
+                "returns": [
+                    "status",
+                    "decided_by_stage",
+                    "assignment",
+                    "certified_automorphisms",
+                    "constraint_receipt",
+                ],
+            },
+            "pslm.audit_horn_constraints": {
+                "args": {
+                    "mutex_groups": "list[list[[s, r, o]]] (optional)",
+                    "extra_clauses": "list[list[[[s, r, o], sign:-1|1]]] (optional)",
+                    "sfast_steps": "int>=1 (default 35000)",
+                    "dpll_max_nodes": "int>=1 (default 10000)",
+                    "seed": "int (default 0)",
+                },
+                "returns": [
+                    "k3",
+                    "status",
+                    "decided_by_stage",
+                    "contested_triples_excluded",
+                    "constraint_receipt",
+                ],
+            },
             "pslm.emit_receipt": {
                 "args": {"status": "OK|DEGRADED|REFUSED (default OK)"},
                 "returns": ["receipt"],
@@ -192,6 +230,7 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
             "vllang": {"uri", "query", "targets"},
             "snapshot": {"path"},
             "restore": {"path"},
+            "audit_horn": {"seed"},
             "emit": {"status"},
         }
         required_by_verb = {
@@ -297,6 +336,11 @@ def parse_pslm_dsl(source: str) -> dict[str, Any]:
             ops.append({"op": "pslm.snapshot", "path": kv.get("path")})
         elif verb == "restore":
             ops.append({"op": "pslm.restore", "path": kv["path"]})
+        elif verb == "audit_horn":
+            op = {"op": "pslm.audit_horn_constraints"}
+            if "seed" in kv:
+                op["seed"] = int(kv["seed"])
+            ops.append(op)
         elif verb == "emit":
             status = kv.get("status", "OK").upper()
             if status not in ("OK", "DEGRADED", "REFUSED"):
@@ -617,6 +661,59 @@ class PSLMAgentExecutor:
                 "vllang_receipt": v_res.receipt,
                 "stages_executed": v_res.receipt["stages_executed"],
                 "bit_identical": v_res.receipt["bit_identical"],
+            }
+
+        if op_name == "pslm.solve_constraints":
+            raw_clauses = spec.get("clauses")
+            if not isinstance(raw_clauses, list):
+                raise ValueError("pslm.solve_constraints requires a 'clauses' list.")
+            norm_clauses = [
+                [(int(pair[0]), int(pair[1])) for pair in cl]
+                for cl in raw_clauses
+            ]
+            n_vars_raw = spec.get("n_variables")
+            res = self.pslm.solve_constraints(
+                norm_clauses,
+                n_variables=int(n_vars_raw) if n_vars_raw is not None else None,
+                sfast_steps=int(spec.get("sfast_steps", 35_000)),
+                dpll_max_nodes=int(spec.get("dpll_max_nodes", 10_000)),
+                check_automorphisms=bool(spec.get("check_automorphisms", True)),
+                seed=int(spec.get("seed", 0)),
+            )
+            receipt_dict = {**res.receipt.payload(), "receipt_digest": res.receipt.receipt_digest}
+            audit_constraint_motion_receipt(receipt_dict)
+            return {
+                "status": res.status,
+                "decided_by_stage": res.decided_by_stage,
+                "assignment": list(res.assignment) if res.assignment is not None else None,
+                "certified_automorphisms": len(res.automorphisms),
+                "constraint_receipt": receipt_dict,
+            }
+
+        if op_name == "pslm.audit_horn_constraints":
+            mutex_groups = [
+                [(str(t[0]), str(t[1]), str(t[2])) for t in grp]
+                for grp in spec.get("mutex_groups", ())
+            ]
+            extra_clauses = [
+                [((str(item[0][0]), str(item[0][1]), str(item[0][2])), int(item[1])) for item in cl]
+                for cl in spec.get("extra_clauses", ())
+            ]
+            out = self.pslm.audit_horn_constraints(
+                mutex_groups=mutex_groups,
+                extra_clauses=extra_clauses,
+                sfast_steps=int(spec.get("sfast_steps", 35_000)),
+                dpll_max_nodes=int(spec.get("dpll_max_nodes", 10_000)),
+                seed=int(spec.get("seed", 0)),
+            )
+            receipt_dict = dict(out["receipt"])
+            audit_constraint_motion_receipt(receipt_dict)
+            return {
+                "k3": k3_to_wire_str(out["k3"]),
+                "status": out["status"],
+                "decided_by_stage": out["decided_by_stage"],
+                "contested_triples_excluded": int(out["contested_triples_excluded"]),
+                "constraint_receipt": receipt_dict,
             }
 
         if op_name == "pslm.emit_receipt":

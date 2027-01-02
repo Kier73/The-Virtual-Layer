@@ -252,3 +252,116 @@ def test_vl_pslm_cli_end_to_end_machine_json(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_pslm_agent_ir_constraint_ops_and_dual_py_js_audit_parity(tmp_path: Path) -> None:
+    """Verify pslm.solve_constraints + pslm.audit_horn_constraints + Python/Node dual audit parity."""
+    from adapters.intelligence.pslm_agent_ir import execute_pslm_agent_program, parse_pslm_dsl
+    from verifiers.audit import AuditError, audit_constraint_motion_receipt
+
+    # 1. JSON-IR program executing SAT + UNSAT lifted constraint solves AND Horn mutex audit
+    program = {
+        "schema": "vl.pslm-agent-program.v1",
+        "ops": [
+            {"op": "pslm.init", "max_local_bytes": 32768, "init_dim": 8},
+            {
+                "op": "pslm.ingest_payload",
+                "url": "https://example.invalid/physics.txt",
+                "text": "Photon is a boson. Boson is a particle.",
+                "media_type": "text/plain",
+            },
+            {
+                "op": "pslm.solve_constraints",
+                "n_variables": 3,
+                "clauses": [
+                    [[0, 1], [1, 1]],
+                    [[0, -1], [2, 1]],
+                    [[1, -1], [2, -1]],
+                ],
+            },
+            {
+                "op": "pslm.solve_constraints",
+                "n_variables": 2,
+                "clauses": [
+                    [[0, 1], [1, 1]],
+                    [[0, 1], [1, -1]],
+                    [[0, -1], [1, 1]],
+                    [[0, -1], [1, -1]],
+                ],
+            },
+            {
+                "op": "pslm.audit_horn_constraints",
+                "mutex_groups": [
+                    [["photon", "is_a", "boson"], ["photon", "is_a", "particle"]],
+                ],
+            },
+        ],
+    }
+    res = execute_pslm_agent_program(program)
+    assert res["status"] == "OK"
+    sat_out = res["results"][2]["output"]
+    unsat_out = res["results"][3]["output"]
+    horn_out = res["results"][4]["output"]
+    assert sat_out["status"] == "SAT"
+    assert unsat_out["status"] == "UNSAT"
+    assert horn_out["status"] == "UNSAT"
+    assert horn_out["k3"] == "false"
+
+    # 2. Verify bit-identical dual zero-import audit parity between audit.py and audit.mjs!
+    vl_root = Path(__file__).resolve().parents[1]
+    for label, rcpt in (
+        ("sat", sat_out["constraint_receipt"]),
+        ("unsat", unsat_out["constraint_receipt"]),
+        ("horn", horn_out["constraint_receipt"]),
+    ):
+        py_direct = audit_constraint_motion_receipt(rcpt)
+        assert py_direct["status"] == "PASS"
+
+        bundle_path = tmp_path / f"constraint_{label}.json"
+        bundle_path.write_text(
+            json.dumps(rcpt, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_py = subprocess.run(
+            [sys.executable, str(vl_root / "verifiers" / "audit.py"), "--bundle", str(bundle_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_js = subprocess.run(
+            ["node", str(vl_root / "verifiers" / "audit.mjs"), "--bundle", str(bundle_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_py.returncode == 0, p_py.stderr
+        assert p_js.returncode == 0, p_js.stderr
+        out_py = json.loads(p_py.stdout)
+        out_js = json.loads(p_js.stdout)
+        assert out_py == out_js == py_direct
+
+    # 3. Verify tampered constraint receipt fails closed in BOTH audit.py and audit.mjs!
+    forged = dict(sat_out["constraint_receipt"])
+    forged["unsatisfied"] = 1
+    with pytest.raises(AuditError):
+        audit_constraint_motion_receipt(forged)
+    forged_path = tmp_path / "constraint_forged.json"
+    forged_path.write_text(json.dumps(forged, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    p_js_bad = subprocess.run(
+        ["node", str(vl_root / "verifiers" / "audit.mjs"), "--bundle", str(forged_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_js_bad.returncode != 0
+
+    # 4. Verify DSL verb `audit_horn` compiles cleanly!
+    dsl_prog = parse_pslm_dsl(
+        'init max_local_bytes=16384 init_dim=8\n'
+        'ingest url=https://example.invalid/a text="Photon is a boson."\n'
+        'audit_horn seed=7\n'
+    )
+    assert dsl_prog["ops"][-1] == {"op": "pslm.audit_horn_constraints", "seed": 7}
+    dsl_res = execute_pslm_agent_program(dsl_prog)
+    assert dsl_res["results"][-1]["output"]["k3"] == "true"
